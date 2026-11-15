@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 from unittest.mock import patch
 
-from proxy_probe.models import RESULT_BLOCK, RESULT_DEAD, RESULT_OK, Server
+from proxy_probe.models import RESULT_BLOCK, RESULT_DEAD, RESULT_OK, Server, ThroneGroup
 from proxy_probe.orchestrator import gather_sources
 from proxy_probe.reporter import write_import_file, write_report
 from proxy_probe.throne import read_groups, read_profiles_for_group
@@ -34,7 +34,7 @@ def test_read_groups_ui_order(tmp_path: Path) -> None:
 
     with patch("proxy_probe.throne.get_db_snapshot", return_value=db_file):
         groups = read_groups()
-        assert [g["id"] for g in groups] == [3, 1, 2]
+        assert [g.id for g in groups] == [3, 1, 2]
 
 
 def test_read_profiles_for_group_ui_order(tmp_path: Path) -> None:
@@ -70,9 +70,9 @@ def test_read_profiles_for_group_ui_order(tmp_path: Path) -> None:
 def test_gather_sources_preserves_ui_order() -> None:
     # Groups in specific UI order: 14, 9, 2
     groups = [
-        {"id": 14, "name": "Group 14", "url": ""},
-        {"id": 9, "name": "Group 9", "url": ""},
-        {"id": 2, "name": "Group 2", "url": ""},
+        ThroneGroup(id=14, name="Group 14", url=""),
+        ThroneGroup(id=9, name="Group 9", url=""),
+        ThroneGroup(id=2, name="Group 2", url=""),
     ]
 
     def mock_read_profiles(gid: int, gname: str) -> list[Server]:
@@ -92,9 +92,9 @@ def test_gather_sources_preserves_ui_order() -> None:
 
     with patch("proxy_probe.orchestrator.read_profiles_for_group", side_effect=mock_read_profiles):
         selected = {14, 9, 2}
-        servers, _ = gather_sources(groups, selected, no_fetch=True)
+        res = gather_sources(groups, selected, no_fetch=True)
         # Should strictly preserve groups list order (14, 9, 2) rather than sorted(selected) (2, 9, 14)
-        assert [s.group_id for s in servers] == [14, 9, 2]
+        assert [s.group_id for s in res.servers] == [14, 9, 2]
 
 
 def test_write_report_ui_order(tmp_path: Path) -> None:

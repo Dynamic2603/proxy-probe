@@ -9,6 +9,7 @@ from typing import Any
 from .models import (
     DEFAULT_TTLS,
     MAX_CONSECUTIVE_FAILS,
+    RESULT_ALIVE,
     RESULT_DEAD,
     RESULT_OK,
     RESULT_PRIORITIES,
@@ -16,7 +17,10 @@ from .models import (
     STATE_DEAD,
     STATE_DEGRADED,
     TERMINAL_FAILURES,
+    EngineType,
+    GeoLocation,
     Server,
+    is_alive_exportable,
 )
 from .parsers import extract_host_port
 
@@ -54,18 +58,16 @@ def resolve_lifecycle(
 ) -> LifecycleDecision:
     """Определяет решение жизненного цикла (state, consecutive_fails, ok_count).
 
-    OCP: Терминальные сбои (AGY-BLOCK / геоблок Google) мгновенно переводят узел
-    в STATE_DEAD без испытательного срока.
-    Транзиентные сбои (DEAD / таймаут сети) сохраняют Grace Period (DEGRADED).
+    OCP: Живые узлы (AGY-OK и ALIVE) переводятся в STATE_ACTIVE.
+    Терминальные сбои для Gemini (AGY-BLOCK) переводят узел в STATE_DEAD без Grace Period.
+    Транзиентные сетевые сбои (DEAD) сохраняют Grace Period (DEGRADED).
     """
-    if probe_result == RESULT_OK:
+    if probe_result in (RESULT_OK, RESULT_ALIVE):
         return LifecycleDecision(state=STATE_ACTIVE, consecutive_fails=0, ok_count=ok_count + 1)
 
-    # Терминальный сбой: геоблок — это свойство IP/подсети в Google, не деградирует
     if probe_result in TERMINAL_FAILURES:
         return LifecycleDecision(state=STATE_DEAD, consecutive_fails=MAX_CONSECUTIVE_FAILS, ok_count=0)
 
-    # Сетевой транзиентный сбой (DEAD / таймаут / connection reset)
     new_fails = consecutive_fails + 1
     if ok_count >= 1 and new_fails < MAX_CONSECUTIVE_FAILS:
         return LifecycleDecision(state=STATE_DEGRADED, consecutive_fails=new_fails, ok_count=ok_count)
@@ -73,23 +75,23 @@ def resolve_lifecycle(
     return LifecycleDecision(state=STATE_DEAD, consecutive_fails=new_fails, ok_count=ok_count)
 
 
-def _normalize_entry(rec: dict) -> dict:
-    """Обеспечивает обратную совместимость для старых записей кэша results.json."""
+def _normalize_entry(rec: dict[str, Any]) -> dict[str, Any]:
+    """Обеспечивает нормализацию записей кэша results.json."""
     res = rec.get("result", "")
-    is_ok = res == RESULT_OK
-    rec.setdefault("state", STATE_ACTIVE if is_ok else STATE_DEAD)
-    rec.setdefault("score", 70 if is_ok else 0)
+    is_alive = res in (RESULT_OK, RESULT_ALIVE)
+    rec.setdefault("state", STATE_ACTIVE if is_alive else STATE_DEAD)
+    rec.setdefault("score", 70 if is_alive else 0)
     rec.setdefault("consecutive_fails", 0)
-    rec.setdefault("ok_count", 1 if is_ok else 0)
+    rec.setdefault("ok_count", 1 if is_alive else 0)
     rec.setdefault("check_count", 1)
     rec.setdefault("first_seen", rec.get("checked", ""))
-    rec.setdefault("last_ok", rec.get("checked", "") if is_ok else "")
+    rec.setdefault("last_ok", rec.get("checked", "") if res == RESULT_OK else "")
+    rec.setdefault("was_agy_ok", res == RESULT_OK or bool(rec.get("last_ok")))
+    rec.setdefault("via_chain", False)
     rec.setdefault("web_status", "")
     rec.setdefault("ingress_country_code", "")
     rec.setdefault("ingress_ip", "")
-    rec.setdefault("antidpi_strategy", None)
 
-    # Ретроактивная нормализация: геоблоки никогда не могут быть в DEGRADED
     if res in TERMINAL_FAILURES and rec.get("state") == STATE_DEGRADED:
         rec["state"] = STATE_DEAD
         rec["score"] = 0
@@ -107,23 +109,23 @@ def server_from_cache_entry(
     raw_obj = entry.get("import_obj")
     if not isinstance(raw_obj, dict):
         return None
-    host, port = extract_host_port(raw_obj)
-    if require_endpoint and (not host or not port):
+    hp = extract_host_port(raw_obj)
+    if require_endpoint and (not hp.host or not hp.port):
         return None
     eng = str(entry.get("engine") or "")
     if not eng:
-        eng = "xray" if raw_obj.get("protocol") else "sing-box"
+        eng = EngineType.XRAY if raw_obj.get("protocol") else EngineType.SINGBOX
     res = str(entry.get("result", ""))
-    state = str(entry.get("state", STATE_ACTIVE if res == RESULT_OK else STATE_DEGRADED))
-    strat = entry.get("antidpi_strategy")
-    strat_val: int | None = int(strat) if strat and int(strat) > 0 else None
+    is_alive = res in (RESULT_OK, RESULT_ALIVE)
+    state = str(entry.get("state", STATE_ACTIVE if is_alive else STATE_DEGRADED))
+    was_agy_ok = bool(entry.get("was_agy_ok", res == RESULT_OK or bool(entry.get("last_ok"))))
     return Server(
         group_id=0,
         group_name="",
         name=str(raw_obj.get("tag", "")),
         engine=eng,
-        server=host,
-        server_port=port,
+        server=hp.host,
+        server_port=hp.port,
         import_obj=raw_obj,
         source="cache",
         result=res,
@@ -134,8 +136,9 @@ def server_from_cache_entry(
         org=str(entry.get("org", "")),
         ingress_country_code=str(entry.get("ingress_country_code", "")),
         ingress_ip=str(entry.get("ingress_ip", "")),
-        antidpi_strategy=strat_val,
-        score=int(entry.get("score", 70 if res == RESULT_OK else 0)),
+        via_chain=bool(entry.get("via_chain", False)),
+        was_agy_ok=was_agy_ok,
+        score=int(entry.get("score", 70 if is_alive else 0)),
         state=state,
         consecutive_fails=int(entry.get("consecutive_fails", 0)),
         note=str(entry.get("note") or ""),
@@ -153,12 +156,18 @@ def utcnow() -> _dt.datetime:
 
 
 class ResultCache:
-    def __init__(self, path: Path | None = None, ttl_map: dict[str, int] | None = None):
+    def __init__(self, path: Path | None = None, ttl_map: dict[str, int] | None = None) -> None:
         self.path = Path(path) if path else default_cache_path()
         self.ttl_map = ttl_map or dict(DEFAULT_TTLS)
-        self.entries: dict[str, dict] = {}
+        self.entries: dict[str, dict[str, Any]] = {}
         self.meta: dict[str, Any] = {}
-        self.load()
+
+    @classmethod
+    def from_file(cls, path: Path | None = None, ttl_map: dict[str, int] | None = None) -> ResultCache:
+        """Создаёт экземпляр ResultCache и загружает записи с диска (P.3.7)."""
+        instance = cls(path=path, ttl_map=ttl_map)
+        instance.load()
+        return instance
 
     def get_meta(self, key: str, default: Any = None) -> Any:
         return self.meta.get(key, default)
@@ -188,11 +197,11 @@ class ResultCache:
             else:
                 self.entries = {}
                 self.meta = {}
-        except Exception:
+        except (OSError, json.JSONDecodeError):
             self.entries = {}
             self.meta = {}
 
-    def get_valid(self, server_key: str, now: _dt.datetime | None = None) -> dict | None:
+    def get_valid(self, server_key: str, now: _dt.datetime | None = None) -> dict[str, Any] | None:
         rec = self.entries.get(server_key)
         if not rec:
             return None
@@ -205,7 +214,7 @@ class ResultCache:
             return None
         try:
             checked = _dt.datetime.fromisoformat(checked_s)
-        except Exception:
+        except ValueError:
             return None
         now_dt = now or utcnow()
         if ttl <= 0 or (now_dt - checked).total_seconds() <= ttl:
@@ -215,13 +224,16 @@ class ResultCache:
     def is_valid(self, server_key: str, now: _dt.datetime | None = None) -> bool:
         return self.get_valid(server_key, now=now) is not None
 
-    def get_valid_server(self, server: Server, now: _dt.datetime | None = None) -> dict | None:
-        rec = self.get_valid(server.cache_key, now=now)
-        if rec:
-            return rec
-        return self.get_valid(server.host_port, now=now)
+    def get_valid_server(self, server: Server, now: _dt.datetime | None = None) -> dict[str, Any] | None:
+        return self.get_valid(server.cache_key, now=now)
 
-    def put(self, server_key: str, record: dict, force: bool = False, now: _dt.datetime | None = None) -> None:
+    def put(
+        self,
+        server_key: str,
+        record: dict[str, Any],
+        force: bool = False,
+        now: _dt.datetime | None = None,
+    ) -> None:
         if not force:
             cur = self.get_valid(server_key, now=now)
             if cur:
@@ -236,10 +248,11 @@ class ResultCache:
             return
         now_dt = now or utcnow()
         now_s = now_dt.isoformat(timespec="seconds")
-        cur_raw = self.entries.get(server.cache_key) or self.entries.get(server.host_port) or {}
+        cur_raw = self.entries.get(server.cache_key) or {}
         cur = _normalize_entry(dict(cur_raw)) if cur_raw else {}
 
-        cur_ok_count = int(cur.get("ok_count", 1 if cur.get("result") == RESULT_OK else 0))
+        cur_is_alive = cur.get("result") in (RESULT_OK, RESULT_ALIVE)
+        cur_ok_count = int(cur.get("ok_count", 1 if cur_is_alive else 0))
         cur_check_count = int(cur.get("check_count", 0)) + 1
         cur_fails = int(cur.get("consecutive_fails", 0))
 
@@ -259,21 +272,26 @@ class ResultCache:
 
         first_seen = cur.get("first_seen") or now_s
         last_ok = now_s if server.result == RESULT_OK else (cur.get("last_ok") or "")
+        was_agy_ok = (
+            True
+            if server.result == RESULT_OK
+            else (False if server.result in TERMINAL_FAILURES else bool(cur.get("was_agy_ok", False)))
+        )
+
+        if server.result in (RESULT_OK, RESULT_ALIVE):
+            effective_via_chain = server.via_chain
+        elif new_state == STATE_DEGRADED:
+            effective_via_chain = server.via_chain or bool(cur.get("via_chain", False))
+        else:
+            effective_via_chain = server.via_chain
 
         server.state = new_state
         server.score = new_score
         server.consecutive_fails = new_fails
+        server.was_agy_ok = was_agy_ok
+        server.via_chain = effective_via_chain
 
-        if server.result == RESULT_OK:
-            effective_strategy = server.antidpi_strategy
-        elif new_state == STATE_DEGRADED:
-            effective_strategy = (
-                server.antidpi_strategy if server.antidpi_strategy is not None else cur.get("antidpi_strategy")
-            )
-        else:
-            effective_strategy = None
-
-        rec: dict = {
+        rec: dict[str, Any] = {
             "checked": now_s,
             "result": server.result,
             "country": server.country or cur.get("country", ""),
@@ -286,7 +304,8 @@ class ResultCache:
             "web_status": server.web_status or cur.get("web_status", ""),
             "ingress_country_code": server.ingress_country_code or cur.get("ingress_country_code", ""),
             "ingress_ip": server.ingress_ip or cur.get("ingress_ip", ""),
-            "antidpi_strategy": effective_strategy,
+            "via_chain": effective_via_chain,
+            "was_agy_ok": was_agy_ok,
             "state": new_state,
             "score": new_score,
             "consecutive_fails": new_fails,
@@ -295,14 +314,14 @@ class ResultCache:
             "first_seen": first_seen,
             "last_ok": last_ok,
         }
-        if server.result == RESULT_OK or new_state == STATE_DEGRADED:
+        if is_alive_exportable(server.result, new_state):
             rec["engine"] = server.engine or cur.get("engine", "")
             rec["import_obj"] = server.import_obj or cur.get("import_obj")
         self.put(server.cache_key, rec, force=True, now=now_dt)
 
     def enrich_from_server(self, server: Server) -> bool:
-        rec = self.entries.get(server.cache_key) or self.entries.get(server.host_port)
-        if not rec or rec.get("result") != RESULT_OK:
+        rec = self.entries.get(server.cache_key)
+        if not rec or rec.get("result") not in (RESULT_OK, RESULT_ALIVE):
             return False
         changed = False
         if server.import_obj and not rec.get("import_obj"):
@@ -320,30 +339,30 @@ class ResultCache:
             changed = True
         return changed
 
-    def enrich_geo_from_ips(self, ip_map: dict[str, tuple[str, str, str, str, str]]) -> int:
-        """Обогащает записи кэша AGY-OK гео-метаданными из словаря {ip: (country, ip_out, code, city, org)}."""
+    def enrich_geo_from_ips(self, ip_map: dict[str, GeoLocation]) -> int:
+        """Обогащает записи кэша AGY-OK/ALIVE гео-метаданными из словаря {ip: GeoLocation}."""
         changed_count = 0
         for rec in self.entries.values():
-            if rec.get("result") != RESULT_OK:
+            if rec.get("result") not in (RESULT_OK, RESULT_ALIVE):
                 continue
             ip = str(rec.get("ip_out") or "").strip()
             if not ip or ip not in ip_map:
                 continue
-            country, _, code, city, org = ip_map[ip]
-            if not code and not country:
+            geo = ip_map[ip]
+            if not geo.country_code and not geo.country:
                 continue
             rec_changed = False
-            if not rec.get("country_code") and code:
-                rec["country_code"] = code
+            if not rec.get("country_code") and geo.country_code:
+                rec["country_code"] = geo.country_code
                 rec_changed = True
-            if not rec.get("city") and city:
-                rec["city"] = city
+            if not rec.get("city") and geo.city:
+                rec["city"] = geo.city
                 rec_changed = True
-            if not rec.get("org") and org:
-                rec["org"] = org
+            if not rec.get("org") and geo.org:
+                rec["org"] = geo.org
                 rec_changed = True
-            if not rec.get("country") and country:
-                rec["country"] = country
+            if not rec.get("country") and geo.country:
+                rec["country"] = geo.country
                 rec_changed = True
             if rec_changed:
                 changed_count += 1

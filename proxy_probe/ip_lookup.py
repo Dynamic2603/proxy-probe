@@ -4,16 +4,14 @@ import dataclasses
 import html
 import ipaddress
 import json
-import logging
 import re
+import urllib.error
 import urllib.request
 from collections.abc import Callable
 from typing import Any
 
-from .models import country_code_to_emoji
+from .models import GeoLocation, country_code_to_emoji
 from .parsers import USER_AGENT
-
-logger = logging.getLogger(__name__)
 
 IPWHO_BASE_URL = "http://ipwho.is/"
 IPAPI_BASE_URL = "https://ipapi.co"
@@ -47,14 +45,20 @@ class IpGeoInfo:
     asn: int = 0
     flag: str = ""
 
-    def to_geo_tuple(self) -> tuple[str, str, str, str, str]:
-        """Возвращает кортеж (country, ip_out, country_code, city, org) для prober."""
+    def to_geo_location(self) -> GeoLocation:
+        """Преобразует IpGeoInfo в типизированный контракт GeoLocation для prober."""
         code = self.country_code.strip().upper()
         flag = self.flag.strip() or (country_code_to_emoji(code) if code else "")
         label = self.country_name.strip() or code
         country = f"{flag} {label}".strip()
         org = self.org.strip() or self.isp.strip()
-        return country, self.ip.strip(), code, self.city.strip(), org
+        return GeoLocation(
+            country=country,
+            ip_out=self.ip.strip(),
+            country_code=code,
+            city=self.city.strip(),
+            org=org,
+        )
 
 
 def parse_asn(raw: Any) -> int:
@@ -193,8 +197,13 @@ def parse_whois_ru_html(html_text: str, ip: str) -> IpGeoInfo:
         if key in ("origin", "originas", "aut-num") and not asn:
             asn = parse_asn(val)
         elif key == "country":
-            head = val.split("#", 1)[0].strip()
-            token = head.split()[0].upper() if head.split() else ""
+            head_part, *_ = val.split("#", 1)
+            tokens = head_part.strip().split()
+            if tokens:
+                first_tok, *_ = tokens
+                token = first_tok.upper()
+            else:
+                token = ""
             if len(token) == 2 and token.isalpha():
                 if token != "ZZ" and not country_code:
                     country_code = token
@@ -355,7 +364,6 @@ def lookup_ip_info(
             elif not (info.ip or info.country_code or info.country_name):
                 raise ValueError(f"{name} не вернул гео-данных")
             return info
-        except Exception as exc:
-            logger.debug("Сбой запроса к %s: %s", name, exc)
+        except (OSError, urllib.error.URLError, ValueError, json.JSONDecodeError) as exc:
             errors.append(f"{name}: {exc}")
     raise IpLookupError("; ".join(errors) or "Все сервисы определения IP недоступны")

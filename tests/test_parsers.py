@@ -13,10 +13,12 @@ from proxy_probe.parsers import (
 
 def test_extract_host_port() -> None:
     obj1 = {"server": "example.com", "server_port": 443}
-    assert extract_host_port(obj1) == ("example.com", 443)
+    hp1 = extract_host_port(obj1)
+    assert (hp1.host, hp1.port) == ("example.com", 443)
 
     obj2 = {"settings": {"address": "1.2.3.4", "port": 8080}}
-    assert extract_host_port(obj2) == ("1.2.3.4", 8080)
+    hp2 = extract_host_port(obj2)
+    assert (hp2.host, hp2.port) == ("1.2.3.4", 8080)
 
 
 def test_extract_tag() -> None:
@@ -26,7 +28,8 @@ def test_extract_tag() -> None:
 
 def test_link_to_outbound_vless() -> None:
     link = "vless://uuid-123@example.com:443?security=reality&pbk=key123#MyServer"
-    eng, obj = link_to_outbound(link)
+    res = link_to_outbound(link)
+    eng, obj = res.engine, res.outbound
     assert eng == "sing-box"
     assert obj["server"] == "example.com"
     assert obj["server_port"] == 443
@@ -37,7 +40,8 @@ def test_link_to_outbound_vless() -> None:
 
 def test_link_to_outbound_hysteria2() -> None:
     link = "hy2://pass123@example.com:8443?sni=sni.com#HyServer"
-    eng, obj = link_to_outbound(link)
+    res = link_to_outbound(link)
+    eng, obj = res.engine, res.outbound
     assert eng == "sing-box"
     assert obj["type"] == "hysteria2"
     assert obj["server"] == "example.com"
@@ -80,7 +84,8 @@ def test_link_to_outbound_vmess() -> None:
     }
     b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("utf-8")
     link = f"vmess://{b64}"
-    eng, obj = link_to_outbound(link)
+    res = link_to_outbound(link)
+    eng, obj = res.engine, res.outbound
     assert eng == "sing-box"
     assert obj["type"] == "vmess"
     assert obj["server"] == "1.2.3.4"
@@ -96,7 +101,8 @@ def test_link_to_outbound_vmess() -> None:
 def test_parse_shadowsocks_formats() -> None:
     # 1. Base64 с паддингом
     link_b64 = "ss://YWVzLTEyOC1nY206cGFzczEyMw==@1.2.3.4:8388#SS-Padded"
-    eng, obj = link_to_outbound(link_b64)
+    res1 = link_to_outbound(link_b64)
+    eng, obj = res1.engine, res1.outbound
     assert eng == "sing-box"
     assert obj["type"] == "shadowsocks"
     assert obj["method"] == "aes-128-gcm"
@@ -106,14 +112,16 @@ def test_parse_shadowsocks_formats() -> None:
 
     # 2. Base64 без паддинга
     link_unpadded = "ss://YWVzLTEyOC1nY206cGFzczEyMw@1.2.3.4:8388#SS-Unpadded"
-    eng, obj = link_to_outbound(link_unpadded)
+    res2 = link_to_outbound(link_unpadded)
+    eng, obj = res2.engine, res2.outbound
     assert eng == "sing-box"
     assert obj["method"] == "aes-128-gcm"
     assert obj["password"] == "pass123"
 
     # 4. Legacy format: ss://BASE64(method:password@host:port)#tag
     link_legacy = "ss://YmYtY2ZiOnRlc3RAMTkyLjE2OC4xMDAuMTo4ODg4#SS-Legacy"
-    eng, obj = link_to_outbound(link_legacy)
+    res3 = link_to_outbound(link_legacy)
+    eng, obj = res3.engine, res3.outbound
     assert eng == "sing-box"
     assert obj["type"] == "shadowsocks"
     assert obj["method"] == "bf-cfb"
@@ -124,16 +132,15 @@ def test_parse_shadowsocks_formats() -> None:
 
 def test_link_to_outbound_vless_flow_normalization() -> None:
     link = "vless://uuid-1@1.2.3.4:443?security=reality&flow=xtls-rprx-vision-udp443#NormFlow"
-    eng, obj = link_to_outbound(link)
-    assert eng == "sing-box"
-    assert obj["flow"] == "xtls-rprx-vision"
+    res = link_to_outbound(link)
+    assert res.engine == "sing-box"
+    assert res.outbound["flow"] == "xtls-rprx-vision"
 
 
 def test_decode_body_urlsafe_base64() -> None:
     import base64
 
     text = "vless://test@1.2.3.4:443?security=reality#Tag1\nvless://test2@5.6.7.8:443#Tag2\n" * 3
-    # Use urlsafe base64 with - and _
     b64_urlsafe = base64.urlsafe_b64encode(text.encode("utf-8"))
     decoded = decode_body(b64_urlsafe)
     assert "vless://test@1.2.3.4:443" in decoded
@@ -144,9 +151,9 @@ def test_extract_host_port_wireguard() -> None:
         "type": "wireguard",
         "peers": [{"address": "10.0.0.1", "port": 51820, "public_key": "xyz"}],
     }
-    host, port = extract_host_port(wg_obj)
-    assert host == "10.0.0.1"
-    assert port == 51820
+    hp = extract_host_port(wg_obj)
+    assert hp.host == "10.0.0.1"
+    assert hp.port == 51820
 
 
 def test_parse_uri_bracketed_passwords() -> None:
@@ -221,7 +228,8 @@ def test_parse_subscription_mixed_corrupt_and_valid() -> None:
     )
     res = parse_subscription(text.encode("utf-8"))
     assert len(res) == 2
-    assert res[0][1]["tag"] == "ValidTrojan"
-    assert res[0][1]["password"] == "p[ass]word"
-    assert res[1][1]["tag"] == "ValidVless"
-    assert res[1][1]["server"] == "1.2.3.4"
+    first_entry, second_entry = res
+    assert first_entry.outbound["tag"] == "ValidTrojan"
+    assert first_entry.outbound["password"] == "p[ass]word"
+    assert second_entry.outbound["tag"] == "ValidVless"
+    assert second_entry.outbound["server"] == "1.2.3.4"

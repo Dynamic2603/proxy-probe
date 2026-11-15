@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 from .engines import DEFAULT_SINGBOX_VERSION, DEFAULT_XRAY_VERSION, app_bin_dir
-from .models import Server
+from .models import EngineType, Server, ThroneGroup, ThroneVersions
 from .parsers import extract_host_port, extract_proxy_outbounds_from_config, extract_tag
 
 APP_NAME = "proxy-probe"
@@ -54,27 +54,35 @@ def find_throne_dir(custom_path: Path | str | None = None) -> Path:
         if c.is_dir():
             return c.resolve()
 
-    return candidates[0] if candidates else Path.home() / "AppData" / "Local" / "Throne"
+    if candidates:
+        first_cand, *_ = candidates
+        return first_cand
+    return Path.home() / "AppData" / "Local" / "Throne"
 
 
 def default_throne_dir() -> Path:
     return find_throne_dir()
 
 
-def detect_throne_versions(throne_dir: Path) -> tuple[str, str]:
+def detect_throne_versions(throne_dir: Path) -> ThroneVersions:
     exe = throne_dir / "ThroneCore.exe"
     if exe.exists():
         try:
-            out = subprocess.run([str(exe)], capture_output=True, timeout=10, cwd=str(throne_dir))
+            out = subprocess.run(
+                [str(exe)],
+                capture_output=True,
+                timeout=10,
+                cwd=str(throne_dir),
+                check=False,
+            )
             txt = (out.stdout or b"").decode("utf-8", "replace")
             m_sb = re.search(r"sing-box:\s*v?([0-9a-zA-Z.-]+)", txt)
             m_xr = re.search(r"Xray-core:\s*v?([0-9a-zA-Z.-]+)", txt)
             if m_sb and m_xr:
-                return m_sb.group(1), m_xr.group(1)
-        except Exception:
+                return ThroneVersions(singbox=m_sb.group(1), xray=m_xr.group(1))
+        except (OSError, subprocess.SubprocessError):
             pass
 
-    # Fallback к локальному манифесту бинарников или версиям по умолчанию
     manifest = app_bin_dir() / "current.json"
     if manifest.is_file():
         try:
@@ -82,11 +90,11 @@ def detect_throne_versions(throne_dir: Path) -> tuple[str, str]:
             sb = data.get("singbox")
             xr = data.get("xray")
             if sb and xr:
-                return str(sb), str(xr)
-        except Exception:
+                return ThroneVersions(singbox=str(sb), xray=str(xr))
+        except (OSError, json.JSONDecodeError):
             pass
 
-    return DEFAULT_SINGBOX_VERSION, DEFAULT_XRAY_VERSION
+    return ThroneVersions(singbox=DEFAULT_SINGBOX_VERSION, xray=DEFAULT_XRAY_VERSION)
 
 
 def get_db_snapshot(throne_dir: Path | None = None, force_refresh: bool = False) -> Path:
@@ -120,8 +128,8 @@ def get_db_snapshot(throne_dir: Path | None = None, force_refresh: bool = False)
     return dst
 
 
-def read_groups() -> list[dict]:
-    db = get_db_snapshot()
+def read_groups(throne_dir: Path | None = None) -> list[ThroneGroup]:
+    db = get_db_snapshot(throne_dir)
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     try:
@@ -139,27 +147,32 @@ def read_groups() -> list[dict]:
             rows = con.execute(
                 "SELECT id, name, url, sub_options_json FROM groups WHERE archive=0 ORDER BY id"
             ).fetchall()
-        result: list[dict] = []
+        result: list[ThroneGroup] = []
         for r in rows:
-            d = dict(r)
-            raw_opt = d.pop("sub_options_json", None)
+            raw_opt = r["sub_options_json"]
             remove_insecure = False
             if raw_opt:
                 try:
                     opts = json.loads(raw_opt)
                     if isinstance(opts, dict):
                         remove_insecure = bool(opts.get("remove_insecure", False))
-                except Exception:
+                except (json.JSONDecodeError, TypeError):
                     pass
-            d["remove_insecure"] = remove_insecure
-            result.append(d)
+            result.append(
+                ThroneGroup(
+                    id=int(r["id"]),
+                    name=str(r["name"] or ""),
+                    url=str(r["url"] or ""),
+                    remove_insecure=remove_insecure,
+                )
+            )
         return result
     finally:
         con.close()
 
 
-def read_profiles_for_group(gid: int, group_name: str = "") -> list[Server]:
-    db = get_db_snapshot()
+def read_profiles_for_group(gid: int, group_name: str = "", throne_dir: Path | None = None) -> list[Server]:
+    db = get_db_snapshot(throne_dir)
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     try:
@@ -170,7 +183,7 @@ def read_profiles_for_group(gid: int, group_name: str = "") -> list[Server]:
                 raw_pj = json.loads(grow["profiles_json"])
                 if isinstance(raw_pj, list):
                     profiles_order = [int(x) for x in raw_pj if isinstance(x, (int, str)) and str(x).isdigit()]
-        except Exception:
+        except (sqlite3.Error, json.JSONDecodeError, ValueError):
             profiles_order = []
 
         rows = con.execute("SELECT id, type, name, outbound_json FROM profiles WHERE gid=?", (gid,)).fetchall()
@@ -187,13 +200,13 @@ def read_profiles_for_group(gid: int, group_name: str = "") -> list[Server]:
     for r in rows:
         try:
             obj = json.loads(r["outbound_json"])
-        except Exception:
+        except (json.JSONDecodeError, TypeError):
             continue
-        engine = "xray" if r["type"] == "xrayvless" else "sing-box"
+        engine: str = EngineType.XRAY if r["type"] == "xrayvless" else EngineType.SINGBOX
         if obj.get("type") == "custom" and isinstance(obj.get("config"), str):
             try:
                 inner_cfg = json.loads(obj["config"])
-            except Exception:
+            except (json.JSONDecodeError, TypeError):
                 continue
             proxy_obs = extract_proxy_outbounds_from_config(inner_cfg)
             if not proxy_obs:
@@ -203,17 +216,17 @@ def read_profiles_for_group(gid: int, group_name: str = "") -> list[Server]:
                 or inner_cfg.get("burstObservatory")
             ):
                 continue
-            engine = "xray"
+            engine = EngineType.XRAY
             for po in proxy_obs:
-                srv, prt = extract_host_port(po)
-                if not srv:
+                hp = extract_host_port(po)
+                if not hp.host:
                     continue
                 name = (
                     r["name"]
                     or inner_cfg.get("remarks")
                     or obj.get("name")
                     or extract_tag(po)
-                    or f"{srv}:{prt}"
+                    or f"{hp.host}:{hp.port}"
                 )
                 out.append(
                     Server(
@@ -221,25 +234,25 @@ def read_profiles_for_group(gid: int, group_name: str = "") -> list[Server]:
                         group_name=group_name,
                         name=name,
                         engine=engine,
-                        server=srv,
-                        server_port=prt,
+                        server=hp.host,
+                        server_port=hp.port,
                         import_obj=po,
                         source="db",
                     )
                 )
             continue
 
-        srv, prt = extract_host_port(obj)
-        if not srv:
+        hp = extract_host_port(obj)
+        if not hp.host:
             continue
         out.append(
             Server(
                 group_id=gid,
                 group_name=group_name,
-                name=r["name"] or extract_tag(obj) or f"{srv}:{prt}",
+                name=r["name"] or extract_tag(obj) or f"{hp.host}:{hp.port}",
                 engine=engine,
-                server=srv,
-                server_port=prt,
+                server=hp.host,
+                server_port=hp.port,
                 import_obj=obj,
                 source="db",
             )

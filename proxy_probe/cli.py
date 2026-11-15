@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Интерфейс командной строки proxy-probe (pxp).
 
-Проверка серверов подписок на пригодность к работе с целевыми утилитами (agy / Gemini API).
+Многоступенчатая проверка серверов подписок (Direct TCP -> URL Liveness -> AGY -> Chain Retry).
 """
 
 from __future__ import annotations
@@ -9,7 +9,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
-import copy
 import dataclasses
 import os
 import shutil
@@ -18,33 +17,27 @@ import threading
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any
 
 from dotenv import load_dotenv
 from tqdm import tqdm
 
-from .antidpi.elevation import disable_quick_edit_mode
-from .antidpi.relay import DEFAULT_RELAY_PORT
-from .antidpi.runner import (
-    print_relay_status,
-    run_calibration,
-    run_catalogue_update,
-    run_relay_service,
-    stop_relay_service,
-)
-from .antidpi.stage2 import execute_antidpi_stage, run_stage2_worker
 from .cache import ResultCache, default_cache_path
+from .chain import DEFAULT_CHAIN_TOP, ChainBridge, select_chain_proxies
 from .engines import alloc_port, ensure_binaries
 from .gist import mask_gist_id, resolve_gist_id, sync_file_to_gist
 from .models import (
     DEFAULT_TTLS,
+    RESULT_ALIVE,
     RESULT_DEAD,
     RESULT_OK,
-    RESULT_UNKNOWN,
     STATE_ACTIVE,
     STATE_DEAD,
     STATE_DEGRADED,
+    EngineType,
+    ProbeOutcome,
+    ProbeTimeouts,
     Server,
+    ThroneGroup,
 )
 from .orchestrator import (
     dedupe_servers,
@@ -61,7 +54,8 @@ from .prober import (
     detect_best_agy_model,
     enrich_cached_ok_geo,
     get_default_agy_bin,
-    run_probe,
+    run_agy_probe,
+    run_liveness_probe,
 )
 from .reporter import write_import_file, write_report
 from .stats import compute_summary_stats
@@ -78,7 +72,6 @@ from .ui import (
     format_live_counters,
     print_results_table,
     print_summary_panel,
-    select_calibration_level_interactive,
     select_main_action_interactive,
 )
 
@@ -88,7 +81,7 @@ __all__ = ["main"]
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="pxp",
-        description="proxy-probe (pxp): проверка серверов подписок на работу с целевыми утилитами (agy/Gemini)",
+        description="proxy-probe (pxp): проверка серверов подписок (gstatic 204 -> agy/Gemini -> Chain Retry)",
     )
     cpu_n = os.cpu_count() or 4
     default_jobs = min(32, max(8, cpu_n * 2))
@@ -99,8 +92,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"число параллельных проверок (по умолчанию {default_jobs})",
     )
     ap.add_argument("--subset", type=int, default=0, help="проверить только первые N серверов (0 = все)")
-    ap.add_argument("--group", type=int, action="append", default=[], help="id группы (можно несколько; иначе — выбор)")
-    ap.add_argument("--no-fetch", action="store_true", help="не обновлять подписки, использовать данные из БД Throne")
+    ap.add_argument(
+        "--group",
+        type=int,
+        action="append",
+        default=[],
+        help="id группы (можно несколько; иначе — выбор)",
+    )
+    ap.add_argument(
+        "--no-fetch",
+        action="store_true",
+        help="не обновлять подписки, использовать данные из БД Throne",
+    )
     ap.add_argument("--timeout", type=float, default=35.0, help="секунд таймаут на одну проверку (по умолчанию 35)")
     ap.add_argument(
         "--agy-bin",
@@ -112,7 +115,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--agy-model",
         type=str,
         default=None,
-        help="модель для agy (по умолчанию автоопределение легчайшей Flash-модели через 'agy models')",
+        help="модель для agy (по умолчанию автоопределение легчайшей Flash/Hydrogen модели через 'agy models')",
     )
     ap.add_argument(
         "--agy-concurrency",
@@ -126,15 +129,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="пропустить предстартовую проверку доступности квоты agy",
     )
     ap.add_argument(
-        "--print-timeout", type=str, default=AGY_PRINT_TIMEOUT_DEFAULT, help="--print-timeout для agy (например 45s)"
+        "--print-timeout",
+        type=str,
+        default=AGY_PRINT_TIMEOUT_DEFAULT,
+        help="--print-timeout для agy (например 45s)",
     )
     ap.add_argument("--out", type=Path, default=None, help="каталог для отчётов (по умолчанию каталог запуска)")
     ap.add_argument("--cache", type=Path, default=None, help="путь к кэшу результатов (по умолчанию results.json)")
     ap.add_argument(
         "--ttl-ok",
         type=int,
-        default=DEFAULT_TTLS["AGY-OK"],
-        help=f"TTL кэша AGY-OK (сек, default {DEFAULT_TTLS['AGY-OK'] // 3600}ч; 0 = вечно)",
+        default=DEFAULT_TTLS[RESULT_OK],
+        help=f"TTL кэша AGY-OK (сек, default {DEFAULT_TTLS[RESULT_OK] // 3600}ч; 0 = вечно)",
+    )
+    ap.add_argument(
+        "--ttl-alive",
+        type=int,
+        default=DEFAULT_TTLS[RESULT_ALIVE],
+        help=f"TTL кэша ALIVE (сек, default {DEFAULT_TTLS[RESULT_ALIVE] // 3600}ч; 0 = вечно)",
     )
     ap.add_argument(
         "--ttl-blocked",
@@ -145,8 +157,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--ttl-dead",
         type=int,
-        default=DEFAULT_TTLS["DEAD"],
-        help=f"TTL кэша DEAD (сек, default {DEFAULT_TTLS['DEAD'] // 3600}ч; 0 = вечно)",
+        default=DEFAULT_TTLS[RESULT_DEAD],
+        help=f"TTL кэша DEAD (сек, default {DEFAULT_TTLS[RESULT_DEAD] // 3600}ч; 0 = вечно)",
     )
     ap.add_argument(
         "--throne-dir",
@@ -159,7 +171,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--refresh-dead",
         action="store_true",
-        help="принудительно перепроверить серверы со статусом DEAD из кэша (сохраняя AGY-OK и AGY-BLOCK)",
+        help="принудительно перепроверить серверы со статусом DEAD из кэша (сохраняя AGY-OK, ALIVE и AGY-BLOCK)",
     )
     ap.add_argument(
         "--clear-dead",
@@ -199,7 +211,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--preflight-timeout",
         type=float,
         default=2.5,
-        help="таймаут HTTP preflight-проверки туннеля (сек, по умолчанию 2.5)",
+        help="таймаут HTTP liveness-проверки туннеля по gstatic.com/generate_204 (сек, по умолчанию 2.5)",
     )
     ap.add_argument(
         "--no-rep-filter",
@@ -223,6 +235,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="дополнительно проверять доступность gemini.google.com и выявлять капчу",
     )
     ap.add_argument(
+        "--chain",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="перепроверять упавшие (DEAD) серверы через цепочку живых прокси в Stage 3 (отключение: --no-chain)",
+    )
+    ap.add_argument(
+        "--chain-proxy",
+        type=str,
+        default=None,
+        help="явный выбор входного прокси для цепочки Stage 3 (номер индекса, host:port или подстрока имени)",
+    )
+    ap.add_argument(
+        "--chain-top",
+        type=int,
+        default=DEFAULT_CHAIN_TOP,
+        help=f"число лучших живых прокси для группы автовыбора urltest в Stage 3 (по умолчанию {DEFAULT_CHAIN_TOP})",
+    )
+    ap.add_argument(
         "--table",
         choices=["ok", "all", "none"],
         default="ok",
@@ -241,95 +271,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="ID GitHub Secret Gist для автоматической публикации proxy-ok.txt (или переменная PROXY_PROBE_GIST_ID)",
     )
-    ap.add_argument(
-        "--antidpi",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help=(
-            "оживлять заблокированные серверы (DEAD) через изолированный Zapret2 SOCKS5-релей "
-            "(по умолчанию включено, отключение: --no-antidpi)"
-        ),
-    )
-    ap.add_argument(
-        "--antidpi-strategy",
-        type=int,
-        default=None,
-        help="номер стратегии Zapret2 для релея (по умолчанию лучшая из локального рейтинга)",
-    )
-    ap.add_argument(
-        "--antidpi-port",
-        type=int,
-        default=DEFAULT_RELAY_PORT,
-        help=f"порт локального изолированного SOCKS5-релея (по умолчанию {DEFAULT_RELAY_PORT})",
-    )
-    ap.add_argument(
-        "--antidpi-limit",
-        type=int,
-        default=0,
-        help="максимум DEAD-серверов для проверки в Stage 2 или калибровке (0 = по умолчанию)",
-    )
-    ap.add_argument(
-        "--antidpi-top",
-        type=int,
-        default=None,
-        help="ограничить количество проверяемых стратегий при калибровке",
-    )
-    ap.add_argument(
-        "--calibrate",
-        type=int,
-        choices=[2, 3, 4],
-        default=None,
-        help="запустить калибровку стратегий Anti-DPI (уровень 2, 3 или 4)",
-    )
-    ap.add_argument(
-        "--serve",
-        action="store_true",
-        help="запустить постоянный локальный SOCKS5-релей Zapret2",
-    )
-    ap.add_argument(
-        "--detach",
-        action="store_true",
-        help="запустить релей Zapret2 в фоновом режиме (detached)",
-    )
-    ap.add_argument(
-        "--stop-relay",
-        action="store_true",
-        help="остановить работающий фоновый релей Zapret2 и выгрузить WinDivert",
-    )
-    ap.add_argument(
-        "--status-relay",
-        action="store_true",
-        help="показать текущий статус фонового релея Zapret2",
-    )
-    ap.add_argument(
-        "--update-catalogue",
-        action="store_true",
-        help="обновить каталог 484 стратегий Anti-DPI из upstream",
-    )
-    ap.add_argument(
-        "-v",
-        "--verbose",
-        action="store_true",
-        help="подробная детализация причин сбоев при калибровке",
-    )
-    ap.add_argument(
-        "--profile",
-        action="store_true",
-        help="включить профилирование cProfile при калибровке",
-    )
-    ap.add_argument(
-        "--isp",
-        type=str,
-        default=None,
-        help="принудительно указать имя/ASN провайдера (по умолчанию автодетект Ingress сети)",
-    )
-    ap.add_argument(
-        "--no-elevate",
-        action="store_true",
-        help="не запрашивать повышение прав через UAC автоматически",
-    )
-    ap.add_argument("--stage2-worker", type=str, default=None, help=argparse.SUPPRESS)
-    ap.add_argument("--log-output", type=str, default=None, help=argparse.SUPPRESS)
     ap.add_argument("--no-pause", action="store_true", help="не ждать нажатия Enter перед выходом")
     return ap
 
@@ -360,6 +301,7 @@ class RuntimeContext:
     ver_xr: str
     sb_exe: Path
     xr_exe: Path
+    alive_path: Path = dataclasses.field(default_factory=lambda: Path("proxy-alive.txt"))
     use_tcp_prefilter: bool = True
     tcp_timeout: float = 1.5
     tcp_concurrency: int = 100
@@ -368,16 +310,12 @@ class RuntimeContext:
     use_geo_precheck: bool = True
     geo_precheck_timeout: float = 2.5
     check_web: bool = False
+    chain: bool = True
+    chain_proxy: str | None = None
+    chain_top: int = DEFAULT_CHAIN_TOP
     table_mode: str = "ok"
     table_limit: int = 20
     gist_id: str | None = None
-    antidpi: bool = True
-    antidpi_strategy: int | None = None
-    antidpi_port: int = DEFAULT_RELAY_PORT
-    antidpi_limit: int = 0
-    isp: str | None = None
-    no_elevate: bool = False
-    jobs: int = 16
 
 
 def _setup_environment(args: argparse.Namespace) -> RuntimeContext:
@@ -385,18 +323,21 @@ def _setup_environment(args: argparse.Namespace) -> RuntimeContext:
     console.print(f"Пробер agy: {agy_bin}")
 
     cache_path = Path(args.cache) if args.cache else default_cache_path()
-    ttl_map = {"AGY-OK": args.ttl_ok, "AGY-BLOCK": args.ttl_blocked, "DEAD": args.ttl_dead}
-    cache = ResultCache(path=cache_path, ttl_map=ttl_map) if not args.no_cache else None
+    ttl_map = {
+        RESULT_OK: args.ttl_ok,
+        RESULT_ALIVE: getattr(args, "ttl_alive", DEFAULT_TTLS[RESULT_ALIVE]),
+        "AGY-BLOCK": args.ttl_blocked,
+        RESULT_DEAD: args.ttl_dead,
+    }
+    cache = ResultCache.from_file(path=cache_path, ttl_map=ttl_map) if not args.no_cache else None
 
     if cache:
         ttl_txt = ", ".join(f"{k}={v // 3600}ч" if v > 0 else f"{k}=∞" for k, v in ttl_map.items())
         console.print(f"Кэш: {cache_path} (записей: {len(cache.entries)}, TTL: {ttl_txt})")
-        try:
+        with contextlib.suppress(Exception):
             enr = enrich_cached_ok_geo(cache)
             if enr > 0:
-                console.print(f"Кэш: обогащено гео-данными {enr} записей AGY-OK")
-        except Exception:
-            pass
+                console.print(f"Кэш: обогащено гео-данными {enr} записей")
 
     agy_model = args.agy_model or detect_best_agy_model(agy_bin, cache=cache)
     if agy_model:
@@ -404,37 +345,28 @@ def _setup_environment(args: argparse.Namespace) -> RuntimeContext:
 
     initial_cb: QuotaCircuitBreaker | None = None
     if not args.skip_precheck:
-        health_ok, quota_info = check_agy_health(agy_bin, model=agy_model)
-        if not health_ok:
+        health = check_agy_health(agy_bin, model=agy_model)
+        if not health.healthy:
             initial_cb = QuotaCircuitBreaker()
-            initial_cb.trip(quota_info.clean_note)
+            initial_cb.trip(health.quota_info.clean_note)
             console.print(
-                f"\n[bold yellow]⚠️ Внимание: квота agy исчерпана ({quota_info.clean_note})![/bold yellow]"
+                f"\n[bold yellow]⚠️ Внимание: квота agy исчерпана ({health.quota_info.clean_note})![/bold yellow]"
             )
-            if not args.no_pause and sys.stdin and sys.stdin.isatty():
-                prompt_text = "Продолжить проверку узлов в режиме preflight/geo (без agy) [y/N]? "
-                try:
-                    ans = input(prompt_text).strip().lower()
-                except (EOFError, KeyboardInterrupt):
-                    ans = ""
-                if ans not in ("y", "yes", "д", "да"):
-                    console.print("[dim]Проверка отменена пользователем.[/dim]")
-                    sys.exit(0)
-            else:
-                console.print(
-                    "[dim]Проверка будет выполнена в режиме preflight/geo (без обращений к agy).[/dim]"
-                )
+            console.print(
+                "[dim]Проверка будет выполнена в режиме Liveness/Geo (формирование proxy-alive.txt без agy).[/dim]"
+            )
 
     out_dir = args.out or Path.cwd()
     out_dir.mkdir(parents=True, exist_ok=True)
     report_path = out_dir / "report.md"
     import_path = out_dir / "proxy-ok.txt"
+    alive_path = out_dir / "proxy-alive.txt"
 
-    ver_sb, ver_xr = detect_throne_versions(default_throne_dir())
-    console.print(f"Версии движков Throne: sing-box v{ver_sb}, Xray v{ver_xr}")
+    versions = detect_throne_versions(default_throne_dir())
+    console.print(f"Версии движков Throne: sing-box v{versions.singbox}, Xray v{versions.xray}")
 
-    sb_exe, xr_exe = ensure_binaries(ver_sb, ver_xr, force=False)
-    console.print(f"Движки: {sb_exe}, {xr_exe}")
+    binaries = ensure_binaries(versions.singbox, versions.xray, force=False)
+    console.print(f"Движки: {binaries.singbox}, {binaries.xray}")
 
     gist_id = resolve_gist_id(getattr(args, "gist_id", None))
     if gist_id:
@@ -450,10 +382,11 @@ def _setup_environment(args: argparse.Namespace) -> RuntimeContext:
         ttl_map=ttl_map,
         report_path=report_path,
         import_path=import_path,
-        ver_sb=ver_sb,
-        ver_xr=ver_xr,
-        sb_exe=sb_exe,
-        xr_exe=xr_exe,
+        ver_sb=versions.singbox,
+        ver_xr=versions.xray,
+        sb_exe=binaries.singbox,
+        xr_exe=binaries.xray,
+        alive_path=alive_path,
         use_tcp_prefilter=not getattr(args, "no_tcp_prefilter", False),
         tcp_timeout=float(getattr(args, "tcp_timeout", 1.5)),
         tcp_concurrency=int(getattr(args, "tcp_concurrency", 100)),
@@ -462,16 +395,12 @@ def _setup_environment(args: argparse.Namespace) -> RuntimeContext:
         use_geo_precheck=not getattr(args, "no_geo_precheck", False),
         geo_precheck_timeout=float(getattr(args, "geo_precheck_timeout", 2.5)),
         check_web=bool(getattr(args, "check_web", False)),
+        chain=bool(getattr(args, "chain", True)),
+        chain_proxy=getattr(args, "chain_proxy", None),
+        chain_top=int(getattr(args, "chain_top", DEFAULT_CHAIN_TOP)),
         table_mode=str(getattr(args, "table", "ok")),
         table_limit=int(getattr(args, "table_limit", 20)),
         gist_id=gist_id,
-        antidpi=bool(getattr(args, "antidpi", True)),
-        antidpi_strategy=getattr(args, "antidpi_strategy", None),
-        antidpi_port=int(getattr(args, "antidpi_port", DEFAULT_RELAY_PORT)),
-        antidpi_limit=int(getattr(args, "antidpi_limit", 0)),
-        isp=getattr(args, "isp", None),
-        no_elevate=bool(getattr(args, "no_elevate", False)),
-        jobs=int(getattr(args, "jobs", 16)),
     )
 
 
@@ -484,18 +413,23 @@ class ServerSelection:
     warnings: list[str]
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class PoolProbeSummary:
+    completed: int
+    interrupted: bool
+
+
 def _collect_and_select_servers(
     args: argparse.Namespace,
-    groups: list[dict[str, Any]],
+    groups: list[ThroneGroup],
     cache: ResultCache | None,
     ttl_map: dict[str, int],
 ) -> ServerSelection | None:
-    selected = set(int(x) for x in args.group)
+    selected = {int(x) for x in args.group}
     if not selected:
         counts: dict[int, int] = {}
         for g in groups:
-            gid = g["id"]
-            counts[gid] = len(read_profiles_for_group(gid, g.get("name", "")))
+            counts[g.id] = len(read_profiles_for_group(g.id, g.name))
         selected = interactive_select(groups, counts)
         if not selected:
             return None
@@ -506,13 +440,13 @@ def _collect_and_select_servers(
     elif args.allow_insecure:
         filter_insecure = False
 
-    raw_servers, warnings = gather_sources(
+    gathered = gather_sources(
         groups,
         selected,
         no_fetch=args.no_fetch,
         filter_insecure=filter_insecure,
     )
-    servers = dedupe_servers(raw_servers)
+    servers = dedupe_servers(gathered.servers)
     if args.subset > 0:
         servers = servers[: args.subset]
 
@@ -528,21 +462,24 @@ def _collect_and_select_servers(
         if rec and getattr(args, "refresh_dead", False) and rec.get("result") == RESULT_DEAD:
             rec = None
         if rec:
-            res = rec.get("result", "")
+            res = str(rec.get("result", ""))
+            is_alive = res in (RESULT_OK, RESULT_ALIVE)
             s.result = res
-            s.country = rec.get("country", "")
-            s.ip_out = rec.get("ip_out", "")
-            s.country_code = rec.get("country_code", "")
-            s.city = rec.get("city", "")
-            s.org = rec.get("org", "")
-            s.latency_ms = rec.get("latency_ms", 0)
-            s.note = rec.get("note", "")
-            s.score = int(rec.get("score", 70 if res == RESULT_OK else 0))
-            s.state = str(rec.get("state", STATE_ACTIVE if res == RESULT_OK else STATE_DEAD))
+            s.country = str(rec.get("country", ""))
+            s.ip_out = str(rec.get("ip_out", ""))
+            s.country_code = str(rec.get("country_code", ""))
+            s.city = str(rec.get("city", ""))
+            s.org = str(rec.get("org", ""))
+            s.latency_ms = int(rec.get("latency_ms", 0))
+            s.note = str(rec.get("note", ""))
+            s.score = int(rec.get("score", 70 if is_alive else 0))
+            s.state = str(rec.get("state", STATE_ACTIVE if is_alive else STATE_DEAD))
             s.consecutive_fails = int(rec.get("consecutive_fails", 0))
             s.web_status = str(rec.get("web_status", ""))
             s.ingress_country_code = str(rec.get("ingress_country_code", ""))
             s.ingress_ip = str(rec.get("ingress_ip", ""))
+            s.via_chain = bool(rec.get("via_chain", False))
+            s.was_agy_ok = bool(rec.get("was_agy_ok", res == RESULT_OK or bool(rec.get("last_ok"))))
             s.from_cache = True
             cached_counts[res] = cached_counts.get(res, 0) + 1
             cached_unique_hosts.setdefault(res, set()).add(s.host_port)
@@ -554,15 +491,38 @@ def _collect_and_select_servers(
         to_probe=to_probe,
         cached_counts=cached_counts,
         cached_unique_hosts=cached_unique_hosts,
-        warnings=warnings,
+        warnings=gathered.warnings,
     )
 
 
-def _probe_worker(
+def _liveness_worker(
     bin_path: str,
     is_xray: bool,
-    import_obj: dict[str, Any],
-    timeouts: dict[str, float],
+    import_obj: dict[str, object],
+    timeouts: ProbeTimeouts | dict[str, float],
+    stop_event: threading.Event | None = None,
+    registry: ProcessRegistry | None = None,
+    chain_port: int | None = None,
+) -> ProbeOutcome:
+    port = alloc_port()
+    return run_liveness_probe(
+        engine_bin=bin_path,
+        is_xray=is_xray,
+        import_obj=import_obj,
+        port=port,
+        timeouts=timeouts,
+        stop_event=stop_event,
+        registry=registry,
+        chain_port=chain_port,
+    )
+
+
+def _agy_worker(
+    bin_path: str,
+    is_xray: bool,
+    import_obj: dict[str, object],
+    base_outcome: ProbeOutcome,
+    timeouts: ProbeTimeouts | dict[str, float],
     agy_bin: str,
     print_timeout: str,
     agy_model: str | None = None,
@@ -572,14 +532,15 @@ def _probe_worker(
     registry: ProcessRegistry | None = None,
     use_geo_precheck: bool = True,
     check_web: bool = False,
-    extra_outbounds: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
+    chain_port: int | None = None,
+) -> ProbeOutcome:
     port = alloc_port()
-    return run_probe(
+    return run_agy_probe(
         engine_bin=bin_path,
         is_xray=is_xray,
         import_obj=import_obj,
         port=port,
+        base_outcome=base_outcome,
         timeouts=timeouts,
         agy_bin=agy_bin,
         print_timeout=print_timeout,
@@ -590,166 +551,152 @@ def _probe_worker(
         registry=registry,
         use_geo_precheck=use_geo_precheck,
         check_web=check_web,
-        extra_outbounds=extra_outbounds,
+        chain_port=chain_port,
     )
 
 
-def _execute_probe_pool(
-    to_probe: list[Server],
-    jobs: int,
-    timeouts: dict[str, float],
-    ctx: RuntimeContext,
-    print_timeout: str,
-    cached_counts: dict[str, int] | None = None,
-    circuit_breaker: QuotaCircuitBreaker | None = None,
-    cached_unique_hosts: dict[str, set[str]] | None = None,
-) -> tuple[int, bool]:
-    cb = circuit_breaker or ctx.initial_circuit_breaker
-    cache_line = format_cached_counters(cached_counts or {}, cached_unique_hosts=cached_unique_hosts)
-    if cache_line:
-        console.print(f"[dim]{cache_line}[/dim]")
+def _run_tcp_stage(
+    candidates: list[Server],
+    *,
+    timeout: float,
+    max_workers: int,
+    stop_event: threading.Event,
+    chain_port: int | None = None,
+    desc: str = "Stage 0: L4 TCP предфильтр",
+) -> tuple[list[Server], int, bool]:
+    tcp_endpoints = {(s.server, s.server_port) for s in candidates if s.is_tcp_protocol}
+    if not tcp_endpoints:
+        return list(candidates), 0, False
 
-    # Счётчик результатов проверки движками (изолирован от кэша и Stage 0)
-    engine_counts: Counter[str] = Counter()
-    registry = ProcessRegistry()
-    stop_event = threading.Event()
-    concurrency = getattr(ctx, "agy_concurrency", 2)
-    agy_semaphore = threading.Semaphore(concurrency)
-    model = getattr(ctx, "agy_model", None)
-    completed_count = 0
-    interrupted = False
-
-    # Stage 0: Быстрый предварительный L4 TCP-фильтр (отсечение мёртвых хостов до запуска движков)
-    to_probe_engine: list[Server] = to_probe
-    if getattr(ctx, "use_tcp_prefilter", True) and to_probe:
-        tcp_endpoints = {(s.server, s.server_port) for s in to_probe if s.is_tcp_protocol}
-        if tcp_endpoints:
-            t0_tcp = time.perf_counter()
-            pbar_tcp = tqdm(
-                total=len(tcp_endpoints),
-                desc="L4 TCP предфильтр",
-                unit="host",
-                dynamic_ncols=True,
-            )
-            try:
-                tcp_results = batch_probe_tcp(
-                    tcp_endpoints,
-                    timeout=getattr(ctx, "tcp_timeout", 1.5),
-                    max_workers=getattr(ctx, "tcp_concurrency", 100),
-                    stop_event=stop_event,
-                    progress_callback=lambda _c, _t: pbar_tcp.update(1),
-                )
-            except KeyboardInterrupt:
-                interrupted = True
-                stop_event.set()
-                pbar_tcp.close()
-                return completed_count, interrupted
-            finally:
-                pbar_tcp.close()
-
-            dt_tcp = time.perf_counter() - t0_tcp
-            stage0_dead_cnt = 0
-            survivors: list[Server] = []
-            for s in to_probe:
-                if s.is_tcp_protocol:
-                    res = tcp_results.get((s.server, s.server_port))
-                    if res is not None:
-                        is_alive, tcp_lat, tcp_note = res
-                        if not is_alive:
-                            s.result = RESULT_DEAD
-                            s.latency_ms = tcp_lat
-                            s.note = tcp_note
-                            completed_count += 1
-                            stage0_dead_cnt += 1
-                            continue
-                survivors.append(s)
-
-            if stage0_dead_cnt:
-                dead_endpoints_cnt = sum(1 for is_alive, _, _ in tcp_results.values() if not is_alive)
-                console.print(
-                    f"[dim]L4 TCP-предфильтр: проверено {len(tcp_endpoints)} эндпоинтов, "
-                    f"отсеяно {stage0_dead_cnt} серверов ({dead_endpoints_cnt} узлов) за {dt_tcp:.1f} с[/dim]"
-                )
-            to_probe_engine = survivors
-
-    if not to_probe_engine or stop_event.is_set():
-        return completed_count, interrupted
-
-    # Stage 1: Полноценная проверка через движки sing-box / Xray (In-Memory)
-    # Фильтр представителей применяется только если Stage 0 TCP-предфильтр был отключён
-    tcp_prefilter_enabled = bool(getattr(ctx, "use_tcp_prefilter", True))
-    use_rep_filter = bool(getattr(ctx, "use_rep_filter", True)) and not tcp_prefilter_enabled
-    total = len(to_probe_engine)
-    pbar = tqdm(
-        total=total,
-        desc="Проверка движками",
-        unit="srv",
+    t0_tcp = time.perf_counter()
+    pbar_tcp = tqdm(
+        total=len(tcp_endpoints),
+        desc=desc,
+        unit="host",
         dynamic_ncols=True,
     )
+    try:
+        tcp_results = batch_probe_tcp(
+            tcp_endpoints,
+            timeout=timeout,
+            max_workers=max_workers,
+            stop_event=stop_event,
+            progress_callback=lambda _c, _t: pbar_tcp.update(1),
+            chain_port=chain_port,
+        )
+    except KeyboardInterrupt:
+        stop_event.set()
+        pbar_tcp.close()
+        return [], 0, True
+    finally:
+        pbar_tcp.close()
+
+    dt_tcp = time.perf_counter() - t0_tcp
+    dead_cnt = 0
+    survivors: list[Server] = []
+    for s in candidates:
+        if s.is_tcp_protocol:
+            res = tcp_results.get((s.server, s.server_port))
+            if res is not None and not res.alive:
+                if chain_port is None:
+                    s.result = RESULT_DEAD
+                    s.latency_ms = res.latency_ms
+                    s.note = res.note
+                dead_cnt += 1
+                continue
+        survivors.append(s)
+
+    if dead_cnt and chain_port is None:
+        dead_endpoints_cnt = sum(1 for r in tcp_results.values() if not r.alive)
+        console.print(
+            f"[dim]L4 TCP-предфильтр: проверено {len(tcp_endpoints)} эндпоинтов, "
+            f"отсеяно {dead_cnt} серверов ({dead_endpoints_cnt} узлов) за {dt_tcp:.1f} с[/dim]"
+        )
+    return survivors, dead_cnt, False
+
+
+def _run_liveness_stage(
+    candidates: list[Server],
+    *,
+    jobs: int,
+    timeouts: ProbeTimeouts | dict[str, float],
+    ctx: RuntimeContext,
+    stop_event: threading.Event,
+    registry: ProcessRegistry,
+    engine_counts: Counter[str],
+    use_rep_filter: bool = False,
+    chain_port: int | None = None,
+    desc: str = "Stage 1: Liveness (gstatic)",
+) -> tuple[list[Server], int, bool]:
+    if not candidates or stop_event.is_set():
+        return [], 0, False
+
+    total = len(candidates)
+    completed = 0
+    interrupted = False
+    alive_servers: list[Server] = []
+    pbar = tqdm(total=total, desc=desc, unit="srv", dynamic_ncols=True)
     pbar.set_postfix_str(format_live_counters(engine_counts), refresh=True)
 
-    def _apply_result(server: Server, future: concurrent.futures.Future[Any]) -> None:
-        nonlocal completed_count
+    def _apply_live(server: Server, future: concurrent.futures.Future[ProbeOutcome]) -> None:
+        nonlocal completed
+        prev_res = server.result
         try:
-            probe_res: dict[str, Any] = future.result()
+            outcome = future.result()
         except Exception as e:
-            server.result = RESULT_UNKNOWN
-            server.note = f"ошибка: {e}"
+            if chain_port is None:
+                server.result = RESULT_DEAD
+                server.note = f"ошибка: {e}"
         else:
-            server.result = probe_res["result"]
-            server.country = probe_res.get("country", "")
-            server.ip_out = probe_res.get("ip_out", "")
-            server.country_code = probe_res.get("country_code", "")
-            server.city = probe_res.get("city", "")
-            server.org = probe_res.get("org", "")
-            server.latency_ms = probe_res.get("latency_ms", 0)
-            server.note = probe_res.get("note", "")
-            server.web_status = probe_res.get("web_status", "")
-            server.ingress_country_code = probe_res.get("ingress_country_code", "")
-            server.ingress_ip = probe_res.get("ingress_ip", "")
-        completed_count += 1
-        engine_counts[server.result] += 1
+            if chain_port is not None and outcome.result == RESULT_DEAD:
+                pass
+            else:
+                if chain_port is not None and prev_res == RESULT_DEAD and engine_counts[RESULT_DEAD] > 0:
+                    engine_counts[RESULT_DEAD] -= 1
+                server.apply_outcome(outcome)
+                engine_counts[server.result] += 1
+                if server.result in (RESULT_ALIVE, RESULT_OK):
+                    alive_servers.append(server)
+        completed += 1
         pbar.set_postfix_str(format_live_counters(engine_counts), refresh=False)
         pbar.update(1)
 
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
 
-    def _submit_server(server: Server) -> concurrent.futures.Future[Any]:
-        bin_path = str(ctx.xr_exe if server.engine == "xray" else ctx.sb_exe)
+    def _submit(server: Server) -> concurrent.futures.Future[ProbeOutcome]:
+        bin_path = str(ctx.xr_exe if server.engine == EngineType.XRAY else ctx.sb_exe)
         return ex.submit(
-            _probe_worker,
+            _liveness_worker,
             bin_path,
-            server.engine == "xray",
+            server.engine == EngineType.XRAY,
             server.import_obj,
             timeouts,
-            ctx.agy_bin,
-            print_timeout,
-            agy_model=model,
-            agy_semaphore=agy_semaphore,
-            circuit_breaker=cb,
             stop_event=stop_event,
             registry=registry,
-            use_geo_precheck=getattr(ctx, "use_geo_precheck", True),
-            check_web=getattr(ctx, "check_web", False),
+            chain_port=chain_port,
         )
 
     try:
-        if use_rep_filter:
+        if use_rep_filter and chain_port is None:
             ep_to_servers: dict[tuple[str, int], list[Server]] = {}
-            for s in to_probe_engine:
+            for s in candidates:
                 ep_to_servers.setdefault((s.server, s.server_port), []).append(s)
 
-            representatives = [srvs[0] for srvs in ep_to_servers.values()]
-            siblings_map = {ep: srvs[1:] for ep, srvs in ep_to_servers.items() if len(srvs) > 1}
-            surviving_siblings: list[Server] = []
+            representatives: list[Server] = []
+            siblings_map: dict[tuple[str, int], list[Server]] = {}
+            for ep, srvs in ep_to_servers.items():
+                first_srv, *rest_srvs = srvs
+                representatives.append(first_srv)
+                if rest_srvs:
+                    siblings_map[ep] = rest_srvs
 
-            # 1a: Проверка представителей уникальных узлов
-            fut_map = {_submit_server(s): s for s in representatives}
+            surviving_siblings: list[Server] = []
+            fut_map = {_submit(s): s for s in representatives}
             for fut in concurrent.futures.as_completed(fut_map):
                 s = fut_map[fut]
                 if stop_event.is_set():
                     break
-                _apply_result(s, fut)
+                _apply_live(s, fut)
                 ep = (s.server, s.server_port)
                 if ep in siblings_map:
                     if s.result == RESULT_DEAD:
@@ -757,35 +704,33 @@ def _execute_probe_pool(
                             sib.result = RESULT_DEAD
                             sib.latency_ms = s.latency_ms
                             sib.note = f"отсев по узлу ({s.note})"
-                            completed_count += 1
+                            completed += 1
                             engine_counts[RESULT_DEAD] += 1
                             pbar.update(1)
                         pbar.set_postfix_str(format_live_counters(engine_counts), refresh=False)
                     else:
                         surviving_siblings.extend(siblings_map[ep])
 
-            # 1b: Проверка оставшихся профилей для живых узлов
             if surviving_siblings and not stop_event.is_set():
-                fut_map2 = {_submit_server(s): s for s in surviving_siblings}
+                fut_map2 = {_submit(s): s for s in surviving_siblings}
                 for fut in concurrent.futures.as_completed(fut_map2):
                     s = fut_map2[fut]
                     if stop_event.is_set():
                         break
-                    _apply_result(s, fut)
+                    _apply_live(s, fut)
         else:
-            fut_map = {_submit_server(s): s for s in to_probe_engine}
+            fut_map = {_submit(s): s for s in candidates}
             for fut in concurrent.futures.as_completed(fut_map):
                 s = fut_map[fut]
                 if stop_event.is_set():
                     break
-                _apply_result(s, fut)
+                _apply_live(s, fut)
     except KeyboardInterrupt:
         interrupted = True
-        msg = (
+        console.print(
             f"\n[bold yellow]Прерывание (Ctrl+C). Остановка задач "
-            f"(завершено {completed_count}/{total})...[/bold yellow]"
+            f"(завершено {completed}/{total})...[/bold yellow]"
         )
-        console.print(msg)
         stop_event.set()
         registry.kill_all()
         ex.shutdown(wait=False, cancel_futures=True)
@@ -798,8 +743,263 @@ def _execute_probe_pool(
         else:
             ex.shutdown(wait=True)
 
-    return completed_count, interrupted
+    return alive_servers, completed, interrupted
 
+
+def _run_agy_stage(
+    alive_servers: list[Server],
+    *,
+    jobs: int,
+    timeouts: ProbeTimeouts | dict[str, float],
+    ctx: RuntimeContext,
+    print_timeout: str,
+    agy_semaphore: threading.Semaphore,
+    cb: QuotaCircuitBreaker | None,
+    stop_event: threading.Event,
+    registry: ProcessRegistry,
+    engine_counts: Counter[str],
+    chain_port: int | None = None,
+    desc: str = "Stage 2: AGY (Gemini)",
+) -> tuple[int, bool]:
+    candidates = [s for s in alive_servers if s.result == RESULT_ALIVE]
+    if not candidates or stop_event.is_set():
+        return 0, False
+
+    total = len(candidates)
+    completed = 0
+    interrupted = False
+    model = getattr(ctx, "agy_model", None)
+    pbar = tqdm(total=total, desc=desc, unit="srv", dynamic_ncols=True)
+    pbar.set_postfix_str(format_live_counters(engine_counts), refresh=True)
+
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
+
+    def _submit(server: Server) -> concurrent.futures.Future[ProbeOutcome]:
+        bin_path = str(ctx.xr_exe if server.engine == EngineType.XRAY else ctx.sb_exe)
+        base_out = ProbeOutcome(
+            result=RESULT_ALIVE,
+            latency_ms=server.latency_ms,
+            country=server.country,
+            ip_out=server.ip_out,
+            country_code=server.country_code,
+            city=server.city,
+            org=server.org,
+            ingress_country_code=server.ingress_country_code,
+            ingress_ip=server.ingress_ip,
+            via_chain=server.via_chain,
+        )
+        return ex.submit(
+            _agy_worker,
+            bin_path,
+            server.engine == EngineType.XRAY,
+            server.import_obj,
+            base_out,
+            timeouts,
+            ctx.agy_bin,
+            print_timeout,
+            agy_model=model,
+            agy_semaphore=agy_semaphore,
+            circuit_breaker=cb,
+            stop_event=stop_event,
+            registry=registry,
+            use_geo_precheck=getattr(ctx, "use_geo_precheck", True),
+            check_web=getattr(ctx, "check_web", False),
+            chain_port=chain_port,
+        )
+
+    try:
+        fut_map = {_submit(s): s for s in candidates}
+        for fut in concurrent.futures.as_completed(fut_map):
+            s = fut_map[fut]
+            if stop_event.is_set():
+                break
+            if engine_counts[RESULT_ALIVE] > 0:
+                engine_counts[RESULT_ALIVE] -= 1
+            try:
+                outcome = fut.result()
+            except Exception as e:
+                s.result = RESULT_ALIVE
+                s.note = f"agy ошибка: {e}"
+            else:
+                s.apply_outcome(outcome)
+            engine_counts[s.result] += 1
+            completed += 1
+            pbar.set_postfix_str(format_live_counters(engine_counts), refresh=False)
+            pbar.update(1)
+    except KeyboardInterrupt:
+        interrupted = True
+        console.print(
+            f"\n[bold yellow]Прерывание (Ctrl+C). Остановка задач "
+            f"(завершено {completed}/{total})...[/bold yellow]"
+        )
+        stop_event.set()
+        registry.kill_all()
+        ex.shutdown(wait=False, cancel_futures=True)
+    finally:
+        pbar.close()
+        if interrupted:
+            stop_event.set()
+            registry.kill_all()
+            ex.shutdown(wait=False, cancel_futures=True)
+        else:
+            ex.shutdown(wait=True)
+
+    return completed, interrupted
+
+
+def _execute_probe_pool(
+    to_probe: list[Server],
+    jobs: int,
+    timeouts: ProbeTimeouts | dict[str, float],
+    ctx: RuntimeContext,
+    print_timeout: str,
+    cached_counts: dict[str, int] | None = None,
+    circuit_breaker: QuotaCircuitBreaker | None = None,
+    cached_unique_hosts: dict[str, set[str]] | None = None,
+    all_servers: list[Server] | None = None,
+) -> PoolProbeSummary:
+    cb = circuit_breaker or ctx.initial_circuit_breaker
+    cache_line = format_cached_counters(cached_counts or {}, cached_unique_hosts=cached_unique_hosts)
+    if cache_line:
+        console.print(f"[dim]{cache_line}[/dim]")
+
+    if not to_probe:
+        return PoolProbeSummary(completed=0, interrupted=False)
+
+    engine_counts: Counter[str] = Counter()
+    registry = ProcessRegistry()
+    stop_event = threading.Event()
+    concurrency = getattr(ctx, "agy_concurrency", 2)
+    agy_semaphore = threading.Semaphore(concurrency)
+    completed_count = 0
+
+    # Stage 0: Прямой L4 TCP-предфильтр
+    to_probe_stage1 = list(to_probe)
+    if getattr(ctx, "use_tcp_prefilter", True):
+        survivors, dead_stage0, interrupted = _run_tcp_stage(
+            to_probe,
+            timeout=getattr(ctx, "tcp_timeout", 1.5),
+            max_workers=getattr(ctx, "tcp_concurrency", 100),
+            stop_event=stop_event,
+            chain_port=None,
+            desc="Stage 0: L4 TCP предфильтр",
+        )
+        completed_count += dead_stage0
+        if interrupted:
+            return PoolProbeSummary(completed=completed_count, interrupted=True)
+        to_probe_stage1 = survivors
+
+    # Stage 1: Прямая проверка проходимости туннеля по URL (gstatic.com/generate_204)
+    tcp_prefilter_enabled = bool(getattr(ctx, "use_tcp_prefilter", True))
+    use_rep_filter = bool(getattr(ctx, "use_rep_filter", True)) and not tcp_prefilter_enabled
+    alive_direct, done_s1, interrupted = _run_liveness_stage(
+        to_probe_stage1,
+        jobs=jobs,
+        timeouts=timeouts,
+        ctx=ctx,
+        stop_event=stop_event,
+        registry=registry,
+        engine_counts=engine_counts,
+        use_rep_filter=use_rep_filter,
+        chain_port=None,
+        desc="Stage 1: Liveness (gstatic)",
+    )
+    completed_count += done_s1
+    if interrupted:
+        return PoolProbeSummary(completed=completed_count, interrupted=True)
+
+    pool_for_export = all_servers if all_servers is not None else to_probe
+    if getattr(ctx, "alive_path", None) and alive_direct:
+        with contextlib.suppress(OSError):
+            write_import_file(ctx.cache, ctx.alive_path, fallback_servers=pool_for_export, alive_only=True)
+
+    # Stage 2: Прямая проверка живых серверов на работу с Gemini API (agy)
+    if alive_direct and not stop_event.is_set():
+        _done_s2, interrupted = _run_agy_stage(
+            alive_direct,
+            jobs=jobs,
+            timeouts=timeouts,
+            ctx=ctx,
+            print_timeout=print_timeout,
+            agy_semaphore=agy_semaphore,
+            cb=cb,
+            stop_event=stop_event,
+            registry=registry,
+            engine_counts=engine_counts,
+            chain_port=None,
+            desc="Stage 2: AGY (Gemini)",
+        )
+        if interrupted:
+            return PoolProbeSummary(completed=completed_count, interrupted=True)
+        if getattr(ctx, "import_path", None):
+            with contextlib.suppress(OSError):
+                write_import_file(ctx.cache, ctx.import_path, fallback_servers=pool_for_export, alive_only=False)
+
+    # Stage 3: Повторная проверка упавших (DEAD) серверов через цепочку живых прокси
+    dead_candidates = [s for s in to_probe if s.result == RESULT_DEAD]
+    if getattr(ctx, "chain", True) and dead_candidates and not stop_event.is_set():
+        chain_proxies = select_chain_proxies(
+            pool_for_export,
+            top_n=getattr(ctx, "chain_top", DEFAULT_CHAIN_TOP),
+            query=getattr(ctx, "chain_proxy", None),
+        )
+        if chain_proxies:
+            proxy_labels = ", ".join(s.host_port for s in chain_proxies[:3])
+            more = f" +{len(chain_proxies) - 3}" if len(chain_proxies) > 3 else ""
+            console.print(
+                f"[dim]Stage 3 (Chain Retry): мост через {len(chain_proxies)} прокси "
+                f"({proxy_labels}{more}) для {len(dead_candidates)} DEAD-серверов...[/dim]"
+            )
+            start_tm = timeouts.start if isinstance(timeouts, ProbeTimeouts) else float(timeouts.get("start", 12.0))
+            try:
+                with ChainBridge(
+                    chain_proxies,
+                    sb_exe=ctx.sb_exe,
+                    xr_exe=ctx.xr_exe,
+                    start_timeout=start_tm,
+                ) as bridge:
+                    chain_tcp_survivors = dead_candidates
+                    if getattr(ctx, "use_tcp_prefilter", True):
+                        chain_tcp_survivors, _dead_3a, interrupted = _run_tcp_stage(
+                            dead_candidates,
+                            timeout=max(getattr(ctx, "tcp_timeout", 1.5), 2.5),
+                            max_workers=getattr(ctx, "tcp_concurrency", 100),
+                            stop_event=stop_event,
+                            chain_port=bridge.port,
+                            desc="Stage 3a: Chain TCP",
+                        )
+                    if not interrupted and chain_tcp_survivors:
+                        alive_chained, _done_3b, interrupted = _run_liveness_stage(
+                            chain_tcp_survivors,
+                            jobs=jobs,
+                            timeouts=timeouts,
+                            ctx=ctx,
+                            stop_event=stop_event,
+                            registry=registry,
+                            engine_counts=engine_counts,
+                            use_rep_filter=False,
+                            chain_port=bridge.port,
+                            desc="Stage 3b: Chain Liveness",
+                        )
+                        if not interrupted and alive_chained:
+                            _done_3c, interrupted = _run_agy_stage(
+                                alive_chained,
+                                jobs=jobs,
+                                timeouts=timeouts,
+                                ctx=ctx,
+                                print_timeout=print_timeout,
+                                agy_semaphore=agy_semaphore,
+                                cb=cb,
+                                stop_event=stop_event,
+                                registry=registry,
+                                engine_counts=engine_counts,
+                                chain_port=bridge.port,
+                                desc="Stage 3c: Chain AGY",
+                            )
+            except (OSError, RuntimeError, ValueError) as exc:
+                console.print(f"[yellow]⚠️ Stage 3 пропущен: не удалось запустить мост цепочки ({exc})[/yellow]")
+
+    return PoolProbeSummary(completed=completed_count, interrupted=interrupted)
 
 
 MIN_PROBED_FOR_OUTAGE_GUARD: int = 5
@@ -840,10 +1040,10 @@ def _sync_and_save_cache(
         if not s.result:
             continue
         if outage_detected and s.result == RESULT_DEAD:
-            cur = ctx.cache.entries.get(s.cache_key) or ctx.cache.entries.get(s.host_port)
+            cur = ctx.cache.entries.get(s.cache_key)
             if cur and (
                 cur.get("state") in (STATE_ACTIVE, STATE_DEGRADED)
-                or cur.get("result") == RESULT_OK
+                or cur.get("result") in (RESULT_OK, RESULT_ALIVE)
             ):
                 continue
         ctx.cache.update_from_server(s)
@@ -873,7 +1073,7 @@ def _finalize_and_report(
         warnings = list(warnings)
         warnings.append(
             f"Во время проверки была исчерпана индивидуальная квота agy ({circuit_breaker.reason}). "
-            f"Последующие проверки agy пропущены, серверы протестированы по preflight/geo."
+            f"Последующие проверки agy пропущены, живые туннели сохранены в proxy-alive.txt."
         )
 
     outage_detected = _sync_and_save_cache(ctx, servers, to_probe)
@@ -886,9 +1086,11 @@ def _finalize_and_report(
 
     cache_note = ""
     if ctx.cache:
-        ttl_txt = ", ".join(f"{k}: {v // 3600} ч" if v > 0 else f"{k}: не устаревает" for k, v in ctx.ttl_map.items())
+        ttl_txt = ", ".join(
+            f"{k}: {v // 3600} ч" if v > 0 else f"{k}: не устаревает" for k, v in ctx.ttl_map.items()
+        )
         cache_note = (
-            f"Серверы с кешируемыми результатами (AGY-OK/AGY-BLOCK/DEAD) берутся из кэша ({ctx.cache_path}) "
+            f"Серверы с кешируемыми результатами (AGY-OK/ALIVE/AGY-BLOCK/DEAD) берутся из кэша ({ctx.cache_path}) "
             f"и не перепроверяются до истечения TTL по типу: {ttl_txt}; "
             f"принудительная перепроверка всех — с --refresh-cache, только упавших (DEAD) — с --refresh-dead."
         )
@@ -906,11 +1108,17 @@ def _finalize_and_report(
         cached_unique_hosts=cached_unique_hosts,
         stats=stats,
     )
-    nb, nx = write_import_file(
+    alive_counts = write_import_file(
+        ctx.cache,
+        ctx.alive_path,
+        fallback_servers=servers,
+        alive_only=True,
+    )
+    ok_counts = write_import_file(
         ctx.cache,
         ctx.import_path,
         fallback_servers=servers,
-        relay_port=ctx.antidpi_port,
+        alive_only=False,
     )
 
     gist_res = None
@@ -923,12 +1131,14 @@ def _finalize_and_report(
         cached_counts,
         ctx.report_path,
         ctx.import_path,
-        nb,
-        nx,
+        ok_counts.singbox,
+        ok_counts.xray,
         dt,
         cached_unique_hosts=cached_unique_hosts,
         stats=stats,
         gist_res=gist_res,
+        alive_path=ctx.alive_path,
+        alive_counts=alive_counts,
     )
 
 
@@ -937,7 +1147,7 @@ def _run_clear_dead(args: argparse.Namespace) -> None:
     if not cache_path.is_file():
         console.print(f"[yellow]Файл кэша {cache_path} не найден.[/yellow]")
         return
-    cache = ResultCache(path=cache_path)
+    cache = ResultCache.from_file(path=cache_path)
     removed = cache.clear_dead()
     console.print(
         f"[green]✓ Из кэша {cache_path.name} удалено {removed} записей со статусом DEAD. "
@@ -967,21 +1177,21 @@ def _run_probe_pipeline(args: argparse.Namespace, *, interactive_loop: bool = Fa
     cached_counts = selection.cached_counts
     cached_unique_hosts = selection.cached_unique_hosts
     warnings = selection.warnings
-    timeouts = {
-        "start": min(args.timeout, 12.0),
-        "preflight": args.preflight_timeout,
-        "geo_precheck": args.geo_precheck_timeout,
-        "probe": args.timeout,
-        "geo": min(args.timeout, 10.0),
-        "web_check": 3.5,
-    }
+    timeouts = ProbeTimeouts(
+        start=min(args.timeout, 12.0),
+        preflight=args.preflight_timeout,
+        geo_precheck=args.geo_precheck_timeout,
+        probe=args.timeout,
+        geo=min(args.timeout, 10.0),
+        web_check=3.5,
+    )
     print_timeout = args.print_timeout
     if print_timeout == AGY_PRINT_TIMEOUT_DEFAULT and args.timeout != 35.0:
         print_timeout = f"{int(args.timeout)}s"
     t0 = time.time()
 
     circuit_breaker = ctx.initial_circuit_breaker or QuotaCircuitBreaker()
-    _completed_count, interrupted = _execute_probe_pool(
+    summary = _execute_probe_pool(
         to_probe=to_probe,
         jobs=args.jobs,
         timeouts=timeouts,
@@ -990,34 +1200,10 @@ def _run_probe_pipeline(args: argparse.Namespace, *, interactive_loop: bool = Fa
         cached_counts=cached_counts,
         circuit_breaker=circuit_breaker,
         cached_unique_hosts=cached_unique_hosts,
+        all_servers=servers,
     )
 
-    pre_sync_entries = copy.deepcopy(ctx.cache.entries) if ctx.cache is not None else None
-
-    _sync_and_save_cache(ctx, servers, to_probe, label="Stage 1")
-    if ctx.import_path and ctx.cache:
-        with contextlib.suppress(Exception):
-            write_import_file(
-                ctx.cache,
-                ctx.import_path,
-                fallback_servers=servers,
-                relay_port=ctx.antidpi_port,
-            )
-
-    if not interrupted and ctx.antidpi:
-        execute_antidpi_stage(
-            servers=servers,
-            to_probe=to_probe,
-            ctx=ctx,
-            timeouts=timeouts,
-            print_timeout=print_timeout,
-            circuit_breaker=circuit_breaker,
-        )
-
     dt = time.time() - t0
-
-    if ctx.cache is not None and pre_sync_entries is not None:
-        ctx.cache.entries = pre_sync_entries
 
     _finalize_and_report(
         ctx=ctx,
@@ -1026,12 +1212,12 @@ def _run_probe_pipeline(args: argparse.Namespace, *, interactive_loop: bool = Fa
         warnings=warnings,
         dt=dt,
         cached_counts=cached_counts,
-        interrupted=interrupted,
+        interrupted=summary.interrupted,
         circuit_breaker=circuit_breaker,
         cached_unique_hosts=cached_unique_hosts,
     )
 
-    if interrupted:
+    if summary.interrupted:
         if not interactive_loop:
             sys.exit(130)
         return
@@ -1044,11 +1230,6 @@ def _has_direct_cli_mode(args: argparse.Namespace, raw_argv: list[str]) -> bool:
     """Определяет, передан ли явный режим запуска через аргументы CLI."""
     if (
         getattr(args, "clear_dead", False)
-        or getattr(args, "update_catalogue", False)
-        or getattr(args, "serve", False)
-        or getattr(args, "stop_relay", False)
-        or getattr(args, "status_relay", False)
-        or getattr(args, "calibrate", None) is not None
         or getattr(args, "group", None)
         or getattr(args, "subset", 0) > 0
         or getattr(args, "refresh_cache", False)
@@ -1059,7 +1240,6 @@ def _has_direct_cli_mode(args: argparse.Namespace, raw_argv: list[str]) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
-    disable_quick_edit_mode()
     load_dotenv()
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
     args = build_arg_parser().parse_args(raw_argv)
@@ -1070,63 +1250,20 @@ def main(argv: list[str] | None = None) -> int:
             with contextlib.suppress(ValueError):
                 recfg(encoding="utf-8", errors="replace")
 
-    if getattr(args, "stage2_worker", None):
-        rc = run_stage2_worker(
-            task_file=Path(args.stage2_worker),
-            log_file=Path(args.log_output) if getattr(args, "log_output", None) else None,
-        )
-        sys.exit(rc)
-
     if getattr(args, "clear_dead", False):
         _run_clear_dead(args)
         return 0
-
-    if getattr(args, "status_relay", False):
-        return print_relay_status(args)
-
-    if getattr(args, "stop_relay", False):
-        return stop_relay_service(args)
-
-    if getattr(args, "update_catalogue", False):
-        rc = run_catalogue_update()
-        if rc != 0:
-            sys.exit(rc)
-        return rc
-
-    if getattr(args, "calibrate", None) is not None:
-        return run_calibration(args)
-
-    if getattr(args, "serve", False):
-        return run_relay_service(args)
 
     if _has_direct_cli_mode(args, raw_argv) or not (sys.stdin and sys.stdin.isatty()):
         _run_probe_pipeline(args, interactive_loop=False)
         return 0
 
-    # Интерактивный цикл главного меню TUI (при запуске run.cmd / pxp без аргументов)
     while True:
-        try:
-            action = select_main_action_interactive(relay_port=args.antidpi_port)
-        except TypeError:
-            action = select_main_action_interactive()
+        action = select_main_action_interactive()
         if action == "exit":
             break
         if action == "probe":
             _run_probe_pipeline(args, interactive_loop=True)
-        elif action == "serve":
-            args.detach = True
-            run_relay_service(args)
-            args.detach = False
-        elif action == "stop_relay":
-            stop_relay_service(args)
-        elif action == "calibrate":
-            lvl = select_calibration_level_interactive()
-            if lvl is not None:
-                args.calibrate = lvl
-                run_calibration(args)
-                args.calibrate = None
-        elif action == "update_catalogue":
-            run_catalogue_update()
         elif action == "clear_dead":
             _run_clear_dead(args)
     return 0
@@ -1140,7 +1277,7 @@ def cli_entrypoint() -> None:
     except SystemExit as exc:
         if exc.code not in (0, 130, None):
             if isinstance(exc.code, str):
-                print(f"\nОшибка: {exc.code}", file=sys.stderr)
+                console.print(f"\n[bold red]Ошибка: {exc.code}[/bold red]")
             if "--no-pause" not in sys.argv:
                 pause_on_exit()
         raise

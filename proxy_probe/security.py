@@ -15,10 +15,10 @@ import enum
 import ipaddress
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from .models import Server
+from .models import EngineType, Server
+from .parsers import extract_host_port
 
 __all__ = [
     "STREAM_CIPHERS",
@@ -149,8 +149,7 @@ def _evaluate_shadowsocks_method(method: str, transport: str) -> SecurityInfo:
 def _evaluate_xray_security(
     server_obj: dict[str, Any],
     transport: str,
-    host: str,
-) -> tuple[SecurityInfo, str]:
+) -> SecurityInfo:
     ss = server_obj.get("streamSettings")
     if not isinstance(ss, dict):
         ss = {}
@@ -162,10 +161,9 @@ def _evaluate_xray_security(
     settings = server_obj.get("settings")
     if not isinstance(settings, dict):
         settings = {}
-    resolved_host = host or str(settings.get("address", ""))
 
     if sec == "reality":
-        return SecurityInfo(label="Reality", transport=transport, level=SecurityLevel.SECURE), resolved_host
+        return SecurityInfo(label="Reality", transport=transport, level=SecurityLevel.SECURE)
     if sec in ("tls", "xtls"):
         tls_settings = ss.get("tlsSettings")
         if not isinstance(tls_settings, dict):
@@ -178,23 +176,23 @@ def _evaluate_xray_security(
             or (isinstance(pinned_name, str) and pinned_name.strip())
         )
         if allow_insecure and not pinned:
-            return SecurityInfo(label="Insecure TLS", transport=transport, level=SecurityLevel.WEAK), resolved_host
-        return SecurityInfo(label="TLS", transport=transport, level=SecurityLevel.SECURE), resolved_host
+            return SecurityInfo(label="Insecure TLS", transport=transport, level=SecurityLevel.WEAK)
+        return SecurityInfo(label="TLS", transport=transport, level=SecurityLevel.SECURE)
 
     protocol = str(server_obj.get("protocol", "")).lower()
     if protocol == "shadowsocks":
         method = str(settings.get("method", "")).lower()
-        return _evaluate_shadowsocks_method(method, transport), resolved_host
+        return _evaluate_shadowsocks_method(method, transport)
     if protocol == "wireguard":
-        return SecurityInfo(label="Encrypted", transport=transport, level=SecurityLevel.SECURE), resolved_host
+        return SecurityInfo(label="Encrypted", transport=transport, level=SecurityLevel.SECURE)
     if protocol == "vless":
         enc = str(settings.get("encryption", "")).lower()
         if enc and enc != "none":
-            return SecurityInfo(label="Encrypted", transport=transport, level=SecurityLevel.SECURE), resolved_host
-        return SecurityInfo(label="Raw", transport=transport, level=SecurityLevel.NONE), resolved_host
+            return SecurityInfo(label="Encrypted", transport=transport, level=SecurityLevel.SECURE)
+        return SecurityInfo(label="Raw", transport=transport, level=SecurityLevel.NONE)
     if protocol == "vmess":
-        return SecurityInfo(label="Insecure", transport=transport, level=SecurityLevel.WEAK), resolved_host
-    return SecurityInfo(label="Raw", transport=transport, level=SecurityLevel.NONE), resolved_host
+        return SecurityInfo(label="Insecure", transport=transport, level=SecurityLevel.WEAK)
+    return SecurityInfo(label="Raw", transport=transport, level=SecurityLevel.NONE)
 
 
 def _evaluate_singbox_security(server_obj: dict[str, Any], transport: str) -> SecurityInfo:
@@ -241,25 +239,28 @@ def _evaluate_singbox_security(server_obj: dict[str, Any], transport: str) -> Se
     return SecurityInfo(label="Raw", transport=transport, level=SecurityLevel.NONE)
 
 
-def evaluate_security(server_or_obj: Server | dict[str, Any], engine: str = "sing-box") -> SecurityInfo:
+def evaluate_security(server_or_obj: Server | dict[str, Any], engine: str = EngineType.SINGBOX) -> SecurityInfo:
     """Определяет уровень безопасности сервера согласно правилам Throne."""
-    if hasattr(server_or_obj, "import_obj"):
+    if isinstance(server_or_obj, Server):
         server_obj = server_or_obj.import_obj
-        eng = getattr(server_or_obj, "engine", engine)
-        host = getattr(server_or_obj, "server", "")
+        eng = server_or_obj.engine or engine
+        host = server_or_obj.server
     else:
         server_obj = server_or_obj
         eng = engine
-        host = str(server_obj.get("server", "")) if isinstance(server_obj, dict) else ""
+        host = ""
 
     if not isinstance(server_obj, dict):
         return SecurityInfo(label="Unknown", level=SecurityLevel.UNKNOWN)
 
+    if not host:
+        host = extract_host_port(server_obj).host
+
     transport = _extract_transport_name(server_obj["transport"]) if "transport" in server_obj else ""
-    is_xray = eng == "xray" or "streamSettings" in server_obj or server_obj.get("protocol") == "vless"
+    is_xray = eng == EngineType.XRAY or "streamSettings" in server_obj or server_obj.get("protocol") == "vless"
 
     if is_xray:
-        info, host = _evaluate_xray_security(server_obj, transport, host)
+        info = _evaluate_xray_security(server_obj, transport)
     else:
         info = _evaluate_singbox_security(server_obj, transport)
 
@@ -269,6 +270,6 @@ def evaluate_security(server_or_obj: Server | dict[str, Any], engine: str = "sin
     return info
 
 
-def is_insecure_server(server_or_obj: Server | dict[str, Any], engine: str = "sing-box") -> bool:
+def is_insecure_server(server_or_obj: Server | dict[str, Any], engine: str = EngineType.SINGBOX) -> bool:
     """Возвращает True, если сервер небезопасен (isInsecure в Throne)."""
     return evaluate_security(server_or_obj, engine).is_insecure

@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections import deque
 from collections.abc import Callable
@@ -18,6 +19,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
+from .chain import apply_chain_detour, probe_tcp_via_socks5
 from .engines import (
     build_singbox_config,
     build_xray_config,
@@ -25,11 +27,13 @@ from .engines import (
     wait_port,
     xray_shorthand_to_v2ray,
 )
-from .ip_lookup import lookup_ip_info
+from .ip_lookup import IpLookupError, lookup_ip_info
 from .models import (
     BLOCK_MARKERS,
     DEAD_PATTERNS,
     GEO_PRECHECK_URL,
+    LIVENESS_URL,
+    RESULT_ALIVE,
     RESULT_BLOCK,
     RESULT_DEAD,
     RESULT_OK,
@@ -39,10 +43,24 @@ from .models import (
     WEB_STATUS_BLOCKED,
     WEB_STATUS_CAPTCHA,
     WEB_STATUS_OK,
+    AgyCliResult,
+    AgyHealthStatus,
+    GeoCheckResult,
+    GeoLocation,
+    HttpTunnelResponse,
+    IngressGeo,
+    ProbeOutcome,
+    ProbeTimeouts,
     QuotaInfo,
+    TcpProbeResult,
+    WebProbeResult,
     parse_quota_info,
 )
 from .parsers import USER_AGENT, extract_host_port
+
+PREFLIGHT_URL = LIVENESS_URL
+AGY_PROMPT = "Reply with only the word OK"
+AGY_PRINT_TIMEOUT_DEFAULT = "45s"
 
 
 class QuotaCircuitBreaker:
@@ -89,7 +107,7 @@ class ProcessRegistry:
             procs = list(self._procs)
             self._procs.clear()
         for p in procs:
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(OSError):
                 p.kill()
 
     @property
@@ -126,17 +144,14 @@ FLASH_PREFERENCE_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"flash.*low", re.IGNORECASE),
     re.compile(r"flash.*medium", re.IGNORECASE),
     re.compile(r"flash", re.IGNORECASE),
+    re.compile(r"hydrogen.*low", re.IGNORECASE),
+    re.compile(r"hydrogen.*medium", re.IGNORECASE),
+    re.compile(r"hydrogen", re.IGNORECASE),
 ]
 
 
 def resolve_lightest_flash_model(model_names: list[str]) -> str | None:
-    """Выбирает наиболее экономичную Flash-модель из списка доступных.
-
-    Приоритет:
-    1. Модели с маркером flash.*low (например, gemini-3.8-flash-low)
-    2. Модели с маркером flash.*medium (например, gemini-3.8-flash-medium)
-    3. Любая модель с маркером flash
-    """
+    """Выбирает наиболее экономичную модель (приоритет: flash -> hydrogen, low -> medium -> любая)."""
     for pat in FLASH_PREFERENCE_PATTERNS:
         for name in model_names:
             if pat.search(name):
@@ -144,23 +159,7 @@ def resolve_lightest_flash_model(model_names: list[str]) -> str | None:
     return None
 
 
-@cache
-def detect_best_agy_model(agy_bin: str, cache: Any = None) -> str | None:
-    """Определяет наилучшую легковесную модель через 'agy models' с поддержкой кэша метаданных."""
-    env_model = os.environ.get("AGY_MODEL")
-    if env_model:
-        return env_model.strip()
-
-    if cache is not None:
-        try:
-            cached_model = cache.get_meta("best_model")
-            saved_at = float(cache.get_meta("best_model_saved_at", 0))
-            if cached_model and isinstance(cached_model, str) and (time.time() - saved_at < 86400):
-                return cached_model
-        except Exception:
-            pass
-
-    matched: str | None = None
+def _query_agy_models_cli(agy_bin: str) -> list[str]:
     try:
         proc = subprocess.run(
             [agy_bin, "models"],
@@ -177,18 +176,35 @@ def detect_best_agy_model(agy_bin: str, cache: Any = None) -> str | None:
                     continue
                 parts = line.split()
                 if parts:
-                    names.append(parts[0])
-            matched = resolve_lightest_flash_model(names)
-    except Exception:
+                    first_part, *_ = parts
+                    names.append(first_part)
+            return names
+    except (OSError, subprocess.SubprocessError):
         pass
+    return []
+
+
+def detect_best_agy_model(agy_bin: str, cache: Any = None) -> str | None:
+    """Определяет наилучшую легковесную модель через 'agy models' с поддержкой кэша метаданных (P.7)."""
+    env_model = os.environ.get("AGY_MODEL")
+    if env_model:
+        return env_model.strip()
+
+    if cache is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            cached_model = cache.get_meta("best_model")
+            saved_at = float(cache.get_meta("best_model_saved_at", 0))
+            if cached_model and isinstance(cached_model, str) and (time.time() - saved_at < 86400):
+                return cached_model
+
+    names = _query_agy_models_cli(agy_bin)
+    matched = resolve_lightest_flash_model(names)
 
     if matched and cache is not None:
-        try:
+        with contextlib.suppress(OSError, TypeError, ValueError):
             cache.set_meta("best_model", matched)
             cache.set_meta("best_model_saved_at", time.time())
             cache.save()
-        except Exception:
-            pass
     return matched
 
 
@@ -196,7 +212,7 @@ def check_agy_health(
     agy_bin: str,
     model: str | None = None,
     timeout: float = 15.0,
-) -> tuple[bool, QuotaInfo]:
+) -> AgyHealthStatus:
     """Быстрая проверка доступности квоты agy перед запуском пула."""
     cmd = [
         agy_bin,
@@ -221,14 +237,10 @@ def check_agy_health(
         combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
         quota_info = parse_quota_info(combined)
         if quota_info.is_exhausted:
-            return False, quota_info
-        return True, quota_info
-    except Exception:
-        return True, QuotaInfo(is_exhausted=False)
-
-
-AGY_PROMPT = "Reply with only the word OK"
-AGY_PRINT_TIMEOUT_DEFAULT = "45s"
+            return AgyHealthStatus(healthy=False, quota_info=quota_info)
+        return AgyHealthStatus(healthy=True, quota_info=quota_info)
+    except (OSError, subprocess.SubprocessError):
+        return AgyHealthStatus(healthy=True, quota_info=QuotaInfo(is_exhausted=False))
 
 
 def classify_agy(out: str, rc: int) -> str:
@@ -260,9 +272,9 @@ def agy_probe(
     model: str | None = None,
     stop_event: threading.Event | None = None,
     registry: ProcessRegistry | None = None,
-) -> tuple[str, int]:
+) -> AgyCliResult:
     if stop_event is not None and stop_event.is_set():
-        return "", -1
+        return AgyCliResult(output="", returncode=-1)
     env = dict(os.environ)
     proxy_url = f"http://127.0.0.1:{port}"
     for key in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
@@ -293,49 +305,43 @@ def agy_probe(
             if registry is not None:
                 registry.register(proc)
             try:
-                stdout_data, stderr_data = proc.communicate(timeout=total_timeout)
+                comm_pair = proc.communicate(timeout=total_timeout)
+                stdout_data, stderr_data = comm_pair
                 if stop_event is not None and stop_event.is_set():
-                    return "", -1
+                    return AgyCliResult(output="", returncode=-1)
                 out_txt = stdout_data.decode("utf-8", errors="replace").strip() if stdout_data else ""
                 err_txt = stderr_data.decode("utf-8", errors="replace").strip() if stderr_data else ""
                 combined = f"{out_txt}\n{err_txt}" if out_txt and err_txt else (out_txt or err_txt)
-                return combined, proc.returncode
+                return AgyCliResult(output=combined, returncode=proc.returncode)
             except subprocess.TimeoutExpired:
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(OSError):
                     proc.kill()
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
                     proc.communicate()
-                return "", -1
+                return AgyCliResult(output="", returncode=-1)
             finally:
                 if registry is not None:
                     registry.unregister(proc)
         except OSError as e:
-            return str(e), -2
+            return AgyCliResult(output=str(e), returncode=-2)
 
 
-PREFLIGHT_URL = "https://www.google.com/generate_204"
-
-
-def probe_tcp_port(host: str, port: int, timeout: float = 1.5) -> tuple[bool, int, str]:
-    """Проверяет доступность удалённого хоста по L4 TCP (3-way handshake).
-
-    Возвращает:
-        (is_alive, latency_ms, error_note)
-    """
+def probe_tcp_port(host: str, port: int, timeout: float = 1.5) -> TcpProbeResult:
+    """Проверяет доступность удалённого хоста по L4 TCP (3-way handshake)."""
     t0 = time.perf_counter()
     try:
         with socket.create_connection((host, port), timeout=timeout):
             latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
-            return True, latency_ms, ""
+            return TcpProbeResult(alive=True, latency_ms=latency_ms, note="")
     except TimeoutError:
-        return False, 0, "tcp: таймаут соединения (хост не отвечает)"
+        return TcpProbeResult(alive=False, latency_ms=0, note="tcp: таймаут соединения (хост не отвечает)")
     except ConnectionRefusedError:
-        return False, 0, "tcp: соединение сброшено (порт закрыт)"
+        return TcpProbeResult(alive=False, latency_ms=0, note="tcp: соединение сброшено (порт закрыт)")
     except socket.gaierror:
-        return False, 0, "tcp: ошибка разрешения доменного имени (DNS)"
+        return TcpProbeResult(alive=False, latency_ms=0, note="tcp: ошибка разрешения доменного имени (DNS)")
     except OSError as e:
         err_msg = str(e.strerror or e).strip()
-        return False, 0, f"tcp: ошибка сокета ({err_msg})"
+        return TcpProbeResult(alive=False, latency_ms=0, note=f"tcp: ошибка сокета ({err_msg})")
 
 
 def batch_probe_tcp(
@@ -344,13 +350,10 @@ def batch_probe_tcp(
     max_workers: int = 100,
     stop_event: threading.Event | None = None,
     progress_callback: Callable[[int, int], Any] | None = None,
-) -> dict[tuple[str, int], tuple[bool, int, str]]:
-    """Параллельно проверяет доступность множества уникальных TCP-эндпоинтов (host, port).
-
-    Возвращает:
-        dict[(host, port) -> (is_alive, latency_ms, error_note)]
-    """
-    results: dict[tuple[str, int], tuple[bool, int, str]] = {}
+    chain_port: int | None = None,
+) -> dict[tuple[str, int], TcpProbeResult]:
+    """Параллельно проверяет доступность уникальных TCP-эндпоинтов напрямую или через SOCKS5-мост."""
+    results: dict[tuple[str, int], TcpProbeResult] = {}
     if not endpoints:
         return results
 
@@ -358,9 +361,14 @@ def batch_probe_tcp(
     completed = 0
     workers = min(max_workers, max(1, total))
 
+    def _probe_one(host: str, port: int) -> TcpProbeResult:
+        if chain_port is not None:
+            return probe_tcp_via_socks5(host, port, chain_port, timeout=timeout)
+        return probe_tcp_port(host, port, timeout=timeout)
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
         future_to_ep = {
-            executor.submit(probe_tcp_port, host, port, timeout): (host, port)
+            executor.submit(_probe_one, host, port): (host, port)
             for host, port in endpoints
         }
         for future in concurrent.futures.as_completed(future_to_ep):
@@ -372,7 +380,7 @@ def batch_probe_tcp(
             try:
                 results[ep] = future.result()
             except Exception as e:
-                results[ep] = (False, 0, f"tcp: внутренняя ошибка ({e})")
+                results[ep] = TcpProbeResult(alive=False, latency_ms=0, note=f"tcp: внутренняя ошибка ({e})")
             completed += 1
             if progress_callback:
                 progress_callback(completed, total)
@@ -380,23 +388,23 @@ def batch_probe_tcp(
     if stop_event is not None and stop_event.is_set():
         for ep in endpoints:
             if ep not in results:
-                results[ep] = (False, 0, "проверка отменена")
+                results[ep] = TcpProbeResult(alive=False, latency_ms=0, note="проверка отменена")
 
     return results
 
 
-def fetch_geo_for_ip(ip: str, timeout: float = 4.0) -> tuple[str, str, str, str, str]:
+def fetch_geo_for_ip(ip: str, timeout: float = 4.0) -> GeoLocation:
     """Запрашивает гео-данные для egress IP по цепочке зеркал (ipwho.is -> ipapi.co -> whois.ru)."""
     cleaned = (ip or "").strip()
     if not cleaned or cleaned.startswith("127.") or cleaned in ("localhost", "::1"):
-        return "", "", "", "", ""
+        return GeoLocation()
     try:
-        return lookup_ip_info(ip=cleaned, timeout=timeout, user_agent=USER_AGENT).to_geo_tuple()
-    except Exception:
-        return "", "", "", "", ""
+        return lookup_ip_info(ip=cleaned, timeout=timeout, user_agent=USER_AGENT).to_geo_location()
+    except IpLookupError:
+        return GeoLocation()
 
 
-_INGRESS_GEO_CACHE: dict[str, tuple[str, str]] = {}
+_INGRESS_GEO_CACHE: dict[str, IngressGeo] = {}
 _INGRESS_GEO_LOCK = threading.Lock()
 
 
@@ -412,24 +420,25 @@ def resolve_host_ip(host: str) -> str:
         pass
     try:
         return socket.gethostbyname(h)
-    except Exception:
+    except OSError:
         return ""
 
 
-def resolve_ingress_country(host: str, timeout: float = 3.0) -> tuple[str, str]:
-    """Возвращает (country_code, resolved_ip) для точки входа с потокобезопасной мемоизацией."""
+def resolve_ingress_country(host: str, timeout: float = 3.0) -> IngressGeo:
+    """Возвращает IngressGeo(country_code, ip) для точки входа с потокобезопасной мемоизацией."""
     h = (host or "").strip()
     if not h:
-        return "", ""
+        return IngressGeo()
     with _INGRESS_GEO_LOCK:
         if h in _INGRESS_GEO_CACHE:
             return _INGRESS_GEO_CACHE[h]
 
     ip = resolve_host_ip(h)
     if not ip or ip.startswith("127.") or ip == "localhost":
+        empty_geo = IngressGeo(country_code="", ip=ip)
         with _INGRESS_GEO_LOCK:
-            _INGRESS_GEO_CACHE[h] = ("", ip)
-        return "", ip
+            _INGRESS_GEO_CACHE[h] = empty_geo
+        return empty_geo
 
     with _INGRESS_GEO_LOCK:
         if ip in _INGRESS_GEO_CACHE:
@@ -437,32 +446,37 @@ def resolve_ingress_country(host: str, timeout: float = 3.0) -> tuple[str, str]:
             _INGRESS_GEO_CACHE[h] = res
             return res
 
-    _, _, code, _, _ = fetch_geo_for_ip(ip, timeout=timeout)
-    code = (code or "").strip().upper()
+    geo = fetch_geo_for_ip(ip, timeout=timeout)
+    code = (geo.country_code or "").strip().upper()
+    resolved = IngressGeo(country_code=code, ip=ip)
     with _INGRESS_GEO_LOCK:
-        _INGRESS_GEO_CACHE[h] = (code, ip)
-        _INGRESS_GEO_CACHE[ip] = (code, ip)
-    return code, ip
+        _INGRESS_GEO_CACHE[h] = resolved
+        _INGRESS_GEO_CACHE[ip] = resolved
+    return resolved
 
 
-def fetch_geo(port: int, timeout: float = 8.0) -> tuple[str, str, str, str, str]:
+def fetch_geo(port: int, timeout: float = 8.0) -> GeoLocation:
     """Запрашивает гео-данные egress-IP прокси по цепочке зеркал (ipwho.is -> ipapi.co -> whois.ru)."""
     proxy_url = f"http://127.0.0.1:{port}"
     handler = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
     opener = urllib.request.build_opener(handler)
     try:
-        return lookup_ip_info(ip=None, timeout=timeout, opener=opener, user_agent=USER_AGENT).to_geo_tuple()
-    except Exception:
-        return "", "", "", "", ""
+        return lookup_ip_info(ip=None, timeout=timeout, opener=opener, user_agent=USER_AGENT).to_geo_location()
+    except IpLookupError:
+        return GeoLocation()
 
 
 def enrich_cached_ok_geo(cache: Any, max_workers: int = 10) -> int:
-    """Обогащает записи кэша AGY-OK недостающими полями (country_code, city, org) по ip_out."""
+    """Обогащает записи кэша AGY-OK/ALIVE недостающими полями (country_code, city, org) по ip_out."""
     if not cache or not getattr(cache, "entries", None):
         return 0
     needed_ips: set[str] = set()
     for rec in cache.entries.values():
-        if rec.get("result") == RESULT_OK and rec.get("ip_out") and (not rec.get("country_code") or not rec.get("org")):
+        if (
+            rec.get("result") in (RESULT_OK, RESULT_ALIVE)
+            and rec.get("ip_out")
+            and (not rec.get("country_code") or not rec.get("org"))
+        ):
             ip = str(rec.get("ip_out")).strip()
             if ip and not ip.startswith("127."):
                 needed_ips.add(ip)
@@ -470,17 +484,15 @@ def enrich_cached_ok_geo(cache: Any, max_workers: int = 10) -> int:
     if not needed_ips:
         return 0
 
-    ip_results: dict[str, tuple[str, str, str, str, str]] = {}
+    ip_results: dict[str, GeoLocation] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(needed_ips))) as ex:
         future_to_ip = {ex.submit(fetch_geo_for_ip, ip): ip for ip in needed_ips}
         for fut in concurrent.futures.as_completed(future_to_ip):
             ip = future_to_ip[fut]
-            try:
-                country, ip_out, code, city, org = fut.result()
-                if country or code:
-                    ip_results[ip] = (country, ip_out, code, city, org)
-            except Exception:
-                pass
+            with contextlib.suppress(Exception):
+                geo = fut.result()
+                if geo.country or geo.country_code:
+                    ip_results[ip] = geo
 
     if ip_results:
         updated = cache.enrich_geo_from_ips(ip_results)
@@ -503,12 +515,8 @@ def tunnel_http_request(
     timeout: float = 4.0,
     headers: dict[str, str] | None = None,
     follow_redirects: bool = True,
-) -> tuple[int, str, dict[str, str]]:
-    """Выполняет HTTP(S) запрос через локальный прокси-порт туннеля (SSOT/DRY).
-
-    Возвращает (status_code, body_snippet, response_headers).
-    При сбое сети или таймауте возвращает (0, "", {}).
-    """
+) -> HttpTunnelResponse:
+    """Выполняет HTTP(S) запрос через локальный прокси-порт туннеля (SSOT/DRY)."""
     proxy_url = f"http://127.0.0.1:{port}"
     proxy_handler = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
     handlers: list[Any] = [proxy_handler]
@@ -523,128 +531,80 @@ def tunnel_http_request(
 
     try:
         with opener.open(req, timeout=timeout) as resp:
-            code = getattr(resp, "status", getattr(resp, "code", 200))
+            code = int(getattr(resp, "status", getattr(resp, "code", 200)))
             raw = resp.read(65536)
             body = raw.decode("utf-8", errors="replace")
             resp_headers = {k.lower(): str(v) for k, v in resp.headers.items()}
-            return code, body, resp_headers
+            return HttpTunnelResponse(status_code=code, body=body, headers=resp_headers)
     except urllib.error.HTTPError as e:
-        code = e.code
+        code = int(e.code)
         try:
             raw = e.read(65536)
             body = raw.decode("utf-8", errors="replace")
-        except Exception:
+        except OSError:
             body = ""
-        resp_headers = {k.lower(): str(v) for k, v in e.headers.items()} if hasattr(e, "headers") and e.headers else {}
-        return code, body, resp_headers
-    except Exception:
-        return 0, "", {}
+        resp_headers = {k.lower(): str(v) for k, v in e.headers.items()} if e.headers is not None else {}
+        return HttpTunnelResponse(status_code=code, body=body, headers=resp_headers)
+    except (OSError, urllib.error.URLError, ValueError):
+        return HttpTunnelResponse(status_code=0, body="", headers={})
 
 
 def preflight_check(port: int, timeout: float = 4.0) -> bool:
-    """Fast connectivity test through proxy before launching heavy agy binary.
-
-    Returns True if the proxy tunnel is alive (can reach external hosts).
-    """
-    code, _, _ = tunnel_http_request(port, PREFLIGHT_URL, timeout=timeout)
-    return code in (200, 204)
+    """Проверяет прохождение трафика через прокси-туннель по LIVENESS_URL (gstatic.com/generate_204)."""
+    resp = tunnel_http_request(port, PREFLIGHT_URL, timeout=timeout)
+    return resp.status_code in (200, 204)
 
 
-def geo_precheck(port: int, timeout: float = 2.5) -> tuple[bool, str]:
-    """Быстрая проверка геоблока Google через легковесный запрос к aistudio.google.com.
-
-    Возвращает (is_blocked, reason):
-      (True, reason) -> подтверждённый геоблок (403 Forbidden / явный маркер в ответе).
-      (False, "")    -> доступ к Google Edge открыт (200 OK / 302).
-    """
-    code, body, _headers = tunnel_http_request(
+def geo_precheck(port: int, timeout: float = 2.5) -> GeoCheckResult:
+    """Быстрая проверка геоблока Google через легковесный запрос к aistudio.google.com."""
+    resp = tunnel_http_request(
         port,
         GEO_PRECHECK_URL,
         timeout=timeout,
         headers={"Accept-Language": "en-US,en;q=0.9"},
         follow_redirects=True,
     )
-    if code == 403:
-        return True, "403 Forbidden"
-    if code == 0:
-        return False, ""
-    body_lower = body.lower()
+    if resp.status_code == 403:
+        return GeoCheckResult(blocked=True, reason="403 Forbidden")
+    if resp.status_code == 0:
+        return GeoCheckResult(blocked=False, reason="")
+    body_lower = resp.body.lower()
     if "user location is not supported" in body_lower or "unsupported location" in body_lower:
-        return True, "unsupported location"
-    return False, ""
+        return GeoCheckResult(blocked=True, reason="unsupported location")
+    return GeoCheckResult(blocked=False, reason="")
 
 
-def web_probe(port: int, timeout: float = 3.5) -> tuple[str, str]:
-    """Проверяет веб-доступность gemini.google.com и выявляет капчу Google.
-
-    Возвращает (web_status, detail):
-      (WEB_STATUS_OK, "200 OK")
-      (WEB_STATUS_CAPTCHA, "google.com/sorry")
-      (WEB_STATUS_BLOCKED, "403 Forbidden")
-      ("", "failed/timeout")
-    """
-    code, body, headers = tunnel_http_request(
+def web_probe(port: int, timeout: float = 3.5) -> WebProbeResult:
+    """Проверяет веб-доступность gemini.google.com и выявляет капчу Google."""
+    resp = tunnel_http_request(
         port,
         WEB_CHECK_URL,
         timeout=timeout,
         headers={"Accept-Language": "en-US,en;q=0.9"},
         follow_redirects=True,
     )
-    if code == 0:
-        return "", "connection failed"
-    if code == 403:
-        return WEB_STATUS_BLOCKED, "403 Forbidden"
+    if resp.status_code == 0:
+        return WebProbeResult(status="", detail="connection failed")
+    if resp.status_code == 403:
+        return WebProbeResult(status=WEB_STATUS_BLOCKED, detail="403 Forbidden")
 
-    location = headers.get("location", "").lower()
-    body_lower = body.lower()
+    location = resp.headers.get("location", "").lower()
+    body_lower = resp.body.lower()
     if "sorry/index" in location or "unusual traffic from your computer network" in body_lower:
-        return WEB_STATUS_CAPTCHA, "google.com/sorry"
+        return WebProbeResult(status=WEB_STATUS_CAPTCHA, detail="google.com/sorry")
 
-    if code in (200, 302, 303):
-        return WEB_STATUS_OK, f"{code} OK"
+    if resp.status_code in (200, 302, 303):
+        return WebProbeResult(status=WEB_STATUS_OK, detail=f"{resp.status_code} OK")
 
-    return "", f"http {code}"
+    return WebProbeResult(status="", detail=f"http {resp.status_code}")
 
 
 def _drain_output(pipe: Any, buf: deque[str]) -> None:
-    try:
+    with contextlib.suppress(OSError, ValueError):
         for raw_line in iter(pipe.readline, b""):
             line = raw_line.decode("utf-8", errors="replace").strip()
             if line:
                 buf.append(line)
-    except Exception:
-        pass
-
-
-def _make_probe_dict(
-    result: str = RESULT_DEAD,
-    *,
-    note: str = "",
-    latency_ms: int = 0,
-    country: str = "",
-    ip_out: str = "",
-    country_code: str = "",
-    city: str = "",
-    org: str = "",
-    web_status: str = "",
-    ingress_country_code: str = "",
-    ingress_ip: str = "",
-) -> dict[str, Any]:
-    out: dict[str, Any] = {
-        "result": result,
-        "country": country,
-        "ip_out": ip_out,
-        "country_code": country_code,
-        "city": city,
-        "org": org,
-        "latency_ms": latency_ms,
-        "note": note,
-    }
-    if web_status or ingress_country_code or ingress_ip:
-        out["web_status"] = web_status
-        out["ingress_country_code"] = ingress_country_code
-        out["ingress_ip"] = ingress_ip
-    return out
 
 
 def _format_agy_note(atext: str, arc: int, probe_timeout: float) -> str:
@@ -664,34 +624,46 @@ def _is_cancelled(stop_event: threading.Event | None) -> bool:
     return stop_event is not None and stop_event.is_set()
 
 
-def run_probe(
+def _normalize_timeouts(timeouts: ProbeTimeouts | dict[str, float] | None) -> ProbeTimeouts:
+    if isinstance(timeouts, ProbeTimeouts):
+        return timeouts
+    if isinstance(timeouts, dict):
+        return ProbeTimeouts(
+            start=float(timeouts.get("start", 12.0)),
+            preflight=float(timeouts.get("preflight", 2.5)),
+            geo_precheck=float(timeouts.get("geo_precheck", 2.5)),
+            probe=float(timeouts.get("probe", 35.0)),
+            geo=float(timeouts.get("geo", 8.0)),
+            web_check=float(timeouts.get("web_check", 3.5)),
+        )
+    return ProbeTimeouts()
+
+
+@contextlib.contextmanager
+def _sandbox_engine(
     engine_bin: str,
     is_xray: bool,
     import_obj: dict[str, Any],
     port: int,
-    timeouts: dict[str, float] | None = None,
-    agy_bin: str | None = None,
-    print_timeout: str = AGY_PRINT_TIMEOUT_DEFAULT,
-    agy_model: str | None = None,
-    agy_semaphore: threading.Semaphore | None = None,
-    circuit_breaker: QuotaCircuitBreaker | None = None,
+    start_timeout: float,
     stop_event: threading.Event | None = None,
     registry: ProcessRegistry | None = None,
-    use_geo_precheck: bool = True,
-    check_web: bool = False,
     extra_outbounds: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    if _is_cancelled(stop_event):
-        return _make_probe_dict(note="проверка отменена")
-    if timeouts is None:
-        timeouts = {}
-    resolved_agy_bin = agy_bin or get_default_agy_bin()
+    chain_port: int | None = None,
+) -> Any:
+    target_obj = import_obj
+    combined_extra = list(extra_outbounds) if extra_outbounds else []
+    if chain_port is not None:
+        chained = apply_chain_detour(import_obj, is_xray=is_xray, chain_port=chain_port)
+        target_obj = chained.outbound
+        combined_extra.extend(chained.extra_outbounds)
+
     if is_xray:
-        test_out = xray_shorthand_to_v2ray(import_obj)
-        cfg = build_xray_config(test_out, port, extra_outbounds=extra_outbounds)
+        test_out = xray_shorthand_to_v2ray(target_obj)
+        cfg = build_xray_config(test_out, port, extra_outbounds=combined_extra or None)
         cmd = [engine_bin, "run", "-c", "stdin:"]
     else:
-        cfg = build_singbox_config(import_obj, port, extra_outbounds=extra_outbounds)
+        cfg = build_singbox_config(target_obj, port, extra_outbounds=combined_extra or None)
         cmd = [engine_bin, "run", "-c", "stdin"]
 
     cfg_bytes = json.dumps(cfg, ensure_ascii=False).encode("utf-8")
@@ -714,148 +686,394 @@ def run_probe(
             drain_thread.start()
         if registry is not None:
             registry.register(proc)
-    except OSError as e:
-        return _make_probe_dict(note=f"движок не запустился: {e}")
 
-    try:
         if _is_cancelled(stop_event):
-            return _make_probe_dict(note="проверка отменена")
+            yield False, "проверка отменена"
+            return
 
-        if not wait_port(port, proc, timeouts.get("start", 12.0), stop_event=stop_event):
+        if not wait_port(port, proc, start_timeout, stop_event=stop_event):
             if _is_cancelled(stop_event):
-                return _make_probe_dict(note="проверка отменена")
-            note = "\n".join(log_buffer).strip()
-            return _make_probe_dict(note=f"движок не поднял порт: {note[:200]}")
-
-        if _is_cancelled(stop_event):
-            return _make_probe_dict(note="проверка отменена")
-
-        t_pf0 = time.perf_counter()
-        if not preflight_check(port, timeout=timeouts.get("preflight", 2.5)):
-            return _make_probe_dict(
-                latency_ms=int((time.perf_counter() - t_pf0) * 1000),
-                note="preflight: туннель не пропускает трафик",
-            )
-        tunnel_latency_ms = max(1, int((time.perf_counter() - t_pf0) * 1000))
-
-        if _is_cancelled(stop_event):
-            return _make_probe_dict(note="проверка отменена")
-
-        geo_res = fetch_geo(port, timeouts.get("geo", 8.0))
-        if len(geo_res) == 5:
-            country, ip_out, country_code, city, org = geo_res
-        elif len(geo_res) == 2:
-            country, ip_out = geo_res
-            country_code, city, org = "", "", ""
-        else:
-            country, ip_out, country_code, city, org = "", "", "", "", ""
-        geo_kw = {"country": country, "ip_out": ip_out, "country_code": country_code, "city": city, "org": org}
-
-        if use_geo_precheck:
-            is_blocked, block_reason = geo_precheck(port, timeouts.get("geo_precheck", 2.5))
-            if is_blocked:
-                return _make_probe_dict(
-                    RESULT_BLOCK,
-                    latency_ms=tunnel_latency_ms,
-                    note=f"геоблок (быстрый precheck: {block_reason})",
-                    web_status=WEB_STATUS_BLOCKED,
-                    **geo_kw,
-                )
-
-        if circuit_breaker is not None and circuit_breaker.is_tripped:
-            return _make_probe_dict(
-                RESULT_UNKNOWN,
-                latency_ms=tunnel_latency_ms,
-                note="пропущено (квота agy исчерпана)",
-                **geo_kw,
-            )
-
-        probe_timeout = timeouts.get("probe", 45.0)
-        try:
-            if agy_semaphore is not None:
-                with agy_semaphore:
-                    atext, arc = agy_probe(
-                        port,
-                        resolved_agy_bin,
-                        print_timeout,
-                        probe_timeout,
-                        model=agy_model,
-                        stop_event=stop_event,
-                        registry=registry,
-                    )
+                yield False, "проверка отменена"
             else:
-                atext, arc = agy_probe(
-                    port,
-                    resolved_agy_bin,
-                    print_timeout,
-                    probe_timeout,
-                    model=agy_model,
-                    stop_event=stop_event,
-                    registry=registry,
-                )
-        except Exception as e:
-            return _make_probe_dict(
-                latency_ms=tunnel_latency_ms,
-                note=f"agy: {e}"[:160],
-                **geo_kw,
-            )
+                note = "\n".join(log_buffer).strip()
+                yield False, f"движок не поднял порт: {note[:200]}"
+            return
 
-        if _is_cancelled(stop_event):
-            return _make_probe_dict(note="проверка отменена")
-
-        latency = tunnel_latency_ms
-
-        quota_info = parse_quota_info(atext or "")
-        if quota_info.is_exhausted:
-            if circuit_breaker is not None:
-                circuit_breaker.trip(quota_info.clean_note)
-            result: str = RESULT_UNKNOWN
-            note = quota_info.clean_note
-        else:
-            result = classify_agy(atext or "", arc)
-            if arc == -1 and result == RESULT_DEAD:
-                result = RESULT_UNKNOWN
-            note = _format_agy_note(atext or "", arc, probe_timeout)
-
-        web_status = ""
-        if check_web and result == RESULT_OK:
-            w_status, _ = web_probe(port, timeouts.get("web_check", 3.5))
-            web_status = w_status
-            if w_status == WEB_STATUS_CAPTCHA:
-                note = f"{note} [captcha]".strip() if note else "captcha (google.com/sorry)"
-
-        ingress_country_code = ""
-        ingress_ip = ""
-        raw_host, _ = extract_host_port(import_obj)
-        server_host = raw_host.strip()
-
-        if server_host and ip_out and server_host != ip_out:
-            ingress_country_code, ingress_ip = resolve_ingress_country(server_host, timeout=3.0)
-
-        return {
-            **_make_probe_dict(result, note=note, latency_ms=latency, **geo_kw),
-            "web_status": web_status,
-            "ingress_country_code": ingress_country_code,
-            "ingress_ip": ingress_ip,
-        }
+        yield True, ""
+    except OSError as e:
+        yield False, f"движок не запустился: {e}"
     finally:
         if proc is not None:
             if registry is not None:
                 registry.unregister(proc)
             if stop_event is not None and stop_event.is_set():
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(OSError):
                     proc.kill()
             else:
                 try:
                     proc.terminate()
                     proc.wait(timeout=3)
-                except Exception:
-                    with contextlib.suppress(Exception):
+                except (OSError, subprocess.SubprocessError):
+                    with contextlib.suppress(OSError):
                         proc.kill()
-                    with contextlib.suppress(Exception):
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
                         proc.wait(timeout=5)
             if proc.stdout is not None:
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(OSError):
                     proc.stdout.close()
             if drain_thread is not None and drain_thread.is_alive():
                 drain_thread.join(timeout=0.2)
+
+
+def run_liveness_probe(
+    engine_bin: str,
+    is_xray: bool,
+    import_obj: dict[str, Any],
+    port: int,
+    timeouts: ProbeTimeouts | dict[str, float] | None = None,
+    stop_event: threading.Event | None = None,
+    registry: ProcessRegistry | None = None,
+    extra_outbounds: list[dict[str, Any]] | None = None,
+    chain_port: int | None = None,
+) -> ProbeOutcome:
+    """Stage 1 / Stage 3b: проверяет проходимость туннеля по LIVENESS_URL (gstatic.com/generate_204) и гео."""
+    via_chain = chain_port is not None
+    if _is_cancelled(stop_event):
+        return ProbeOutcome(result=RESULT_DEAD, note="проверка отменена", via_chain=via_chain)
+
+    tm = _normalize_timeouts(timeouts)
+    with _sandbox_engine(
+        engine_bin=engine_bin,
+        is_xray=is_xray,
+        import_obj=import_obj,
+        port=port,
+        start_timeout=tm.start,
+        stop_event=stop_event,
+        registry=registry,
+        extra_outbounds=extra_outbounds,
+        chain_port=chain_port,
+    ) as sandbox_state:
+        started, err_note = sandbox_state
+        if not started:
+            return ProbeOutcome(result=RESULT_DEAD, note=err_note, via_chain=via_chain)
+
+        if _is_cancelled(stop_event):
+            return ProbeOutcome(result=RESULT_DEAD, note="проверка отменена", via_chain=via_chain)
+
+        t_pf0 = time.perf_counter()
+        if not preflight_check(port, timeout=tm.preflight):
+            return ProbeOutcome(
+                result=RESULT_DEAD,
+                latency_ms=int((time.perf_counter() - t_pf0) * 1000),
+                note="preflight: туннель не пропускает трафик",
+                via_chain=via_chain,
+            )
+        tunnel_latency_ms = max(1, int((time.perf_counter() - t_pf0) * 1000))
+
+        if _is_cancelled(stop_event):
+            return ProbeOutcome(result=RESULT_DEAD, note="проверка отменена", via_chain=via_chain)
+
+        geo_res = fetch_geo(port, tm.geo)
+        ingress_country_code = ""
+        ingress_ip = ""
+        server_host = extract_host_port(import_obj).host.strip()
+        if server_host and geo_res.ip_out and server_host != geo_res.ip_out:
+            ingress_geo = resolve_ingress_country(server_host, timeout=3.0)
+            ingress_country_code = ingress_geo.country_code
+            ingress_ip = ingress_geo.ip
+
+        note = "жив через цепочку [chain]" if via_chain else "туннель жив (gstatic 204)"
+        return ProbeOutcome(
+            result=RESULT_ALIVE,
+            note=note,
+            latency_ms=tunnel_latency_ms,
+            country=geo_res.country,
+            ip_out=geo_res.ip_out,
+            country_code=geo_res.country_code,
+            city=geo_res.city,
+            org=geo_res.org,
+            ingress_country_code=ingress_country_code,
+            ingress_ip=ingress_ip,
+            via_chain=via_chain,
+        )
+
+
+def _probe_agy_on_open_port(
+    port: int,
+    base_outcome: ProbeOutcome,
+    tm: ProbeTimeouts,
+    resolved_agy_bin: str,
+    print_timeout: str,
+    agy_model: str | None,
+    agy_semaphore: threading.Semaphore | None,
+    circuit_breaker: QuotaCircuitBreaker | None,
+    stop_event: threading.Event | None,
+    registry: ProcessRegistry | None,
+    use_geo_precheck: bool,
+    check_web: bool,
+) -> ProbeOutcome:
+    if use_geo_precheck:
+        pre = geo_precheck(port, tm.geo_precheck)
+        if pre.blocked:
+            return ProbeOutcome(
+                result=RESULT_BLOCK,
+                note=f"геоблок (быстрый precheck: {pre.reason})",
+                latency_ms=base_outcome.latency_ms,
+                country=base_outcome.country,
+                ip_out=base_outcome.ip_out,
+                country_code=base_outcome.country_code,
+                city=base_outcome.city,
+                org=base_outcome.org,
+                web_status=WEB_STATUS_BLOCKED,
+                ingress_country_code=base_outcome.ingress_country_code,
+                ingress_ip=base_outcome.ingress_ip,
+                via_chain=base_outcome.via_chain,
+            )
+
+    if circuit_breaker is not None and circuit_breaker.is_tripped:
+        return ProbeOutcome(
+            result=RESULT_ALIVE,
+            note="пропущено (квота agy исчерпана)",
+            latency_ms=base_outcome.latency_ms,
+            country=base_outcome.country,
+            ip_out=base_outcome.ip_out,
+            country_code=base_outcome.country_code,
+            city=base_outcome.city,
+            org=base_outcome.org,
+            ingress_country_code=base_outcome.ingress_country_code,
+            ingress_ip=base_outcome.ingress_ip,
+            via_chain=base_outcome.via_chain,
+        )
+
+    try:
+        if agy_semaphore is not None:
+            with agy_semaphore:
+                cli_res = agy_probe(
+                    port,
+                    resolved_agy_bin,
+                    print_timeout,
+                    tm.probe,
+                    model=agy_model,
+                    stop_event=stop_event,
+                    registry=registry,
+                )
+        else:
+            cli_res = agy_probe(
+                port,
+                resolved_agy_bin,
+                print_timeout,
+                tm.probe,
+                model=agy_model,
+                stop_event=stop_event,
+                registry=registry,
+            )
+    except Exception as e:
+        return ProbeOutcome(
+            result=RESULT_ALIVE,
+            note=f"agy: {e}"[:160],
+            latency_ms=base_outcome.latency_ms,
+            country=base_outcome.country,
+            ip_out=base_outcome.ip_out,
+            country_code=base_outcome.country_code,
+            city=base_outcome.city,
+            org=base_outcome.org,
+            ingress_country_code=base_outcome.ingress_country_code,
+            ingress_ip=base_outcome.ingress_ip,
+            via_chain=base_outcome.via_chain,
+        )
+
+    if _is_cancelled(stop_event):
+        return ProbeOutcome(result=RESULT_DEAD, note="проверка отменена", via_chain=base_outcome.via_chain)
+
+    quota_info = parse_quota_info(cli_res.output or "")
+    if quota_info.is_exhausted:
+        if circuit_breaker is not None:
+            circuit_breaker.trip(quota_info.clean_note)
+        result: str = RESULT_ALIVE
+        note = quota_info.clean_note
+    else:
+        classified = classify_agy(cli_res.output or "", cli_res.returncode)
+        result = classified if classified in (RESULT_OK, RESULT_BLOCK) else RESULT_ALIVE
+        note = _format_agy_note(cli_res.output or "", cli_res.returncode, tm.probe)
+
+    web_status = ""
+    if check_web and result == RESULT_OK:
+        w_res = web_probe(port, tm.web_check)
+        web_status = w_res.status
+        if web_status == WEB_STATUS_CAPTCHA:
+            note = f"{note} [captcha]".strip() if note else "captcha (google.com/sorry)"
+
+    return ProbeOutcome(
+        result=result,
+        note=note,
+        latency_ms=base_outcome.latency_ms,
+        country=base_outcome.country,
+        ip_out=base_outcome.ip_out,
+        country_code=base_outcome.country_code,
+        city=base_outcome.city,
+        org=base_outcome.org,
+        web_status=web_status,
+        ingress_country_code=base_outcome.ingress_country_code,
+        ingress_ip=base_outcome.ingress_ip,
+        via_chain=base_outcome.via_chain,
+    )
+
+
+def run_agy_probe(
+    engine_bin: str,
+    is_xray: bool,
+    import_obj: dict[str, Any],
+    port: int,
+    base_outcome: ProbeOutcome | None = None,
+    timeouts: ProbeTimeouts | dict[str, float] | None = None,
+    agy_bin: str | None = None,
+    print_timeout: str = AGY_PRINT_TIMEOUT_DEFAULT,
+    agy_model: str | None = None,
+    agy_semaphore: threading.Semaphore | None = None,
+    circuit_breaker: QuotaCircuitBreaker | None = None,
+    stop_event: threading.Event | None = None,
+    registry: ProcessRegistry | None = None,
+    use_geo_precheck: bool = True,
+    check_web: bool = False,
+    extra_outbounds: list[dict[str, Any]] | None = None,
+    chain_port: int | None = None,
+) -> ProbeOutcome:
+    """Stage 2 / Stage 3c: проверяет живой прокси-сервер на доступность Gemini API (agy)."""
+    via_chain = chain_port is not None or (base_outcome.via_chain if base_outcome else False)
+    base = base_outcome or ProbeOutcome(result=RESULT_ALIVE, via_chain=via_chain)
+    if _is_cancelled(stop_event):
+        return ProbeOutcome(result=RESULT_DEAD, note="проверка отменена", via_chain=via_chain)
+
+    tm = _normalize_timeouts(timeouts)
+    resolved_agy_bin = agy_bin or get_default_agy_bin()
+    with _sandbox_engine(
+        engine_bin=engine_bin,
+        is_xray=is_xray,
+        import_obj=import_obj,
+        port=port,
+        start_timeout=tm.start,
+        stop_event=stop_event,
+        registry=registry,
+        extra_outbounds=extra_outbounds,
+        chain_port=chain_port,
+    ) as sandbox_state:
+        started, err_note = sandbox_state
+        if not started:
+            return ProbeOutcome(
+                result=RESULT_ALIVE,
+                note=err_note,
+                latency_ms=base.latency_ms,
+                country=base.country,
+                ip_out=base.ip_out,
+                country_code=base.country_code,
+                city=base.city,
+                org=base.org,
+                ingress_country_code=base.ingress_country_code,
+                ingress_ip=base.ingress_ip,
+                via_chain=via_chain,
+            )
+
+        return _probe_agy_on_open_port(
+            port=port,
+            base_outcome=base,
+            tm=tm,
+            resolved_agy_bin=resolved_agy_bin,
+            print_timeout=print_timeout,
+            agy_model=agy_model,
+            agy_semaphore=agy_semaphore,
+            circuit_breaker=circuit_breaker,
+            stop_event=stop_event,
+            registry=registry,
+            use_geo_precheck=use_geo_precheck,
+            check_web=check_web,
+        )
+
+
+def run_probe(
+    engine_bin: str,
+    is_xray: bool,
+    import_obj: dict[str, Any],
+    port: int,
+    timeouts: ProbeTimeouts | dict[str, float] | None = None,
+    agy_bin: str | None = None,
+    print_timeout: str = AGY_PRINT_TIMEOUT_DEFAULT,
+    agy_model: str | None = None,
+    agy_semaphore: threading.Semaphore | None = None,
+    circuit_breaker: QuotaCircuitBreaker | None = None,
+    stop_event: threading.Event | None = None,
+    registry: ProcessRegistry | None = None,
+    use_geo_precheck: bool = True,
+    check_web: bool = False,
+    extra_outbounds: list[dict[str, Any]] | None = None,
+    chain_port: int | None = None,
+) -> ProbeOutcome:
+    """Выполняет комбинированную проверку (Liveness + AGY) в рамках одного запуска песочницы."""
+    via_chain = chain_port is not None
+    if _is_cancelled(stop_event):
+        return ProbeOutcome(result=RESULT_DEAD, note="проверка отменена", via_chain=via_chain)
+
+    tm = _normalize_timeouts(timeouts)
+    resolved_agy_bin = agy_bin or get_default_agy_bin()
+    with _sandbox_engine(
+        engine_bin=engine_bin,
+        is_xray=is_xray,
+        import_obj=import_obj,
+        port=port,
+        start_timeout=tm.start,
+        stop_event=stop_event,
+        registry=registry,
+        extra_outbounds=extra_outbounds,
+        chain_port=chain_port,
+    ) as sandbox_state:
+        started, err_note = sandbox_state
+        if not started:
+            return ProbeOutcome(result=RESULT_DEAD, note=err_note, via_chain=via_chain)
+
+        t_pf0 = time.perf_counter()
+        if not preflight_check(port, timeout=tm.preflight):
+            return ProbeOutcome(
+                result=RESULT_DEAD,
+                latency_ms=int((time.perf_counter() - t_pf0) * 1000),
+                note="preflight: туннель не пропускает трафик",
+                via_chain=via_chain,
+            )
+        tunnel_latency_ms = max(1, int((time.perf_counter() - t_pf0) * 1000))
+
+        if _is_cancelled(stop_event):
+            return ProbeOutcome(result=RESULT_DEAD, note="проверка отменена", via_chain=via_chain)
+
+        geo_res = fetch_geo(port, tm.geo)
+        ingress_country_code = ""
+        ingress_ip = ""
+        server_host = extract_host_port(import_obj).host.strip()
+        if server_host and geo_res.ip_out and server_host != geo_res.ip_out:
+            ingress_geo = resolve_ingress_country(server_host, timeout=3.0)
+            ingress_country_code = ingress_geo.country_code
+            ingress_ip = ingress_geo.ip
+
+        base = ProbeOutcome(
+            result=RESULT_ALIVE,
+            latency_ms=tunnel_latency_ms,
+            country=geo_res.country,
+            ip_out=geo_res.ip_out,
+            country_code=geo_res.country_code,
+            city=geo_res.city,
+            org=geo_res.org,
+            ingress_country_code=ingress_country_code,
+            ingress_ip=ingress_ip,
+            via_chain=via_chain,
+        )
+        return _probe_agy_on_open_port(
+            port=port,
+            base_outcome=base,
+            tm=tm,
+            resolved_agy_bin=resolved_agy_bin,
+            print_timeout=print_timeout,
+            agy_model=agy_model,
+            agy_semaphore=agy_semaphore,
+            circuit_breaker=circuit_breaker,
+            stop_event=stop_event,
+            registry=registry,
+            use_geo_precheck=use_geo_precheck,
+            check_web=check_web,
+        )

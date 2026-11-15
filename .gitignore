@@ -28,10 +28,9 @@ bin/
 
 # Runtime reports and probe output
 report.md
+proxy-alive.txt
 proxy-ok.txt
 results.json
-data/antidpi_ratings.json
-data/relay_state.json
 *-report.md
 *-verify.md
 *-ok.txt

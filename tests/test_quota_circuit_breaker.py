@@ -6,8 +6,11 @@ from unittest.mock import MagicMock, patch
 
 from proxy_probe.cache import ResultCache
 from proxy_probe.models import (
+    RESULT_ALIVE,
     RESULT_OK,
     RESULT_UNKNOWN,
+    AgyCliResult,
+    GeoLocation,
     Server,
     parse_quota_info,
 )
@@ -51,19 +54,26 @@ def test_parse_quota_info_empty() -> None:
 
 
 def test_resolve_lightest_flash_model_priority() -> None:
-    # 1. flash-low выбирается при наличии flash-high и flash-medium
     models_v4 = ["gemini-4.0-flash-high", "gemini-4.0-flash-low", "gemini-4.0-flash-medium"]
     assert resolve_lightest_flash_model(models_v4) == "gemini-4.0-flash-low"
 
-    # 2. flash-medium выбирается, если low нет
     models_v3 = ["gemini-3.8-flash-high", "gemini-3.8-flash-medium", "claude-sonnet-4-6"]
     assert resolve_lightest_flash_model(models_v3) == "gemini-3.8-flash-medium"
 
-    # 3. Базовый flash
     models_generic = ["claude-sonnet", "gemini-flash", "gpt-4"]
     assert resolve_lightest_flash_model(models_generic) == "gemini-flash"
 
-    # 4. Нет flash
+    # Пока есть flash — выбирается flash, даже если рядом есть hydrogen
+    models_mixed = ["gemini-4-hydrogen-low", "gemini-3.8-flash-low", "gemini-4-argon-low"]
+    assert resolve_lightest_flash_model(models_mixed) == "gemini-3.8-flash-low"
+
+    # Когда flash недоступен — автоматический переход на hydrogen (low -> medium -> любой)
+    models_hydrogen = ["gemini-4-argon-low", "gemini-4-hydrogen-high", "gemini-4-hydrogen-low"]
+    assert resolve_lightest_flash_model(models_hydrogen) == "gemini-4-hydrogen-low"
+
+    models_hydrogen_med = ["gemini-4-hydrogen-high", "gemini-4-hydrogen-medium"]
+    assert resolve_lightest_flash_model(models_hydrogen_med) == "gemini-4-hydrogen-medium"
+
     models_none = ["claude-sonnet", "gpt-4"]
     assert resolve_lightest_flash_model(models_none) is None
 
@@ -76,7 +86,6 @@ def test_detect_best_agy_model_from_cli() -> None:
         "gemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n"
         "claude-sonnet-4-6\tClaude Sonnet 4.6 (Thinking)\n"
     )
-    detect_best_agy_model.cache_clear()
     with patch("subprocess.run") as mock_run:
         mock_run.return_value = MagicMock(returncode=0, stdout=mock_stdout)
         model = detect_best_agy_model("dummy_agy")
@@ -84,7 +93,6 @@ def test_detect_best_agy_model_from_cli() -> None:
 
 
 def test_detect_best_agy_model_env_override(monkeypatch) -> None:
-    detect_best_agy_model.cache_clear()
     monkeypatch.setenv("AGY_MODEL", "custom-fast-model")
     assert detect_best_agy_model("dummy_agy") == "custom-fast-model"
 
@@ -98,7 +106,6 @@ def test_quota_circuit_breaker() -> None:
     assert cb.is_tripped is True
     assert cb.reason == "лимит квоты agy (сброс через 10h)"
 
-    # Повторный trip не перетирает первую причину
     cb.trip("вторая причина")
     assert cb.reason == "лимит квоты agy (сброс через 10h)"
 
@@ -106,19 +113,19 @@ def test_quota_circuit_breaker() -> None:
 def test_check_agy_health_ok() -> None:
     with patch("subprocess.run") as mock_run:
         mock_run.return_value = MagicMock(returncode=0, stdout="OK\n", stderr="")
-        ok, info = check_agy_health("dummy_agy")
-        assert ok is True
-        assert info.is_exhausted is False
+        status = check_agy_health("dummy_agy")
+        assert status.healthy is True
+        assert status.quota_info.is_exhausted is False
 
 
 def test_check_agy_health_quota_exhausted() -> None:
     quota_err = "Individual quota reached. Resets in 24h."
     with patch("subprocess.run") as mock_run:
         mock_run.return_value = MagicMock(returncode=1, stdout="", stderr=quota_err)
-        ok, info = check_agy_health("dummy_agy")
-        assert ok is False
-        assert info.is_exhausted is True
-        assert info.reset_after == "24h"
+        status = check_agy_health("dummy_agy")
+        assert status.healthy is False
+        assert status.quota_info.is_exhausted is True
+        assert status.quota_info.reset_after == "24h"
 
 
 def test_run_probe_skips_agy_when_circuit_breaker_tripped() -> None:
@@ -130,7 +137,7 @@ def test_run_probe_skips_agy_when_circuit_breaker_tripped() -> None:
         patch("subprocess.Popen") as mock_popen,
         patch("proxy_probe.prober.wait_port", return_value=True),
         patch("proxy_probe.prober.preflight_check", return_value=True),
-        patch("proxy_probe.prober.fetch_geo", return_value=("🇩🇪 Germany", "1.2.3.4")),
+        patch("proxy_probe.prober.fetch_geo", return_value=GeoLocation("🇩🇪 Germany", "1.2.3.4")),
         patch("proxy_probe.prober.agy_probe") as mock_agy,
     ):
         mock_proc = MagicMock()
@@ -144,14 +151,14 @@ def test_run_probe_skips_agy_when_circuit_breaker_tripped() -> None:
             port=12345,
             timeouts={},
             circuit_breaker=cb,
+            use_geo_precheck=False,
         )
 
-        # agy_probe вообще не должен вызываться
         mock_agy.assert_not_called()
-        assert res["result"] == RESULT_UNKNOWN
-        assert res["country"] == "🇩🇪 Germany"
-        assert res["ip_out"] == "1.2.3.4"
-        assert res["note"] == "пропущено (квота agy исчерпана)"
+        assert res.result == RESULT_ALIVE
+        assert res.country == "🇩🇪 Germany"
+        assert res.ip_out == "1.2.3.4"
+        assert res.note == "пропущено (квота agy исчерпана)"
 
 
 def test_run_probe_trips_circuit_breaker_on_quota_error() -> None:
@@ -163,8 +170,8 @@ def test_run_probe_trips_circuit_breaker_on_quota_error() -> None:
         patch("subprocess.Popen") as mock_popen,
         patch("proxy_probe.prober.wait_port", return_value=True),
         patch("proxy_probe.prober.preflight_check", return_value=True),
-        patch("proxy_probe.prober.fetch_geo", return_value=("🇳🇱 Netherlands", "5.6.7.8")),
-        patch("proxy_probe.prober.agy_probe", return_value=(quota_err, 1)),
+        patch("proxy_probe.prober.fetch_geo", return_value=GeoLocation("🇳🇱 Netherlands", "5.6.7.8")),
+        patch("proxy_probe.prober.agy_probe", return_value=AgyCliResult(output=quota_err, returncode=1)),
     ):
         mock_proc = MagicMock()
         mock_proc.poll.return_value = None
@@ -177,12 +184,13 @@ def test_run_probe_trips_circuit_breaker_on_quota_error() -> None:
             port=12346,
             timeouts={},
             circuit_breaker=cb,
+            use_geo_precheck=False,
         )
 
         assert cb.is_tripped is True
         assert "лимит квоты agy" in cb.reason
-        assert res["result"] == RESULT_UNKNOWN
-        assert "лимит квоты agy (сброс через 50h)" in res["note"]
+        assert res.result == RESULT_ALIVE
+        assert "лимит квоты agy (сброс через 50h)" in res.note
 
 
 def test_cache_invariance_on_quota() -> None:
@@ -190,7 +198,6 @@ def test_cache_invariance_on_quota() -> None:
         cache_file = Path(td) / "results.json"
         cache = ResultCache(cache_file)
 
-        # 1. Закешируем валидный сервер
         ok_server = Server(
             group_id=1,
             group_name="G1",
@@ -206,7 +213,6 @@ def test_cache_invariance_on_quota() -> None:
         cache.save()
         assert len(cache.entries) == 1
 
-        # 2. Попытка закешировать сервер с UNKNOWN из-за квоты
         unknown_server = Server(
             group_id=1,
             group_name="G1",
@@ -222,6 +228,5 @@ def test_cache_invariance_on_quota() -> None:
         cache.update_from_server(unknown_server)
         cache.save()
 
-        # UNKNOWN не должен сохраниться в кэш!
         assert len(cache.entries) == 1
         assert "8.8.8.8:443:sing-box" not in cache.entries

@@ -4,11 +4,13 @@ import dataclasses
 import hashlib
 import re
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 
 
 class ProbeResult(StrEnum):
     OK = "AGY-OK"
+    ALIVE = "ALIVE"
     BLOCK = "AGY-BLOCK"
     DEAD = "DEAD"
     UNKNOWN = "UNKNOWN"
@@ -32,10 +34,12 @@ class EngineType(StrEnum):
 
 
 RESULT_OK: str = ProbeResult.OK
+RESULT_ALIVE: str = ProbeResult.ALIVE
 RESULT_BLOCK: str = ProbeResult.BLOCK
 RESULT_DEAD: str = ProbeResult.DEAD
 RESULT_UNKNOWN: str = ProbeResult.UNKNOWN
 
+LIVENESS_URL = "http://www.gstatic.com/generate_204"
 GEO_PRECHECK_URL = "https://aistudio.google.com"
 WEB_CHECK_URL = "https://gemini.google.com"
 WEB_STATUS_OK: str = WebStatus.OK
@@ -50,17 +54,24 @@ MAX_CONSECUTIVE_FAILS = 3
 TERMINAL_FAILURES = {RESULT_BLOCK}
 
 
-def is_exportable(result: str, state: str) -> bool:
+def is_exportable(result: str, state: str, *, was_agy_ok: bool = True) -> bool:
     """SSOT-критерий доступности сервера для экспорта в proxy-ok.txt.
 
     Сервер экспортируется, если:
     1. Он подтвержден как рабочий для Gemini (result == AGY-OK).
     2. Либо он на испытательном сроке по сети (state == STATE_DEGRADED),
-       НО строго при условии отсутствия геоблока (result != AGY-BLOCK).
+       ранее подтверждал AGY-OK (was_agy_ok) и не получил геоблок/ALIVE.
     """
-    if result in TERMINAL_FAILURES:
+    if result in (RESULT_BLOCK, RESULT_ALIVE):
         return False
-    return result == RESULT_OK or state == STATE_DEGRADED
+    if result == RESULT_OK:
+        return True
+    return state == STATE_DEGRADED and was_agy_ok
+
+
+def is_alive_exportable(result: str, state: str) -> bool:
+    """SSOT-критерий доступности живого туннеля для экспорта в proxy-alive.txt."""
+    return result in (RESULT_OK, RESULT_ALIVE, RESULT_BLOCK) or state == STATE_DEGRADED
 
 
 def format_score_display(score: int, state: str = STATE_ACTIVE) -> str:
@@ -71,8 +82,20 @@ def format_score_display(score: int, state: str = STATE_ACTIVE) -> str:
         return f"{score}⭐"
     return str(score) if score > 0 else "—"
 
-DEFAULT_TTLS = {RESULT_OK: 3 * 86400, RESULT_BLOCK: 7 * 86400, RESULT_DEAD: 86400}
-RESULT_PRIORITIES = {RESULT_BLOCK: 3, RESULT_OK: 2, RESULT_DEAD: 1, RESULT_UNKNOWN: 0}
+
+DEFAULT_TTLS = {
+    RESULT_OK: 3 * 86400,
+    RESULT_ALIVE: 3 * 86400,
+    RESULT_BLOCK: 7 * 86400,
+    RESULT_DEAD: 86400,
+}
+RESULT_PRIORITIES = {
+    RESULT_BLOCK: 4,
+    RESULT_OK: 3,
+    RESULT_ALIVE: 2,
+    RESULT_DEAD: 1,
+    RESULT_UNKNOWN: 0,
+}
 
 FINGERPRINT_PRIORITIES: dict[str, int] = {
     "chrome": 10,
@@ -201,6 +224,117 @@ class ConfigParts:
         )
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class HostPort:
+    host: str
+    port: int
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class OutboundEntry:
+    engine: str
+    outbound: dict[str, Any]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ThroneGroup:
+    id: int
+    name: str
+    url: str = ""
+    remove_insecure: bool = False
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ThroneVersions:
+    singbox: str
+    xray: str
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class EngineBinaries:
+    singbox: Path
+    xray: Path
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class GeoLocation:
+    country: str = ""
+    ip_out: str = ""
+    country_code: str = ""
+    city: str = ""
+    org: str = ""
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class IngressGeo:
+    country_code: str = ""
+    ip: str = ""
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class TcpProbeResult:
+    alive: bool
+    latency_ms: int = 0
+    note: str = ""
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class HttpTunnelResponse:
+    status_code: int
+    body: str = ""
+    headers: dict[str, str] = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class GeoCheckResult:
+    blocked: bool
+    reason: str = ""
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class WebProbeResult:
+    status: str
+    detail: str = ""
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class AgyCliResult:
+    output: str
+    returncode: int
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class AgyHealthStatus:
+    healthy: bool
+    quota_info: QuotaInfo
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ProbeTimeouts:
+    start: float = 12.0
+    preflight: float = 2.5
+    geo_precheck: float = 2.5
+    probe: float = 35.0
+    geo: float = 8.0
+    web_check: float = 3.5
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ProbeOutcome:
+    result: str = RESULT_DEAD
+    note: str = ""
+    latency_ms: int = 0
+    country: str = ""
+    ip_out: str = ""
+    country_code: str = ""
+    city: str = ""
+    org: str = ""
+    web_status: str = ""
+    ingress_country_code: str = ""
+    ingress_ip: str = ""
+    via_chain: bool = False
+
+
 @dataclasses.dataclass(frozen=True, order=True, slots=True)
 class ExportRank:
     state_weight: int
@@ -217,11 +351,11 @@ class Server:
     group_id: int
     group_name: str
     name: str
-    engine: str  # "sing-box" | "xray"
+    engine: str  # EngineType.SINGBOX | EngineType.XRAY
     server: str
     server_port: int
     import_obj: dict[str, Any]
-    source: str  # "fresh" | "db"
+    source: str  # "fresh" | "db" | "cache"
     index: int = 0
     result: str = ""
     country: str = ""
@@ -237,7 +371,8 @@ class Server:
     web_status: str = ""
     ingress_country_code: str = ""
     ingress_ip: str = ""
-    antidpi_strategy: int | None = None
+    via_chain: bool = False
+    was_agy_ok: bool = True
     from_cache: bool = False
     _config_identity: str | None = dataclasses.field(default=None, repr=False, compare=False)
     _endpoint_identity: str | None = dataclasses.field(default=None, repr=False, compare=False)
@@ -246,10 +381,39 @@ class Server:
     _fingerprint: str | None = dataclasses.field(default=None, repr=False, compare=False)
     _is_tcp_protocol: bool | None = dataclasses.field(default=None, repr=False, compare=False)
 
+    def apply_outcome(self, outcome: ProbeOutcome) -> None:
+        """Применяет типизированный результат проверки ProbeOutcome к серверу (SSOT)."""
+        self.result = outcome.result
+        if outcome.country:
+            self.country = outcome.country
+        if outcome.ip_out:
+            self.ip_out = outcome.ip_out
+        if outcome.country_code:
+            self.country_code = outcome.country_code
+        if outcome.city:
+            self.city = outcome.city
+        if outcome.org:
+            self.org = outcome.org
+        if outcome.latency_ms > 0 or not self.latency_ms:
+            self.latency_ms = outcome.latency_ms
+        self.note = outcome.note
+        if outcome.web_status:
+            self.web_status = outcome.web_status
+        if outcome.ingress_country_code:
+            self.ingress_country_code = outcome.ingress_country_code
+        if outcome.ingress_ip:
+            self.ingress_ip = outcome.ingress_ip
+        self.via_chain = outcome.via_chain
+
     @property
     def is_exportable(self) -> bool:
         """SSOT-критерий: доступен ли узел для выгрузки в proxy-ok.txt."""
-        return is_exportable(self.result, self.state)
+        return is_exportable(self.result, self.state, was_agy_ok=self.was_agy_ok)
+
+    @property
+    def is_alive_exportable(self) -> bool:
+        """SSOT-критерий: доступен ли узел для выгрузки в proxy-alive.txt."""
+        return is_alive_exportable(self.result, self.state)
 
     @property
     def score_badge(self) -> str:
@@ -262,9 +426,8 @@ class Server:
 
         if self.web_status == WEB_STATUS_CAPTCHA:
             badge = f"{badge}[captcha]" if badge else "[captcha]"
-        if self.antidpi_strategy is not None:
-            zapret_badge = "[zapret]"
-            badge = f"{badge}{zapret_badge}" if badge else zapret_badge
+        if self.via_chain:
+            badge = f"{badge}[chain]" if badge else "[chain]"
         return badge
 
     @property
@@ -525,7 +688,7 @@ class Server:
         7. Порядок подписки: сохранение оригинальной позиции (-index).
         """
         state_weight = 1 if self.state == STATE_ACTIVE else 0
-        direct_weight = 1 if self.antidpi_strategy is None else 0
+        direct_weight = 0 if self.via_chain else 1
         lat_weight = -self.latency_ms if self.latency_ms > 0 else -999999
         source_weight = 0 if self.source == "cache" else 1
         fp_name = (self.fingerprint or "").strip().lower()

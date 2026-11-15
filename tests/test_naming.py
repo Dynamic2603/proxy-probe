@@ -266,9 +266,9 @@ def test_write_import_file_tags(tmp_path: Path) -> None:
         org="DigitalOcean, LLC",
     )
 
-    nb, nx = write_import_file(cache=None, path=import_file, fallback_servers=[s_sb, s_xr])
-    assert nb == 1
-    assert nx == 1
+    counts = write_import_file(cache=None, path=import_file, fallback_servers=[s_sb, s_xr])
+    assert counts.singbox == 1
+    assert counts.xray == 1
     assert import_file.is_file()
 
     content = import_file.read_text(encoding="utf-8")
@@ -302,12 +302,12 @@ def test_fetch_geo_parses_rich_metadata() -> None:
     mock_resp.__enter__.return_value = mock_resp
 
     with patch("urllib.request.OpenerDirector.open", return_value=mock_resp):
-        country, ip_out, country_code, city, org = fetch_geo(12345)
-        assert country == "🇩🇪 Germany"
-        assert ip_out == "95.217.1.1"
-        assert country_code == "DE"
-        assert city == "Frankfurt am Main"
-        assert org == "Hetzner Online GmbH"
+        geo = fetch_geo(12345)
+        assert geo.country == "🇩🇪 Germany"
+        assert geo.ip_out == "95.217.1.1"
+        assert geo.country_code == "DE"
+        assert geo.city == "Frankfurt am Main"
+        assert geo.org == "Hetzner Online GmbH"
 
 
 def test_result_cache_geo_metadata_persistence(tmp_path: Path) -> None:
@@ -334,7 +334,7 @@ def test_result_cache_geo_metadata_persistence(tmp_path: Path) -> None:
     cache.save()
 
     # Загружаем заново с диска
-    cache_loaded = ResultCache(path=cache_path, ttl_map={RESULT_OK: 3600})
+    cache_loaded = ResultCache.from_file(path=cache_path, ttl_map={RESULT_OK: 3600})
     rec = cache_loaded.get_valid_server(s)
     assert rec is not None
     assert rec.get("country_code") == "DE"

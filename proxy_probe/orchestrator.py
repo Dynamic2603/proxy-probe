@@ -3,16 +3,19 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import sys
+import urllib.error
 import urllib.request
-from typing import Any
+from dataclasses import dataclass
 
-from .models import Server
+from .models import Server, ThroneGroup
 from .parsers import USER_AGENT, extract_host_port, extract_tag, parse_subscription
 from .security import is_insecure_server
 from .throne import read_profiles_for_group
 from .ui import select_groups_interactive
 
 __all__ = [
+    "FilteredServers",
+    "GatheredSources",
     "dedupe_servers",
     "fetch_subscription",
     "fetch_subscriptions_batch",
@@ -21,6 +24,18 @@ __all__ = [
     "interactive_select",
     "pause_on_exit",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class FilteredServers:
+    safe: list[Server]
+    insecure: list[Server]
+
+
+@dataclass(frozen=True, slots=True)
+class GatheredSources:
+    servers: list[Server]
+    warnings: list[str]
 
 
 def pause_on_exit(no_pause: bool = False) -> None:
@@ -34,7 +49,7 @@ def fetch_subscription(url: str, timeout: float = 25.0) -> bytes | None:
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.read()
-    except Exception:
+    except (OSError, urllib.error.URLError, ValueError):
         return None
 
 
@@ -55,7 +70,7 @@ def fetch_subscriptions_batch(
             url = fut_map[fut]
             try:
                 results[url] = fut.result()
-            except Exception:
+            except (OSError, ValueError):
                 results[url] = None
     return results
 
@@ -71,14 +86,16 @@ def dedupe_servers(items: list[Server]) -> list[Server]:
         key = it.config_identity
         if key in seen:
             cur = seen[key]
-            if (cur.source == "db" and it.source == "fresh") or (cur.name == cur.host_port and it.name != it.host_port):
+            if (cur.source == "db" and it.source == "fresh") or (
+                cur.name == cur.host_port and it.name != it.host_port
+            ):
                 seen[key] = it
             continue
         seen[key] = it
     return list(seen.values())
 
 
-def filter_insecure_servers(servers: list[Server]) -> tuple[list[Server], list[Server]]:
+def filter_insecure_servers(servers: list[Server]) -> FilteredServers:
     """Разделяет список серверов на безопасные и небезопасные."""
     safe: list[Server] = []
     insecure: list[Server] = []
@@ -87,48 +104,45 @@ def filter_insecure_servers(servers: list[Server]) -> tuple[list[Server], list[S
             insecure.append(s)
         else:
             safe.append(s)
-    return safe, insecure
+    return FilteredServers(safe=safe, insecure=insecure)
 
 
 def gather_sources(
-    groups: list[dict],
+    groups: list[ThroneGroup],
     selected: set[int],
     no_fetch: bool,
     prefetched: dict[str, bytes] | None = None,
     filter_insecure: bool | None = None,
     fetch_workers: int = 8,
-) -> tuple[list[Server], list[str]]:
+) -> GatheredSources:
     warnings: list[str] = []
     all_items: list[Server] = []
 
-    # Пакетная параллельная загрузка подписок для выбранных групп (SSOT & SRP)
     fetched_map: dict[str, bytes | None] = dict(prefetched) if prefetched else {}
     if not no_fetch:
         urls_to_fetch = [
-            g["url"]
+            g.url
             for g in groups
-            if g.get("id") in selected and g.get("url") and g["url"] not in fetched_map
+            if g.id in selected and g.url and g.url not in fetched_map
         ]
         if urls_to_fetch:
             batch_res = fetch_subscriptions_batch(urls_to_fetch, max_workers=fetch_workers)
             fetched_map.update(batch_res)
 
     for g in groups:
-        gid = g.get("id")
+        gid = g.id
         if gid not in selected:
             continue
-        gname = g.get("name", f"Group {gid}")
-        remove_insecure = bool(g.get("remove_insecure", False))
+        gname = g.name or f"Group {gid}"
+        remove_insecure = g.remove_insecure
 
-        # 1. Загрузка из локальной БД Throne
         try:
             db_items = read_profiles_for_group(gid, gname)
-        except Exception:
+        except (OSError, SystemExit):
             db_items = []
 
-        # 2. Загрузка онлайн-подписки
         online_items: list[Server] = []
-        url = g.get("url")
+        url = g.url
         if not no_fetch and url:
             data = fetched_map.get(url)
             if data is None:
@@ -137,43 +151,41 @@ def gather_sources(
                 else:
                     warnings.append(f"Подписка «{gname}» (id {gid}) недоступна онлайн и отсутствует в БД")
             else:
-                pairs = parse_subscription(data)
-                for eng, obj in pairs:
-                    srv, prt = extract_host_port(obj)
-                    if not srv:
+                entries = parse_subscription(data)
+                for entry in entries:
+                    hp = extract_host_port(entry.outbound)
+                    if not hp.host:
                         continue
                     online_items.append(
                         Server(
                             group_id=gid,
                             group_name=gname,
-                            name=extract_tag(obj) or f"{srv}:{prt}",
-                            engine=eng,
-                            server=srv,
-                            server_port=prt,
-                            import_obj=obj,
+                            name=extract_tag(entry.outbound) or f"{hp.host}:{hp.port}",
+                            engine=entry.engine,
+                            server=hp.host,
+                            server_port=hp.port,
+                            import_obj=entry.outbound,
                             source="fresh",
                         )
                     )
                 if not online_items and not db_items:
                     warnings.append(f"Подписка «{gname}» (id {gid}) не содержит распознанных серверов")
 
-        # 3. Объединение и дедупликация (онлайн замещает дубликаты из БД)
         items = dedupe_servers(db_items + online_items)
 
-        # 4. Решение о фильтрации небезопасных серверов
         should_filter = (filter_insecure is True) or (filter_insecure is None and remove_insecure)
         if should_filter and items:
-            safe, insecure = filter_insecure_servers(items)
-            if insecure:
+            filtered = filter_insecure_servers(items)
+            if filtered.insecure:
                 warnings.append(
-                    f"Отфильтровано {len(insecure)} небезопасных серверов в группе «{gname}» "
+                    f"Отфильтровано {len(filtered.insecure)} небезопасных серверов в группе «{gname}» "
                     "(Insecure TLS / открытый трафик / устаревшие шифры)"
                 )
-            items = safe
+            items = filtered.safe
 
         all_items.extend(dedupe_servers(items))
-    return all_items, warnings
+    return GatheredSources(servers=all_items, warnings=warnings)
 
 
-def interactive_select(groups: list[dict[str, Any]], counts: dict[int, int]) -> set[int]:
+def interactive_select(groups: list[ThroneGroup], counts: dict[int, int]) -> set[int]:
     return select_groups_interactive(groups, counts)

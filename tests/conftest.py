@@ -3,19 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import pytest
-
-from proxy_probe.antidpi.relay import DEFAULT_RELAY_PORT
 from proxy_probe.cli import RuntimeContext
-
-
-@pytest.fixture(autouse=True)
-def _isolate_relay_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Изолирует путь к relay_state.json от реального data/relay_state.json на диске."""
-    monkeypatch.setattr(
-        "proxy_probe.antidpi.runner.default_relay_state_path",
-        lambda: tmp_path / "relay_state.json",
-    )
 
 
 def make_runtime_context(**overrides: Any) -> RuntimeContext:
@@ -34,6 +22,7 @@ def make_runtime_context(**overrides: Any) -> RuntimeContext:
         "ver_xr": "1.0",
         "sb_exe": Path("fake_sb"),
         "xr_exe": Path("fake_xr"),
+        "alive_path": Path("fake_proxy-alive.txt"),
         "use_tcp_prefilter": False,
         "tcp_timeout": 1.0,
         "tcp_concurrency": 10,
@@ -42,16 +31,12 @@ def make_runtime_context(**overrides: Any) -> RuntimeContext:
         "use_geo_precheck": True,
         "geo_precheck_timeout": 2.5,
         "check_web": False,
+        "chain": False,
+        "chain_proxy": None,
+        "chain_top": 5,
         "table_mode": "ok",
         "table_limit": 20,
         "gist_id": None,
-        "antidpi": False,
-        "antidpi_strategy": None,
-        "antidpi_port": DEFAULT_RELAY_PORT,
-        "antidpi_limit": 0,
-        "isp": None,
-        "no_elevate": False,
-        "jobs": 16,
     }
     defaults.update(overrides)
     return RuntimeContext(**defaults)

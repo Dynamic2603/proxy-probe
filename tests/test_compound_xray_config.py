@@ -27,9 +27,9 @@ def test_extract_host_port_vnext() -> None:
             ]
         },
     }
-    srv, prt = extract_host_port(obj)
-    assert srv == "node1.example.org"
-    assert prt == 443
+    hp = extract_host_port(obj)
+    assert hp.host == "node1.example.org"
+    assert hp.port == 443
 
 
 def test_extract_host_port_servers() -> None:
@@ -45,9 +45,9 @@ def test_extract_host_port_servers() -> None:
             ]
         },
     }
-    srv, prt = extract_host_port(obj)
-    assert srv == "ss.example.org"
-    assert prt == 8388
+    hp = extract_host_port(obj)
+    assert hp.host == "ss.example.org"
+    assert hp.port == 8388
 
 
 def test_extract_proxy_outbounds_filters_auxiliary() -> None:
@@ -85,10 +85,10 @@ def test_parse_outbound_doc_full_config() -> None:
     doc = json.dumps(full_cfg)
     pairs = parse_outbound_doc(doc)
     assert len(pairs) == 1
-    eng, ob = pairs[0]
-    assert eng == "xray"
-    assert ob["tag"] == "Synthetic Node Alpha"
-    assert ob["settings"]["vnext"][0]["address"] == "node1.example.org"
+    (entry,) = pairs
+    assert entry.engine == "xray"
+    assert entry.outbound["tag"] == "Synthetic Node Alpha"
+    assert entry.outbound["settings"]["vnext"][0]["address"] == "node1.example.org"
 
 
 def test_parse_subscription_array_with_balancer_and_standalone() -> None:
@@ -140,8 +140,9 @@ def test_parse_subscription_array_with_balancer_and_standalone() -> None:
     raw = json.dumps(sub_data).encode("utf-8")
     pairs = parse_subscription(raw)
     assert len(pairs) == 2
-    assert pairs[0][1]["tag"] == "Node Alpha"
-    assert pairs[1][1]["tag"] == "Node Beta"
+    first_pair, second_pair = pairs
+    assert first_pair.outbound["tag"] == "Node Alpha"
+    assert second_pair.outbound["tag"] == "Node Beta"
 
 
 def test_xray_shorthand_to_v2ray_preserves_vnext() -> None:

@@ -15,7 +15,7 @@ from proxy_probe.gist import (
     sync_file_to_gist,
 )
 from proxy_probe.models import RESULT_OK, Server
-from proxy_probe.ui import console, print_summary_panel
+from proxy_probe.ui import build_summary_panel
 
 
 def test_resolve_gist_id(monkeypatch) -> None:
@@ -151,46 +151,42 @@ def test_sync_file_to_gist_http_error(tmp_path: Path) -> None:
 def test_ui_summary_panel_renders_gist(tmp_path: Path) -> None:
     s = Server(1, "Group 1", "S1", "sing-box", "1.1.1.1", 443, {}, "fresh", 1, result=RESULT_OK, latency_ms=50)
 
-    # 1. Success GistSyncResult
     success_res = GistSyncResult(
         success=True,
         gist_id="gist123",
         raw_url="https://gist.githubusercontent.com/user/gist123/raw/proxy-ok.txt",
     )
-    with patch.object(console, "print") as mock_print:
-        print_summary_panel(
-            servers=[s],
-            cached_counts={},
-            report_path=tmp_path / "report.md",
-            import_path=tmp_path / "proxy-ok.txt",
-            nb=1,
-            nx=0,
-            elapsed_s=1.0,
-            gist_res=success_res,
-        )
-        rendered = str(mock_print.call_args[0][0].renderable)
-        assert "GitHub Gist:" in rendered
-        assert "https://gist.githubusercontent.com/user/gist123/raw/proxy-ok.txt" in rendered
-        assert "(обновлён)" in rendered
+    panel_ok = build_summary_panel(
+        servers=[s],
+        cached_counts={},
+        report_path=tmp_path / "report.md",
+        import_path=tmp_path / "proxy-ok.txt",
+        nb=1,
+        nx=0,
+        elapsed_s=1.0,
+        gist_res=success_res,
+    )
+    rendered_ok = str(panel_ok.renderable)
+    assert "GitHub Gist:" in rendered_ok
+    assert "https://gist.githubusercontent.com/user/gist123/raw/proxy-ok.txt" in rendered_ok
+    assert "(обновлён)" in rendered_ok
 
-    # 2. Failed GistSyncResult
     fail_res = GistSyncResult(
         success=False,
         gist_id="gist123",
         error_message="HTTP 401: Bad credentials",
     )
-    with patch.object(console, "print") as mock_print:
-        print_summary_panel(
-            servers=[s],
-            cached_counts={},
-            report_path=tmp_path / "report.md",
-            import_path=tmp_path / "proxy-ok.txt",
-            nb=1,
-            nx=0,
-            elapsed_s=1.0,
-            gist_res=fail_res,
-        )
-        rendered = str(mock_print.call_args[0][0].renderable)
-        assert "GitHub Gist:" in rendered
-        assert "Не удалось обновить" in rendered
-        assert "HTTP 401" in rendered
+    panel_fail = build_summary_panel(
+        servers=[s],
+        cached_counts={},
+        report_path=tmp_path / "report.md",
+        import_path=tmp_path / "proxy-ok.txt",
+        nb=1,
+        nx=0,
+        elapsed_s=1.0,
+        gist_res=fail_res,
+    )
+    rendered_fail = str(panel_fail.renderable)
+    assert "GitHub Gist:" in rendered_fail
+    assert "Не удалось обновить" in rendered_fail
+    assert "HTTP 401" in rendered_fail

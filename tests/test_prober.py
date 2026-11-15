@@ -1,7 +1,17 @@
 from __future__ import annotations
 
 import proxy_probe.prober as prober
-from proxy_probe.models import RESULT_BLOCK, RESULT_DEAD, RESULT_OK, RESULT_UNKNOWN
+from proxy_probe.models import (
+    RESULT_BLOCK,
+    RESULT_DEAD,
+    RESULT_OK,
+    RESULT_UNKNOWN,
+    AgyCliResult,
+    GeoCheckResult,
+    GeoLocation,
+    HttpTunnelResponse,
+    WebProbeResult,
+)
 
 
 def test_classify_agy_ok() -> None:
@@ -112,9 +122,9 @@ def test_agy_probe_with_stop_event() -> None:
     stop_event = threading.Event()
     stop_event.set()
 
-    out, rc = prober.agy_probe(12345, "agy", "5s", 10.0, stop_event=stop_event)
-    assert rc == -1
-    assert out == ""
+    res = prober.agy_probe(12345, "agy", "5s", 10.0, stop_event=stop_event)
+    assert res.returncode == -1
+    assert res.output == ""
 
 
 def test_run_probe_with_stop_event() -> None:
@@ -131,9 +141,9 @@ def test_run_probe_with_stop_event() -> None:
         {"start": 5.0, "probe": 5.0},
         stop_event=stop_event,
     )
-    assert res["result"] == RESULT_DEAD
-    assert res["latency_ms"] == 0
-    assert "проверка отменена" in res["note"]
+    assert res.result == RESULT_DEAD
+    assert res.latency_ms == 0
+    assert "проверка отменена" in res.note
 
 
 def test_run_probe_in_memory_failed_start() -> None:
@@ -143,15 +153,14 @@ def test_run_probe_in_memory_failed_start() -> None:
         {"type": "direct"},
         21998,
     )
-    assert res["result"] == RESULT_DEAD
-    assert "движок не запустился" in res["note"]
+    assert res.result == RESULT_DEAD
+    assert "движок не запустился" in res.note
 
 
 def test_run_probe_in_memory_wait_port_failure() -> None:
     import sys
     from unittest.mock import patch
 
-    # Мок процесса, который ничего не слушает, но пишет ошибку в stdout
     with (
         patch("proxy_probe.prober.wait_port", return_value=False),
         patch("proxy_probe.prober.preflight_check", return_value=False),
@@ -163,8 +172,8 @@ def test_run_probe_in_memory_wait_port_failure() -> None:
             21997,
             timeouts={"start": 0.1, "preflight": 0.1},
         )
-        assert res["result"] == RESULT_DEAD
-        assert "движок не поднял порт" in res["note"]
+        assert res.result == RESULT_DEAD
+        assert "движок не поднял порт" in res.note
 
 
 def test_probe_tcp_port_success() -> None:
@@ -173,12 +182,12 @@ def test_probe_tcp_port_success() -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         s.listen(1)
-        port = s.getsockname()[1]
+        _, port = s.getsockname()
 
-        is_alive, lat, note = prober.probe_tcp_port("127.0.0.1", port, timeout=1.0)
-        assert is_alive is True
-        assert lat >= 0
-        assert note == ""
+        res = prober.probe_tcp_port("127.0.0.1", port, timeout=1.0)
+        assert res.alive is True
+        assert res.latency_ms >= 0
+        assert res.note == ""
 
 
 def test_probe_tcp_port_refused() -> None:
@@ -186,20 +195,20 @@ def test_probe_tcp_port_refused() -> None:
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+        _, port = s.getsockname()
 
-    is_alive, lat, note = prober.probe_tcp_port("127.0.0.1", port, timeout=0.5)
-    assert is_alive is False
-    assert lat == 0
-    assert "tcp:" in note
+    res = prober.probe_tcp_port("127.0.0.1", port, timeout=0.5)
+    assert res.alive is False
+    assert res.latency_ms == 0
+    assert "tcp:" in res.note
 
 
 def test_probe_tcp_port_dns_error() -> None:
-    is_alive, _lat, note = prober.probe_tcp_port(
+    res = prober.probe_tcp_port(
         "invalid-domain-never-exists-1234567.invalid", 443, timeout=0.5
     )
-    assert is_alive is False
-    assert "tcp:" in note
+    assert res.alive is False
+    assert "tcp:" in res.note
 
 
 def test_batch_probe_tcp() -> None:
@@ -208,12 +217,12 @@ def test_batch_probe_tcp() -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         s.listen(1)
-        alive_port = s.getsockname()[1]
+        _, alive_port = s.getsockname()
 
         endpoints = {("127.0.0.1", alive_port)}
         res = prober.batch_probe_tcp(endpoints, timeout=1.0)
         assert ("127.0.0.1", alive_port) in res
-        assert res[("127.0.0.1", alive_port)][0] is True
+        assert res[("127.0.0.1", alive_port)].alive is True
 
 
 def test_server_is_tcp_protocol() -> None:
@@ -242,10 +251,10 @@ def test_tunnel_http_request_success() -> None:
 
     with patch("urllib.request.build_opener") as mock_opener:
         mock_opener.return_value.open.return_value = mock_resp
-        code, body, headers = prober.tunnel_http_request(1234, "https://example.com")
-        assert code == 200
-        assert body == "OK content"
-        assert headers.get("content-type") == "text/html"
+        res = prober.tunnel_http_request(1234, "https://example.com")
+        assert res.status_code == 200
+        assert res.body == "OK content"
+        assert res.headers.get("content-type") == "text/html"
 
 
 def test_tunnel_http_request_http_error() -> None:
@@ -262,10 +271,10 @@ def test_tunnel_http_request_http_error() -> None:
 
     with patch("urllib.request.build_opener") as mock_opener:
         mock_opener.return_value.open.side_effect = err
-        code, body, headers = prober.tunnel_http_request(1234, "https://example.com")
-        assert code == 403
-        assert "User location is not supported" in body
-        assert headers.get("content-type") == "text/plain"
+        res = prober.tunnel_http_request(1234, "https://example.com")
+        assert res.status_code == 403
+        assert "User location is not supported" in res.body
+        assert res.headers.get("content-type") == "text/plain"
 
 
 def test_tunnel_http_request_network_error() -> None:
@@ -274,19 +283,22 @@ def test_tunnel_http_request_network_error() -> None:
 
     with patch("urllib.request.build_opener") as mock_opener:
         mock_opener.return_value.open.side_effect = urllib.error.URLError("Connection refused")
-        code, body, headers = prober.tunnel_http_request(1234, "https://example.com")
-        assert code == 0
-        assert body == ""
-        assert headers == {}
+        res = prober.tunnel_http_request(1234, "https://example.com")
+        assert res.status_code == 0
+        assert res.body == ""
+        assert res.headers == {}
 
 
 def test_geo_precheck_blocked_403() -> None:
     from unittest.mock import patch
 
-    with patch("proxy_probe.prober.tunnel_http_request", return_value=(403, "Forbidden", {})):
-        is_blocked, reason = prober.geo_precheck(1234)
-        assert is_blocked is True
-        assert reason == "403 Forbidden"
+    with patch(
+        "proxy_probe.prober.tunnel_http_request",
+        return_value=HttpTunnelResponse(status_code=403, body="Forbidden"),
+    ):
+        res = prober.geo_precheck(1234)
+        assert res.blocked is True
+        assert res.reason == "403 Forbidden"
 
 
 def test_geo_precheck_blocked_body() -> None:
@@ -294,20 +306,23 @@ def test_geo_precheck_blocked_body() -> None:
 
     with patch(
         "proxy_probe.prober.tunnel_http_request",
-        return_value=(200, "Error: User location is not supported", {}),
+        return_value=HttpTunnelResponse(status_code=200, body="Error: User location is not supported"),
     ):
-        is_blocked, reason = prober.geo_precheck(1234)
-        assert is_blocked is True
-        assert reason == "unsupported location"
+        res = prober.geo_precheck(1234)
+        assert res.blocked is True
+        assert res.reason == "unsupported location"
 
 
 def test_geo_precheck_ok() -> None:
     from unittest.mock import patch
 
-    with patch("proxy_probe.prober.tunnel_http_request", return_value=(200, "OK", {})):
-        is_blocked, reason = prober.geo_precheck(1234)
-        assert is_blocked is False
-        assert reason == ""
+    with patch(
+        "proxy_probe.prober.tunnel_http_request",
+        return_value=HttpTunnelResponse(status_code=200, body="OK"),
+    ):
+        res = prober.geo_precheck(1234)
+        assert res.blocked is False
+        assert res.reason == ""
 
 
 def test_web_probe_ok() -> None:
@@ -315,10 +330,13 @@ def test_web_probe_ok() -> None:
 
     from proxy_probe.models import WEB_STATUS_OK
 
-    with patch("proxy_probe.prober.tunnel_http_request", return_value=(200, "<html>Gemini</html>", {})):
-        status, detail = prober.web_probe(1234)
-        assert status == WEB_STATUS_OK
-        assert "200 OK" in detail
+    with patch(
+        "proxy_probe.prober.tunnel_http_request",
+        return_value=HttpTunnelResponse(status_code=200, body="<html>Gemini</html>"),
+    ):
+        res = prober.web_probe(1234)
+        assert res.status == WEB_STATUS_OK
+        assert "200 OK" in res.detail
 
 
 def test_web_probe_captcha() -> None:
@@ -328,11 +346,15 @@ def test_web_probe_captcha() -> None:
 
     with patch(
         "proxy_probe.prober.tunnel_http_request",
-        return_value=(302, "", {"location": "https://www.google.com/sorry/index?continue=..."}),
+        return_value=HttpTunnelResponse(
+            status_code=302,
+            body="",
+            headers={"location": "https://www.google.com/sorry/index?continue=..."},
+        ),
     ):
-        status, detail = prober.web_probe(1234)
-        assert status == WEB_STATUS_CAPTCHA
-        assert "google.com/sorry" in detail
+        res = prober.web_probe(1234)
+        assert res.status == WEB_STATUS_CAPTCHA
+        assert "google.com/sorry" in res.detail
 
 
 def test_web_probe_blocked() -> None:
@@ -340,10 +362,13 @@ def test_web_probe_blocked() -> None:
 
     from proxy_probe.models import WEB_STATUS_BLOCKED
 
-    with patch("proxy_probe.prober.tunnel_http_request", return_value=(403, "Forbidden", {})):
-        status, detail = prober.web_probe(1234)
-        assert status == WEB_STATUS_BLOCKED
-        assert "403 Forbidden" in detail
+    with patch(
+        "proxy_probe.prober.tunnel_http_request",
+        return_value=HttpTunnelResponse(status_code=403, body="Forbidden"),
+    ):
+        res = prober.web_probe(1234)
+        assert res.status == WEB_STATUS_BLOCKED
+        assert "403 Forbidden" in res.detail
 
 
 def test_run_probe_geo_precheck_early_block() -> None:
@@ -352,8 +377,8 @@ def test_run_probe_geo_precheck_early_block() -> None:
 
     with patch("proxy_probe.prober.wait_port", return_value=True), \
          patch("proxy_probe.prober.preflight_check", return_value=True), \
-         patch("proxy_probe.prober.fetch_geo", return_value=("US", "1.2.3.4", "US", "Ashburn", "ISP")), \
-         patch("proxy_probe.prober.geo_precheck", return_value=(True, "403 Forbidden")), \
+         patch("proxy_probe.prober.fetch_geo", return_value=GeoLocation("US", "1.2.3.4", "US", "Ashburn", "ISP")), \
+         patch("proxy_probe.prober.geo_precheck", return_value=GeoCheckResult(blocked=True, reason="403 Forbidden")), \
          patch("proxy_probe.prober.agy_probe") as mock_agy:
 
         res = prober.run_probe(
@@ -364,8 +389,8 @@ def test_run_probe_geo_precheck_early_block() -> None:
             use_geo_precheck=True,
         )
 
-        assert res["result"] == RESULT_BLOCK
-        assert "геоблок (быстрый precheck: 403 Forbidden)" in res["note"]
+        assert res.result == RESULT_BLOCK
+        assert "геоблок (быстрый precheck: 403 Forbidden)" in res.note
         mock_agy.assert_not_called()
 
 
@@ -377,10 +402,16 @@ def test_run_probe_web_probe_integrated() -> None:
 
     with patch("proxy_probe.prober.wait_port", return_value=True), \
          patch("proxy_probe.prober.preflight_check", return_value=True), \
-         patch("proxy_probe.prober.fetch_geo", return_value=("DE", "1.2.3.4", "DE", "Frankfurt", "Hetzner")), \
-         patch("proxy_probe.prober.geo_precheck", return_value=(False, "")), \
-         patch("proxy_probe.prober.agy_probe", return_value=("OK", 0)), \
-         patch("proxy_probe.prober.web_probe", return_value=(WEB_STATUS_CAPTCHA, "google.com/sorry")):
+         patch(
+             "proxy_probe.prober.fetch_geo",
+             return_value=GeoLocation("DE", "1.2.3.4", "DE", "Frankfurt", "Hetzner"),
+         ), \
+         patch("proxy_probe.prober.geo_precheck", return_value=GeoCheckResult(blocked=False)), \
+         patch("proxy_probe.prober.agy_probe", return_value=AgyCliResult(output="OK", returncode=0)), \
+         patch(
+             "proxy_probe.prober.web_probe",
+             return_value=WebProbeResult(status=WEB_STATUS_CAPTCHA, detail="google.com/sorry"),
+         ):
 
         res = prober.run_probe(
             sys.executable,
@@ -391,6 +422,6 @@ def test_run_probe_web_probe_integrated() -> None:
             check_web=True,
         )
 
-        assert res["result"] == RESULT_OK
-        assert res["web_status"] == WEB_STATUS_CAPTCHA
-        assert "[captcha]" in res["note"]
+        assert res.result == RESULT_OK
+        assert res.web_status == WEB_STATUS_CAPTCHA
+        assert "[captcha]" in res.note

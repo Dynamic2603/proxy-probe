@@ -4,8 +4,8 @@
 
 ---
 
-Multi-stage proxy testing, selection, and Anti-DPI routing pipeline for Antigravity (`agy`) and Google Gemini API:
-Refreshes subscriptions via URL and local Throne database, filters unreachable sockets via a fast L4 TCP prefilter (Stage 0), launches in-memory sandbox engines (`sing-box` / `Xray`) to select nodes free of Google regional restrictions (`AGY-OK` vs `AGY-BLOCK`, Stage 1), rescues DPI-blocked proxies through an isolated local Zapret2 relay with strict IP-whitelist WinDivert filtering (Stage 2), and generates ranked subscriptions (`proxy-ok.txt`) and analytical reports (`report.md`).
+Multi-stage proxy testing, selection, and Proxy Chaining pipeline for Antigravity (`agy`) and Google Gemini API:
+Refreshes subscriptions via URL and local Throne database, filters unreachable sockets via a fast L4 TCP prefilter (Stage 0), verifies tunnel liveness via `http://www.gstatic.com/generate_204` inside in-memory `sing-box` / `Xray` sandboxes and exports all working proxies to `proxy-alive.txt` (Stage 1), tests alive nodes against Google Gemini API (`AGY-OK` vs `AGY-BLOCK`) and exports verified nodes to `proxy-ok.txt` (Stage 2), re-tests failed (`DEAD`) nodes through an auto-selected `urltest` proxy chain bridge to bypass ISP IP/DPI blocks (Stage 3), and generates analytical reports (`report.md`).
 
 ---
 
@@ -18,11 +18,8 @@ Refreshes subscriptions via URL and local Throne database, filters unreachable s
 ## Usage
 
 - **Unified interactive launcher (`run.cmd` / `uv run pxp`)**: Sets UTF-8 encoding (`chcp 65001`) and opens the interactive TUI menu in a persistent session loop:
-  1. Probe and update proxy pool (`Stage 0 TCP -> Stage 1 Direct -> Stage 2 Anti-DPI` with Just-in-Time UAC).
-  2. Start and stop the persistent background Zapret2 SOCKS5 relay (`127.0.0.1:10850`) for rescued `[zapret]` nodes in Throne (adaptive toggle in the TUI menu or CLI flags `uv run pxp --serve [--detach]`, `uv run pxp --stop-relay`, `uv run pxp --status-relay`).
-  3. Calibrate Anti-DPI strategies for current ISP (Levels 2, 3, and 4 submenu or `uv run pxp --calibrate {2|3|4}`).
-  4. Update catalogue of 484 Anti-DPI strategies from upstream (`uv run pxp --update-catalogue`).
-  5. Prune dead (`DEAD`) entries from `results.json` (`uv run pxp --clear-dead`).
+  1. Probe and update proxy pool (`Stage 0 Direct TCP -> Stage 1 URL Liveness -> Stage 2 Direct AGY -> Stage 3 Chain Retry`).
+  2. Prune dead (`DEAD`) entries from `results.json` (`uv run pxp --clear-dead`).
 - **Via CLI (`uv`)**:
   ```bash
   uv run pxp [options]
@@ -85,30 +82,30 @@ Supported variables:
 6. **Results Cache, Reliability Scoring, Grace Period, and Network Outage Guard**:
    - Entries in `results.json` are keyed by `Server.cache_key` (`{host}:{port}:{engine}:{sha256(config_identity)[:8]}`), so distinct configurations and uTLS fingerprints sharing the same `host:port` (e.g. behind a CDN) are cached without collisions. On export to `proxy-ok.txt`, profiles are deduplicated by `endpoint_identity`, retaining the highest-ranked profile per `Server.export_rank`.
    - **Reliability Scoring ($0..100$)**: nodes receive a base score of 70 on first success, up to +20 bonus for consecutive successes, and latency penalties. Canonical tags include badges: `[95⭐]` for stable (`score >= 90`), `[70]` for active, and `[40⚠️]` for nodes on probation.
-   - **Grace Period**: on a transient network failure (`DEAD`), a previously working node transitions to `DEGRADED` (probation 1/3 and 2/3) and remains in `proxy-ok.txt`. Terminal failures (`AGY-BLOCK` geo-restrictions) transition to `DEAD` immediately without probation.
+   - **Dual Export Pools (`proxy-alive.txt` and `proxy-ok.txt`)**: any node whose tunnel passes `gstatic.com/generate_204` (`AGY-OK`, `ALIVE`, `AGY-BLOCK`, or `DEGRADED`) is exported to `proxy-alive.txt`, while `proxy-ok.txt` strictly contains Gemini-capable nodes (`AGY-OK` and `DEGRADED` nodes with `was_agy_ok=True`).
+   - **Grace Period**: on a transient network failure (`DEAD`), a previously working node transitions to `DEGRADED` (probation 1/3 and 2/3). Terminal geo-restrictions (`AGY-BLOCK`) are excluded from `proxy-ok.txt` immediately without probation.
    - **Local Network Outage Guard**: if at least 5 servers are probed in a run and 100% return `DEAD`, `consecutive_fails` penalties are suppressed for previously working (`ACTIVE`/`DEGRADED`) cache entries.
-   - **Fast Pruning (`--clear-dead`)**: removes all `DEAD` entries from `results.json` while preserving `AGY-OK` and `AGY-BLOCK`.
-   - TTL per status: OK — 3 days, BLOCK — 7 days, DEAD — 1 day (`--ttl-ok`, `--ttl-blocked`, `--ttl-dead`; 0 = never expires; `UNKNOWN` is never cached).
+   - **Fast Pruning (`--clear-dead`)**: removes all `DEAD` entries from `results.json` while preserving `AGY-OK`, `ALIVE`, and `AGY-BLOCK`.
+   - TTL per status: OK — 3 days, ALIVE — 3 days, BLOCK — 7 days, DEAD — 1 day (`--ttl-ok`, `--ttl-alive`, `--ttl-blocked`, `--ttl-dead`; 0 = never expires).
 
 7. **Quota Exhaustion Protection (`Individual quota reached`) and High-Throughput Probing**:
-   - Automatically detects and caches (for 24h in `results.json`) the lightest available Flash model via `detect_best_agy_model` (configurable via `--agy-model` or `AGY_MODEL` env).
-   - Rate limit smoothing via a concurrency semaphore for `agy` execution (`--agy-concurrency 2`), preventing burst HTTP 429 errors.
+   - Automatically detects and caches (for 24h in `results.json`) the lightest available Flash or Hydrogen model (`flash.*low` -> `flash.*medium` -> `flash` -> `hydrogen.*low` -> `hydrogen.*medium` -> `hydrogen`) via `detect_best_agy_model` (configurable via `--agy-model` or `AGY_MODEL` env).
+   - Stage 1 URL Liveness (`gstatic.com/generate_204`) runs at full `--jobs` concurrency without waiting on the `agy` semaphore (`--agy-concurrency 2`), and Stage 2 (`agy`) runs only on verified `ALIVE` servers.
    - Stage 0 L4 TCP prefilter runs across 200 threads (`--tcp-concurrency 200`), filtering dead TCP sockets before spawning engines (UDP protocols `hysteria2`/`tuic`/`wireguard` pass directly to Stage 1).
    - Online subscriptions are fetched in parallel (`fetch_subscriptions_batch`), and `results.json` is serialized compactly (`separators=(',', ':')`).
-   - Fail-fast `QuotaCircuitBreaker`: when an account quota exhaustion error is encountered, subsequent `agy` invocations are immediately skipped; servers are verified via fast preflight/geo and marked `UNKNOWN` without cache pollution.
-   - Pre-flight quota sanity check (`--skip-precheck` to bypass) detects quota status before initiating full batch scans.
+   - Fail-fast `QuotaCircuitBreaker`: when an account quota exhaustion error is encountered, subsequent `agy` invocations are immediately skipped while verified tunnels retain `ALIVE` status and are saved to `proxy-alive.txt`.
 
 8. **Zero-Quota Geo Precheck and Web Capability (`--check-web`)**:
-   - Before spawning `agy`, a lightweight unauthenticated HTTP precheck is sent through the tunnel to `aistudio.google.com` (150–250ms).
+   - Before spawning `agy` in Stage 2, a lightweight unauthenticated HTTP precheck is sent through the tunnel to `aistudio.google.com` (150–250ms).
    - If Google Edge already returns `403 Forbidden` or `User location is not supported`, the node is immediately classified as `AGY-BLOCK` without consuming account quota or the `agy` semaphore; nodes passing precheck proceed to full `agy` verification.
    - Control flags: `--no-geo-precheck`, `--geo-precheck-timeout` (default 2.5s).
    - `--check-web`: probes `gemini.google.com` to detect interactive Google CAPTCHA challenges (`google.com/sorry`), adding an informational `[captcha]` badge without disqualifying `AGY-OK` API capability.
 
-9. **Isolated Anti-DPI Relay (Stage 2 Zapret2 and Per-ISP/ASN Ratings)**:
-   - For servers whose TCP port is open (Stage 0) but whose TLS/protocol handshake fails in Stage 1, Stage 2 Anti-DPI runs automatically (`--antidpi`, disable via `--no-antidpi`).
-   - `WinDivert` packet interception (`winws2.exe`) is strictly restricted to an explicit IP whitelist of the current batch (up to 150 IPs per batch) with zero global system traffic capture.
-   - Rescued servers receive the `[zapret]` badge and are exported to `proxy-ok.txt` with `dialerProxy: "zapret-relay"` routed through the local SOCKS5 relay (`127.0.0.1:10850`, launched persistently via option 2 in `run.cmd` or `uv run pxp --serve`). If a previously rescued server later passes Stage 1 directly, its Zapret binding is automatically cleared in cache.
-   - Strategy ratings (`data/antidpi_ratings.json`) are isolated per ingress ISP/ASN (`IspIdentity`, override via `--isp`); if the ISP cannot be determined, the tool fails fast without falling back to another network's profile.
+9. **Proxy Chaining Retry (Stage 3 Chain Bridge)**:
+   - Servers that fail direct checks in Stage 0 (TCP) or Stage 1 (URL Liveness) due to ISP IP/subnet blocks or DPI are automatically re-tested in Stage 3 (`--chain`, disable via `--no-chain`) without requiring kernel drivers or Administrator privileges.
+   - `ChainBridge` launches a single in-memory `sing-box` instance with a native `urltest` group over the top-5 fastest direct alive proxies (`--chain-top 5`, or explicit selection via `--chain-proxy <index|host:port|name>`).
+   - Stage 3a performs a fast 200-thread `SOCKS5 CONNECT` prefilter (`probe_tcp_via_socks5` with remote domain resolution `ATYP=0x03`) through the bridge, Stage 3b verifies `gstatic.com/generate_204` (`proxy-alive.txt`), and Stage 3c verifies Gemini API (`proxy-ok.txt`).
+   - Rescued servers receive the `[chain]` badge in their canonical tag; if a previously chained server later passes Stage 1 directly, its `via_chain` flag is automatically cleared in cache.
 
 ---
 

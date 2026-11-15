@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from proxy_probe.models import Server
+from proxy_probe.models import Server, ThroneGroup
 from proxy_probe.orchestrator import dedupe_servers, gather_sources
 
 
@@ -60,17 +60,17 @@ def test_dedupe_servers_alpn_order() -> None:
 def test_gather_sources_with_prefetched(monkeypatch) -> None:
     # Интеграционный тест: проверяет сквозную цепочку gather_sources -> parse_subscription -> parse_vless
     monkeypatch.setattr("proxy_probe.orchestrator.read_profiles_for_group", lambda gid, gname="": [])
-    groups = [{"id": 10, "name": "Test Group", "url": "http://example.com/sub"}]
+    groups = [ThroneGroup(id=10, name="Test Group", url="http://example.com/sub")]
     # Simple vless link payload
     link = "vless://00000000-0000-0000-0000-000000000000@1.1.1.1:443?security=none#Server1"
     prefetched = {"http://example.com/sub": link.encode("utf-8")}
 
-    servers, warnings = gather_sources(groups, selected={10}, no_fetch=False, prefetched=prefetched)
-    assert len(servers) == 1
-    assert servers[0].server == "1.1.1.1"
-    assert servers[0].server_port == 443
-    assert servers[0].source == "fresh"
-    assert len(warnings) == 0
+    gathered = gather_sources(groups, selected={10}, no_fetch=False, prefetched=prefetched)
+    assert len(gathered.servers) == 1
+    assert gathered.servers[0].server == "1.1.1.1"
+    assert gathered.servers[0].server_port == 443
+    assert gathered.servers[0].source == "fresh"
+    assert len(gathered.warnings) == 0
 
 
 def test_gather_sources_merges_db_and_online(monkeypatch) -> None:
@@ -97,7 +97,7 @@ def test_gather_sources_merges_db_and_online(monkeypatch) -> None:
 
     monkeypatch.setattr("proxy_probe.orchestrator.read_profiles_for_group", lambda gid, gname: [db_s1, db_s2])
 
-    groups = [{"id": 1, "name": "G1", "url": "http://sub.test"}]
+    groups = [ThroneGroup(id=1, name="G1", url="http://sub.test")]
     # Subscription contains common server 2.2.2.2 and new server 3.3.3.3
     sub_links = (
         "vless://u2@2.2.2.2:443?security=none#Common-Fresh\n"
@@ -105,10 +105,10 @@ def test_gather_sources_merges_db_and_online(monkeypatch) -> None:
     )
     prefetched = {"http://sub.test": sub_links.encode("utf-8")}
 
-    servers, warnings = gather_sources(groups, selected={1}, no_fetch=False, prefetched=prefetched)
+    gathered = gather_sources(groups, selected={1}, no_fetch=False, prefetched=prefetched)
 
-    assert len(servers) == 3
-    by_ip = {s.server: s for s in servers}
+    assert len(gathered.servers) == 3
+    by_ip = {s.server: s for s in gathered.servers}
 
     assert "1.1.1.1" in by_ip
     assert by_ip["1.1.1.1"].source == "db"
@@ -121,13 +121,13 @@ def test_gather_sources_merges_db_and_online(monkeypatch) -> None:
     assert "3.3.3.3" in by_ip
     assert by_ip["3.3.3.3"].source == "fresh"
     assert by_ip["3.3.3.3"].name == "Online-Only"
-    assert len(warnings) == 0
+    assert len(gathered.warnings) == 0
 
 
 def test_gather_sources_filters_insecure(monkeypatch) -> None:
     monkeypatch.setattr("proxy_probe.orchestrator.read_profiles_for_group", lambda gid, gname: [])
 
-    groups = [{"id": 1, "name": "G1", "url": "http://sub.test", "remove_insecure": True}]
+    groups = [ThroneGroup(id=1, name="G1", url="http://sub.test", remove_insecure=True)]
     # Link 1: insecure (plain security=none)
     # Link 2: secure (tls with verified SNI)
     sub_links = (
@@ -137,26 +137,26 @@ def test_gather_sources_filters_insecure(monkeypatch) -> None:
     prefetched = {"http://sub.test": sub_links.encode("utf-8")}
 
     # 1. By default, group remove_insecure=True -> insecure filtered
-    servers, warnings = gather_sources(groups, selected={1}, no_fetch=False, prefetched=prefetched)
-    assert len(servers) == 1
-    assert servers[0].server == "2.2.2.2"
-    assert any("Отфильтровано 1 небезопасных" in w for w in warnings)
+    gathered = gather_sources(groups, selected={1}, no_fetch=False, prefetched=prefetched)
+    assert len(gathered.servers) == 1
+    assert gathered.servers[0].server == "2.2.2.2"
+    assert any("Отфильтровано 1 небезопасных" in w for w in gathered.warnings)
 
     # 2. Override allow_insecure (filter_insecure=False) -> all kept
-    servers, warnings = gather_sources(
+    gathered = gather_sources(
         groups, selected={1}, no_fetch=False, prefetched=prefetched, filter_insecure=False
     )
-    assert len(servers) == 2
-    assert not any("Отфильтровано" in w for w in warnings)
+    assert len(gathered.servers) == 2
+    assert not any("Отфильтровано" in w for w in gathered.warnings)
 
     # 3. Group remove_insecure=False, but CLI filter_insecure=True -> filtered
-    groups[0]["remove_insecure"] = False
-    servers, warnings = gather_sources(
+    groups = [ThroneGroup(id=1, name="G1", url="http://sub.test", remove_insecure=False)]
+    gathered = gather_sources(
         groups, selected={1}, no_fetch=False, prefetched=prefetched, filter_insecure=True
     )
-    assert len(servers) == 1
-    assert servers[0].server == "2.2.2.2"
-    assert any("Отфильтровано 1 небезопасных" in w for w in warnings)
+    assert len(gathered.servers) == 1
+    assert gathered.servers[0].server == "2.2.2.2"
+    assert any("Отфильтровано 1 небезопасных" in w for w in gathered.warnings)
 
 
 def test_dedupe_servers_cross_dialect_xray_and_singbox() -> None:

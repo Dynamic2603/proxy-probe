@@ -6,19 +6,31 @@ import json
 import shutil
 from collections import Counter
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from .antidpi.benchmark import apply_relay_detour, build_relay_outbound
-from .antidpi.relay import DEFAULT_RELAY_PORT
 from .cache import ResultCache, server_from_cache_entry
-from .engines import singbox_to_xray_outbound
 from .models import (
+    RESULT_OK,
     STATE_DEGRADED,
+    EngineType,
     Server,
     format_score_display,
+    is_alive_exportable,
     is_exportable,
 )
 from .stats import SummaryStats, compute_summary_stats
+
+
+@dataclass(frozen=True, slots=True)
+class ExportCounts:
+    singbox: int
+    xray: int
+
+    @property
+    def total(self) -> int:
+        return self.singbox + self.xray
 
 
 def write_report(
@@ -61,6 +73,11 @@ def write_report(
             lines.append(f"- Пропущено по кэшу (не проверялись): {', '.join(hit_parts)}")
     lines.append(f"- Движки: sing-box v{ver_sb}, Xray v{ver_xr} (точные версии Throne)")
     lines.append(f"- Время проверки: {time_s:.0f} с")
+    if stats.alive_count or stats.chained_count:
+        lines.append(
+            f"- Живых туннелей (gstatic 204): {stats.alive_count} "
+            f"(из них через цепочку [chain]: {stats.chained_count})"
+        )
     if counts:
         lines.append("- Итог: " + ", ".join(f"{k} = {v}" for k, v in counts.most_common()))
     if warnings:
@@ -119,15 +136,16 @@ def write_report(
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def deduplicate_by_endpoint(servers: Iterable[Server]) -> list[Server]:
-    """Отбирает ровно один лучший рабочий профиль для каждого уникального эндпоинта (SRP).
-
-    Для конфигураций, идентичных по протоколу, хосту, порту, ключам и SNI, но различающихся
-    только отпечатком uTLS (fingerprint), сохраняется только сильнейший профиль по Server.export_rank.
-    """
+def deduplicate_by_endpoint(
+    servers: Iterable[Server],
+    *,
+    alive_only: bool = False,
+) -> list[Server]:
+    """Отбирает ровно один лучший профиль для каждого уникального эндпоинта (SRP)."""
     best_by_endpoint: dict[str, Server] = {}
     for s in servers:
-        if not s.is_exportable or not s.import_obj:
+        allowed = s.is_alive_exportable if alive_only else s.is_exportable
+        if not allowed or not s.import_obj:
             continue
         key = s.endpoint_identity
         current = best_by_endpoint.get(key)
@@ -140,79 +158,58 @@ def write_import_file(
     cache: ResultCache | None,
     path: Path,
     fallback_servers: list[Server] | None = None,
-    relay_port: int = DEFAULT_RELAY_PORT,
-) -> tuple[int, int]:
-    sb: list[dict] = []
-    xr: list[dict] = []
+    *,
+    alive_only: bool = False,
+) -> ExportCounts:
+    sb: list[dict[str, Any]] = []
+    xr: list[dict[str, Any]] = []
 
-    def _prepare_obj(srv: Server) -> dict:
+    def _prepare_obj(srv: Server) -> dict[str, Any]:
         obj = copy.deepcopy(srv.import_obj)
         obj["tag"] = srv.formatted_tag
         return obj
 
     candidates: list[Server] = []
 
-    # 1. Серверы активного пула в UI-порядке (s.index)
     if fallback_servers:
         for s in fallback_servers:
-            if s.is_exportable and s.import_obj:
+            allowed = s.is_alive_exportable if alive_only else s.is_exportable
+            if allowed and s.import_obj:
                 candidates.append(s)
 
-    # 2. Дополнительные валидные серверы из кэша
     if cache is not None:
         for entry_key, entry in cache.entries.items():
             state = str(entry.get("state", ""))
             res = str(entry.get("result", ""))
-            if not is_exportable(res, state) or not cache.is_valid(entry_key):
+            was_ok = bool(entry.get("was_agy_ok", res == RESULT_OK or bool(entry.get("last_ok"))))
+            entry_allowed = (
+                is_alive_exportable(res, state)
+                if alive_only
+                else is_exportable(res, state, was_agy_ok=was_ok)
+            )
+            if not entry_allowed or not cache.is_valid(entry_key):
                 continue
             cached_srv = server_from_cache_entry(entry)
             if cached_srv is not None:
                 candidates.append(cached_srv)
 
-    # Дедупликация по сервисному эндпоинту: 1 лучший профиль на узел
-    ok_servers = deduplicate_by_endpoint(candidates)
-    ok_servers.sort(key=lambda s: s.export_rank, reverse=True)
+    exported_servers = deduplicate_by_endpoint(candidates, alive_only=alive_only)
+    exported_servers.sort(key=lambda s: s.export_rank, reverse=True)
 
-    has_zapret_sb = False
-    has_zapret_xr = False
-
-    for s in ok_servers:
+    for s in exported_servers:
         prepared = _prepare_obj(s)
-        is_xray = bool(s.engine == "xray" or (not s.engine and s.import_obj.get("protocol")))
-        is_zapret = bool(s.antidpi_strategy and s.antidpi_strategy > 0 and s.is_tcp_protocol)
-
-        if is_zapret:
-            # Для узлов sing-box, требующих Zapret, конвертируем в Xray:
-            # Throne блокирует detour в sing-box подписках, но полностью поддерживает dialerProxy в Xray
-            if not is_xray:
-                converted = singbox_to_xray_outbound(prepared)
-                if "protocol" in converted:
-                    prepared = converted
-                    is_xray = True
-
-            prepared = apply_relay_detour(prepared, is_xray=is_xray)
-            if is_xray:
-                has_zapret_xr = True
-            else:
-                has_zapret_sb = True
-        else:
-            # Прямые серверы никогда не должны содержать detour / dialerProxy
-            prepared.pop("detour", None)
-            if (
-                isinstance(ss := prepared.get("streamSettings"), dict)
-                and isinstance(sockopt := ss.get("sockopt"), dict)
-            ):
-                sockopt.pop("dialerProxy", None)
+        is_xray = bool(s.engine == EngineType.XRAY or (not s.engine and s.import_obj.get("protocol")))
+        prepared.pop("detour", None)
+        if (
+            isinstance(ss := prepared.get("streamSettings"), dict)
+            and isinstance(sockopt := ss.get("sockopt"), dict)
+        ):
+            sockopt.pop("dialerProxy", None)
 
         if is_xray:
             xr.append(prepared)
         else:
             sb.append(prepared)
-
-    if has_zapret_sb:
-        sb.append(build_relay_outbound(is_xray=False, relay_port=relay_port))
-    if has_zapret_xr:
-        xr.append(build_relay_outbound(is_xray=True, relay_port=relay_port))
 
     if path.exists() and path.stat().st_size > 0:
         try:
@@ -229,4 +226,4 @@ def write_import_file(
         if xr:
             f.write(json.dumps(xr, ensure_ascii=False) + "\n")
     tmp_path.replace(path)
-    return len(sb), len(xr)
+    return ExportCounts(singbox=len(sb), xray=len(xr))

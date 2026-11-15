@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from proxy_probe.ip_lookup import parse_whois_ru_html
+from proxy_probe.models import GeoLocation
 from proxy_probe.prober import fetch_geo, fetch_geo_for_ip
 
 
@@ -39,7 +40,7 @@ origin:         AS24940
     assert info.country_code == "DE"
     assert info.org == "Hetzner Online GmbH"
     assert info.asn == 24940
-    assert info.to_geo_tuple() == ("🇩🇪 DE", "5.9.1.1", "DE", "", "Hetzner Online GmbH")
+    assert info.to_geo_location() == GeoLocation("🇩🇪 DE", "5.9.1.1", "DE", "", "Hetzner Online GmbH")
 
     ripe_route_only_descr = """
     <pre class="raw-domain-info-pre">
@@ -90,7 +91,7 @@ Country:        US
     assert info_us.country_code == "US"
     assert info_us.city == "Broomfield"
     assert info_us.org == "DigitalOcean, LLC"
-    assert info_us.to_geo_tuple() == ("🇺🇸 US", "104.248.1.1", "US", "Broomfield", "DigitalOcean, LLC")
+    assert info_us.to_geo_location() == GeoLocation("🇺🇸 US", "104.248.1.1", "US", "Broomfield", "DigitalOcean, LLC")
 
 
 def test_parse_whois_ru_html_rejects_missing_pre() -> None:
@@ -124,7 +125,7 @@ def test_fetch_geo_fallback_to_ipapi_on_ipwho_rate_limit() -> None:
 
     with patch("urllib.request.OpenerDirector.open", side_effect=mock_open, autospec=True):
         res = fetch_geo(12345)
-        assert res == ("🇺🇸 United States", "8.8.8.8", "US", "Mountain View", "Google LLC")
+        assert res == GeoLocation("🇺🇸 United States", "8.8.8.8", "US", "Mountain View", "Google LLC")
 
     assert called_urls == ["http://ipwho.is/", "https://ipapi.co/json/"]
 
@@ -144,7 +145,7 @@ origin:         AS24940
         url = req.full_url if hasattr(req, "full_url") else str(req)
         called_urls.append(url)
         if "ipwho.is" in url or "ipapi.co" in url:
-            raise RuntimeError("mirror unreachable")
+            raise OSError("mirror unreachable")
         if url == "https://whois.ru/tools/get-my-ip":
             assert req.get_header("X-requested-with") == "XMLHttpRequest"
             return _make_resp(json.dumps({"output": "5.9.1.1"}).encode("utf-8"))
@@ -154,7 +155,7 @@ origin:         AS24940
 
     with patch("urllib.request.OpenerDirector.open", side_effect=mock_open, autospec=True):
         res = fetch_geo(12345)
-        assert res == ("🇩🇪 DE", "5.9.1.1", "DE", "", "Hetzner Online GmbH")
+        assert res == GeoLocation("🇩🇪 DE", "5.9.1.1", "DE", "", "Hetzner Online GmbH")
 
     assert called_urls == [
         "http://ipwho.is/",
@@ -166,9 +167,9 @@ origin:         AS24940
 
 def test_fetch_geo_for_ip_fallback_to_whois_ru_and_loopback_skip() -> None:
     with patch("urllib.request.urlopen", side_effect=AssertionError("should not be called")):
-        assert fetch_geo_for_ip("127.0.0.1") == ("", "", "", "", "")
-        assert fetch_geo_for_ip("::1") == ("", "", "", "", "")
-        assert fetch_geo_for_ip("localhost") == ("", "", "", "", "")
+        assert fetch_geo_for_ip("127.0.0.1") == GeoLocation()
+        assert fetch_geo_for_ip("::1") == GeoLocation()
+        assert fetch_geo_for_ip("localhost") == GeoLocation()
 
     called_urls: list[str] = []
     whois_html = b"""
@@ -184,7 +185,7 @@ origin:         AS13238
         url = req.full_url if hasattr(req, "full_url") else str(req)
         called_urls.append(url)
         if "ipwho.is" in url:
-            raise RuntimeError("ipwho down")
+            raise OSError("ipwho down")
         if "ipapi.co" in url:
             return _make_resp(json.dumps({"error": True, "reason": "RateLimited"}).encode("utf-8"))
         if url == "https://whois.ru/77.88.8.8":
@@ -193,7 +194,7 @@ origin:         AS13238
 
     with patch("urllib.request.urlopen", side_effect=mock_urlopen):
         res = fetch_geo_for_ip("77.88.8.8")
-        assert res == ("🇷🇺 RU", "77.88.8.8", "RU", "", "Yandex enterprise network")
+        assert res == GeoLocation("🇷🇺 RU", "77.88.8.8", "RU", "", "Yandex enterprise network")
 
     assert called_urls == [
         "http://ipwho.is/77.88.8.8",
@@ -203,5 +204,5 @@ origin:         AS13238
 
 
 def test_fetch_geo_returns_empty_when_all_mirrors_fail() -> None:
-    with patch("urllib.request.OpenerDirector.open", side_effect=RuntimeError("all down")):
-        assert fetch_geo(12345) == ("", "", "", "", "")
+    with patch("urllib.request.OpenerDirector.open", side_effect=OSError("all down")):
+        assert fetch_geo(12345) == GeoLocation()

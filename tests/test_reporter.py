@@ -145,9 +145,9 @@ def test_write_import_file_from_cache(tmp_path: Path) -> None:
         now=now,
     )
 
-    sb_cnt, xr_cnt = write_import_file(cache, import_file)
-    assert sb_cnt == 1
-    assert xr_cnt == 1
+    counts = write_import_file(cache, import_file)
+    assert counts.singbox == 1
+    assert counts.xray == 1
     assert import_file.is_file()
 
     lines = import_file.read_text(encoding="utf-8").strip().splitlines()
@@ -189,9 +189,9 @@ def test_write_import_file_fallback(tmp_path: Path) -> None:
         result=RESULT_BLOCK,
     )
 
-    sb_cnt, xr_cnt = write_import_file(None, import_file, fallback_servers=[s_ok, s_block])
-    assert sb_cnt == 1
-    assert xr_cnt == 0
+    counts = write_import_file(None, import_file, fallback_servers=[s_ok, s_block])
+    assert counts.singbox == 1
+    assert counts.xray == 0
     content = import_file.read_text(encoding="utf-8").strip()
     data = json.loads(content)
     assert len(data) == 1
@@ -261,11 +261,11 @@ def test_write_import_file_scoring_and_degraded_retention(tmp_path: Path) -> Non
         latency_ms=0,
     )
 
-    sb_cnt, xr_cnt = write_import_file(
+    counts = write_import_file(
         None, import_file, fallback_servers=[s_degraded, s_mid, s_top, s_dead]
     )
-    assert sb_cnt == 3
-    assert xr_cnt == 0
+    assert counts.singbox == 3
+    assert counts.xray == 0
 
     content = import_file.read_text(encoding="utf-8").strip()
     data = json.loads(content)
@@ -347,9 +347,12 @@ def test_write_import_file_never_exports_agy_block(tmp_path: Path) -> None:
         consecutive_fails=1,
         latency_ms=200,
     )
-    sb_cnt, xr_cnt = write_import_file(None, import_file, fallback_servers=[s_block])
-    assert sb_cnt == 0
-    assert xr_cnt == 0
+    counts = write_import_file(None, import_file, fallback_servers=[s_block])
+    assert counts.singbox == 0
+    assert counts.xray == 0
+
+    alive_counts = write_import_file(None, import_file, fallback_servers=[s_block], alive_only=True)
+    assert alive_counts.singbox == 1
 
 
 def test_deduplicate_by_endpoint_fingerprints() -> None:
@@ -584,78 +587,13 @@ def test_write_import_file_fingerprint_deduplication(tmp_path: Path) -> None:
     s2 = make_s("firefox", 2)
     s3 = make_s("chrome", 3)
 
-    sb_cnt, xr_cnt = write_import_file(None, import_file, fallback_servers=[s1, s2, s3])
-    assert sb_cnt == 1
-    assert xr_cnt == 0
+    counts = write_import_file(None, import_file, fallback_servers=[s1, s2, s3])
+    assert counts.singbox == 1
+    assert counts.xray == 0
 
     content = import_file.read_text(encoding="utf-8").strip()
     data = json.loads(content)
     assert len(data) == 1
     assert data[0]["tls"]["utls"]["fingerprint"] == "chrome"
     assert "fp: chrome" in data[0]["tag"]
-
-
-def test_write_import_file_antidpi_detour(tmp_path: Path) -> None:
-    from proxy_probe.models import STATE_ACTIVE
-
-    import_file = tmp_path / "antidpi-ok.txt"
-
-    s_direct = Server(
-        group_id=1,
-        group_name="G1",
-        name="s_direct",
-        engine="sing-box",
-        server="1.1.1.1",
-        server_port=443,
-        import_obj={"type": "vless", "server": "1.1.1.1", "server_port": 443},
-        source="fresh",
-        index=1,
-        result=RESULT_OK,
-        score=70,
-        state=STATE_ACTIVE,
-        antidpi_strategy=None,
-    )
-    s_zapret = Server(
-        group_id=1,
-        group_name="G1",
-        name="s_zapret",
-        engine="sing-box",
-        server="2.2.2.2",
-        server_port=443,
-        import_obj={"type": "vless", "server": "2.2.2.2", "server_port": 443},
-        source="fresh",
-        index=2,
-        result=RESULT_OK,
-        score=70,
-        state=STATE_ACTIVE,
-        antidpi_strategy=1,
-    )
-
-    sb_cnt, xr_cnt = write_import_file(None, import_file, fallback_servers=[s_direct, s_zapret])
-    # s_direct остается в sing-box (1), а s_zapret конвертируется в Xray для Throne (1 узел + 1 zapret-relay = 2)
-    assert sb_cnt == 1
-    assert xr_cnt == 2
-
-    lines = import_file.read_text(encoding="utf-8").strip().splitlines()
-    assert len(lines) == 2
-    sb_data = json.loads(lines[0])
-    xr_data = json.loads(lines[1])
-
-    # Прямой сервер в sing-box
-    assert len(sb_data) == 1
-    direct_obj = sb_data[0]
-    assert direct_obj.get("server") == "1.1.1.1"
-    assert "detour" not in direct_obj
-    assert "[zapret" not in direct_obj.get("tag", "")
-
-    # Реанимированный сервер сконвертирован в Xray для полной совместимости с Throne
-    assert len(xr_data) == 2
-    zapret_obj = next(d for d in xr_data if d.get("protocol") == "vless")
-    assert zapret_obj["streamSettings"]["sockopt"]["dialerProxy"] == "zapret-relay"
-    assert "[zapret]" in zapret_obj.get("tag", "")
-
-    # Объект zapret-relay
-    relay_obj = next(d for d in xr_data if d.get("tag") == "zapret-relay")
-    assert relay_obj["protocol"] == "socks"
-    assert relay_obj["settings"]["servers"][0]["port"] == 10850
 

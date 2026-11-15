@@ -385,7 +385,7 @@ def test_cache_lazy_normalization_backward_compatibility(tmp_path: Path) -> None
     cache_file = tmp_path / "old_results.json"
     cache_file.write_text(json.dumps(old_data), encoding="utf-8")
 
-    cache = ResultCache(path=cache_file)
+    cache = ResultCache.from_file(path=cache_file)
     rec_ok = cache.entries["1.1.1.1:443"]
     assert rec_ok["state"] == STATE_ACTIVE
     assert rec_ok["score"] == 70
@@ -419,47 +419,9 @@ def test_result_cache_clear_dead(tmp_path: Path) -> None:
     assert "dead2" not in cache.entries
 
     # Проверяем, что изменения сохранены на диск
-    reloaded = ResultCache(path=cache_file)
+    reloaded = ResultCache.from_file(path=cache_file)
     assert len(reloaded.entries) == 2
     assert "ok1" in reloaded.entries
     assert "block1" in reloaded.entries
-
-
-def test_cache_antidpi_strategy_cleared_on_direct_ok(tmp_path: Path) -> None:
-    from proxy_probe.models import STATE_ACTIVE, STATE_DEGRADED
-
-    cache_file = tmp_path / "antidpi_reset.json"
-    cache = ResultCache(path=cache_file, ttl_map={RESULT_OK: 3600, RESULT_DEAD: 1800})
-
-    s = Server(
-        group_id=1,
-        group_name="G",
-        name="srv",
-        engine="sing-box",
-        server="1.2.3.4",
-        server_port=443,
-        import_obj={"type": "vless", "server": "1.2.3.4", "server_port": 443},
-        source="fresh",
-    )
-
-    # 1. Спасение через Stage 2 (antidpi_strategy = 15)
-    s.result = RESULT_OK
-    s.antidpi_strategy = 15
-    cache.update_from_server(s)
-    assert cache.entries[s.cache_key]["antidpi_strategy"] == 15
-
-    # 2. Временный сбой (DEGRADED) сохраняет последнюю рабочую стратегию 15
-    s.result = RESULT_DEAD
-    s.antidpi_strategy = None
-    cache.update_from_server(s)
-    assert cache.entries[s.cache_key]["state"] == STATE_DEGRADED
-    assert cache.entries[s.cache_key]["antidpi_strategy"] == 15
-
-    # 3. Прямой успех в Stage 1 (antidpi_strategy = None) обязан сбросить стратегию в None
-    s.result = RESULT_OK
-    s.antidpi_strategy = None
-    cache.update_from_server(s)
-    assert cache.entries[s.cache_key]["state"] == STATE_ACTIVE
-    assert cache.entries[s.cache_key]["antidpi_strategy"] is None
 
 

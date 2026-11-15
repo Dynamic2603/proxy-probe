@@ -31,7 +31,7 @@ def test_cache_meta_storage_and_compact_save(tmp_path: Path) -> None:
     assert parsed["meta"]["number"] == 42
 
     # Перезагрузка в новый экземпляр
-    cache2 = ResultCache(path=cache_file)
+    cache2 = ResultCache.from_file(path=cache_file)
     assert cache2.get_meta("best_model") == "gemini-3.8-flash-low"
     assert cache2.get_meta("number") == 42
 
@@ -50,7 +50,7 @@ def test_cache_meta_backward_compatibility(tmp_path: Path) -> None:
     }
     cache_file.write_text(json.dumps(old_payload), encoding="utf-8")
 
-    cache = ResultCache(path=cache_file)
+    cache = ResultCache.from_file(path=cache_file)
     assert cache.meta == {}
     assert "1.2.3.4:443:sing-box:abcdef" in cache.entries
 
@@ -75,7 +75,6 @@ def test_detect_best_agy_model_with_cache(tmp_path: Path) -> None:
     fake_proc.stdout = "gemini-3.8-flash-low\ngemini-2.5-pro\n"
 
     with mock.patch("subprocess.run", return_value=fake_proc) as mock_sub:
-        detect_best_agy_model.cache_clear()
         model = detect_best_agy_model("agy", cache=cache)
         assert model == "gemini-3.8-flash-low"
         mock_sub.assert_called_once()

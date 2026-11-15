@@ -12,6 +12,7 @@ from .models import (
     RESULT_OK,
     STATE_DEGRADED,
     Server,
+    is_alive_exportable,
     normalize_org_name,
 )
 
@@ -56,6 +57,8 @@ class SummaryStats:
     group_stats: list[GroupStat]
     failure_reasons: list[tuple[str, int]]
     org_stats: list[OrgStat] = dataclasses.field(default_factory=list)
+    alive_count: int = 0
+    chained_count: int = 0
 
 
 def _classify_failure(server: Server) -> str:
@@ -206,6 +209,9 @@ def compute_summary_stats(servers: list[Server]) -> SummaryStats:
         key=lambda o: (-o.ok_count, o.avg_latency_ms if o.ok_count > 0 else 999999, -o.avg_score, o.org_name)
     )
 
+    alive_cnt = sum(1 for s in servers if is_alive_exportable(s.result, s.state))
+    chained_cnt = sum(1 for s in servers if s.via_chain and is_alive_exportable(s.result, s.state))
+
     return SummaryStats(
         total=total,
         tested=tested,
@@ -217,4 +223,6 @@ def compute_summary_stats(servers: list[Server]) -> SummaryStats:
         group_stats=group_stats,
         failure_reasons=failure_reasons,
         org_stats=org_stats,
+        alive_count=alive_cnt,
+        chained_count=chained_cnt,
     )

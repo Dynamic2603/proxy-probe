@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import contextlib
 import json
 import re
@@ -8,7 +9,7 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Any
 
-from .models import first_dict
+from .models import EngineType, HostPort, OutboundEntry, first_dict
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 
@@ -44,28 +45,35 @@ def _parse_uri(link: str) -> ParsedUri:
     empty = ParsedUri(scheme="", user="", host="", port=0, query={}, tag="")
     try:
         raw = link.strip()
-        raw, _, fragment = raw.partition("#")
-        raw, _, query_str = raw.partition("?")
-        scheme, sep, rest = raw.partition("://")
+        frag_parts = raw.partition("#")
+        raw, _, fragment = frag_parts
+        query_parts = raw.partition("?")
+        raw, _, query_str = query_parts
+        scheme_parts = raw.partition("://")
+        scheme, sep, rest = scheme_parts
         if not sep:
             return empty
 
-        rest, _, path = rest.partition("/")
+        path_parts = rest.partition("/")
+        rest, _, path = path_parts
         user = ""
         hostport = rest
         if "@" in rest:
-            userpart, _, hostport = rest.rpartition("@")
+            auth_parts = rest.rpartition("@")
+            userpart, _, hostport = auth_parts
             user = urllib.parse.unquote(userpart)
 
         host = ""
         port = 0
         if hostport.startswith("["):
-            h, _, p = hostport[1:].partition("]")
+            bracket_parts = hostport[1:].partition("]")
+            h, _, p = bracket_parts
             host = h
             if p.startswith(":"):
                 port = int(p[1:]) if p[1:].isdigit() else 0
         elif ":" in hostport:
-            h, _, p = hostport.rpartition(":")
+            colon_parts = hostport.rpartition(":")
+            h, _, p = colon_parts
             if p.isdigit():
                 host = h
                 port = int(p)
@@ -82,7 +90,7 @@ def _parse_uri(link: str) -> ParsedUri:
             q["path"] = "/" + path
         tag = urllib.parse.unquote(fragment)
         return ParsedUri(scheme=scheme.lower(), user=user, host=clean_host, port=port, query=q, tag=tag)
-    except Exception:
+    except (ValueError, TypeError):
         return empty
 
 
@@ -133,11 +141,11 @@ def _singbox_tls(sec: str, host: str, q: dict[str, str]) -> dict[str, Any] | Non
     return None
 
 
-def parse_vless(link: str) -> tuple[str, dict]:
+def parse_vless(link: str) -> OutboundEntry:
     uri = _parse_uri(link)
     uuid, host, port, q, name = uri.user, uri.host, uri.port, uri.query, uri.tag
     if not uuid or not host or not port:
-        return "sing-box", {}
+        return OutboundEntry(EngineType.SINGBOX, {})
     net = q.get("type", "tcp")
     if net in ("raw", "none"):
         net = "tcp"
@@ -173,12 +181,15 @@ def parse_vless(link: str) -> tuple[str, dict]:
             if _is_true(q.get("allowInsecure") or q.get("insecure")):
                 ts["allowInsecure"] = True
             ss["tlsSettings"] = ts
-        return "xray", {
-            "protocol": "vless",
-            "settings": {"address": host, "port": port, "id": uuid, "encryption": "none", "flow": ""},
-            "streamSettings": ss,
-            "tag": name or f"{host}:{port}",
-        }
+        return OutboundEntry(
+            EngineType.XRAY,
+            {
+                "protocol": "vless",
+                "settings": {"address": host, "port": port, "id": uuid, "encryption": "none", "flow": ""},
+                "streamSettings": ss,
+                "tag": name or f"{host}:{port}",
+            },
+        )
 
     out: dict[str, Any] = {
         "type": "vless",
@@ -196,14 +207,14 @@ def parse_vless(link: str) -> tuple[str, dict]:
         out["tls"] = tls
     if tr := _build_transport(net, q):
         out["transport"] = tr
-    return "sing-box", out
+    return OutboundEntry(EngineType.SINGBOX, out)
 
 
-def parse_hysteria2(link: str) -> tuple[str, dict]:
+def parse_hysteria2(link: str) -> OutboundEntry:
     uri = _parse_uri(link)
     passwd, host, port, q, name = uri.user, uri.host, uri.port, uri.query, uri.tag
     if not host or not port:
-        return "sing-box", {}
+        return OutboundEntry(EngineType.SINGBOX, {})
     out: dict[str, Any] = {
         "type": "hysteria2",
         "tag": name or f"{host}:{port}",
@@ -216,10 +227,10 @@ def parse_hysteria2(link: str) -> tuple[str, dict]:
             "insecure": _is_true(q.get("insecure") or q.get("allowInsecure")),
         },
     }
-    return "sing-box", out
+    return OutboundEntry(EngineType.SINGBOX, out)
 
 
-def parse_shadowsocks(link: str) -> tuple[str, dict]:
+def parse_shadowsocks(link: str) -> OutboundEntry:
     uri = _parse_uri(link)
     cred, host, port, name = uri.user, uri.host, uri.port, uri.tag
     method, password = "aes-128-gcm", ""
@@ -229,18 +240,21 @@ def parse_shadowsocks(link: str) -> tuple[str, dict]:
             try:
                 decoded = fn(host + pad).decode("utf-8", "replace")
                 if "@" in decoded and ":" in decoded:
-                    up, _, hp = decoded.partition("@")
+                    at_parts = decoded.partition("@")
+                    up, _, hp = at_parts
                     if ":" in up and ":" in hp:
-                        method, password = up.split(":", 1)
-                        h, p = hp.rsplit(":", 1)
+                        up_parts = up.split(":", 1)
+                        method, password = up_parts
+                        hp_parts = hp.rsplit(":", 1)
+                        h, p = hp_parts
                         if p.isdigit():
                             host, port = h.strip("[]"), int(p)
                             break
-            except Exception:
+            except (binascii.Error, ValueError):
                 pass
 
     if not host or not port:
-        return "sing-box", {}
+        return OutboundEntry(EngineType.SINGBOX, {})
 
     if cred:
         pad = "=" * ((-len(cred)) % 4)
@@ -251,42 +265,52 @@ def parse_shadowsocks(link: str) -> tuple[str, dict]:
                 if ":" in raw:
                     dec = raw
                     break
-            except Exception:
+            except (binascii.Error, ValueError):
                 pass
         if dec is None:
             dec = cred
-        method, password = dec.split(":", 1) if ":" in dec else ("aes-128-gcm", dec)
+        if ":" in dec:
+            dec_parts = dec.split(":", 1)
+            method, password = dec_parts
+        else:
+            method, password = "aes-128-gcm", dec
 
-    return "sing-box", {
-        "type": "shadowsocks",
-        "tag": name or f"{host}:{port}",
-        "server": host,
-        "server_port": port,
-        "method": method,
-        "password": password,
-    }
+    return OutboundEntry(
+        EngineType.SINGBOX,
+        {
+            "type": "shadowsocks",
+            "tag": name or f"{host}:{port}",
+            "server": host,
+            "server_port": port,
+            "method": method,
+            "password": password,
+        },
+    )
 
 
-def parse_trojan(link: str) -> tuple[str, dict]:
+def parse_trojan(link: str) -> OutboundEntry:
     uri = _parse_uri(link)
     passwd, host, port, q, name = uri.user, uri.host, uri.port, uri.query, uri.tag
     if not host or not port:
-        return "sing-box", {}
-    return "sing-box", {
-        "type": "trojan",
-        "tag": name or f"{host}:{port}",
-        "server": host,
-        "server_port": port,
-        "password": passwd,
-        "tls": {
-            "enabled": True,
-            "server_name": q.get("sni") or host,
-            "insecure": _is_true(q.get("allowInsecure") or q.get("insecure")),
+        return OutboundEntry(EngineType.SINGBOX, {})
+    return OutboundEntry(
+        EngineType.SINGBOX,
+        {
+            "type": "trojan",
+            "tag": name or f"{host}:{port}",
+            "server": host,
+            "server_port": port,
+            "password": passwd,
+            "tls": {
+                "enabled": True,
+                "server_name": q.get("sni") or host,
+                "insecure": _is_true(q.get("allowInsecure") or q.get("insecure")),
+            },
         },
-    }
+    )
 
 
-def parse_vmess(link: str) -> tuple[str, dict]:
+def parse_vmess(link: str) -> OutboundEntry:
     try:
         b64 = link.strip()[len("vmess://") :]
         j = json.loads(base64.b64decode(b64, validate=False).decode("utf-8", "replace"))
@@ -310,12 +334,12 @@ def parse_vmess(link: str) -> tuple[str, dict]:
         ws_host = j.get("host") or j.get("sni") or ""
         if tr := _build_transport(net, {"path": j.get("path", "/"), "host": ws_host}):
             out["transport"] = tr
-        return "sing-box", out
-    except Exception:
-        return "sing-box", {}
+        return OutboundEntry(EngineType.SINGBOX, out)
+    except (binascii.Error, json.JSONDecodeError, ValueError, TypeError, AttributeError):
+        return OutboundEntry(EngineType.SINGBOX, {})
 
 
-def link_to_outbound(link: str) -> tuple[str, dict]:
+def link_to_outbound(link: str) -> OutboundEntry:
     try:
         phrase = link.strip()
         if phrase.startswith("vless://"):
@@ -328,9 +352,9 @@ def link_to_outbound(link: str) -> tuple[str, dict]:
             return parse_trojan(phrase)
         if phrase.startswith("vmess://"):
             return parse_vmess(phrase)
-        return "sing-box", {}
-    except Exception:
-        return "sing-box", {}
+        return OutboundEntry(EngineType.SINGBOX, {})
+    except (ValueError, TypeError, KeyError):
+        return OutboundEntry(EngineType.SINGBOX, {})
 
 
 def split_blocks(text: str) -> list[str]:
@@ -349,7 +373,8 @@ def split_blocks(text: str) -> list[str]:
             continue
         if text[i] in "{[":
             try:
-                _, end_idx = decoder.raw_decode(text, i)
+                decoded_pair = decoder.raw_decode(text, i)
+                _, end_idx = decoded_pair
                 items.append(text[i:end_idx].strip())
                 i = end_idx
                 continue
@@ -402,14 +427,14 @@ def extract_proxy_outbounds_from_config(cfg: dict[str, Any]) -> list[dict[str, A
     return res
 
 
-def parse_outbound_doc(doc: str) -> list[tuple[str, dict]]:
+def parse_outbound_doc(doc: str) -> list[OutboundEntry]:
     doc = doc.strip()
     if not doc:
         return []
     if doc.startswith(("[", "{")):
         try:
             j = json.loads(doc)
-        except Exception:
+        except json.JSONDecodeError:
             return []
         items = j if isinstance(j, list) else [j]
         # Если в списке есть как одиночные профили, так и балансировщики,
@@ -423,7 +448,7 @@ def parse_outbound_doc(doc: str) -> list[tuple[str, dict]]:
             )
             for it in items
         )
-        res: list[tuple[str, dict]] = []
+        res: list[OutboundEntry] = []
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -436,37 +461,38 @@ def parse_outbound_doc(doc: str) -> list[tuple[str, dict]]:
                 proxy_obs = extract_proxy_outbounds_from_config(item)
                 remarks = str(item.get("remarks") or item.get("tag") or "").strip()
                 for po in proxy_obs:
-                    engine = "xray" if "protocol" in po else ("sing-box" if "type" in po else "xray")
+                    engine = (
+                        EngineType.XRAY
+                        if "protocol" in po
+                        else (EngineType.SINGBOX if "type" in po else EngineType.XRAY)
+                    )
                     po_dict = dict(po)
                     if remarks and (not po_dict.get("tag") or po_dict.get("tag") in ("proxy", "outbound")):
                         po_dict["tag"] = remarks
-                    res.append((engine, po_dict))
+                    res.append(OutboundEntry(engine, po_dict))
             elif "protocol" in item:
                 if str(item.get("protocol")).lower() not in NON_PROXY_PROTOCOLS:
-                    res.append(("xray", item))
+                    res.append(OutboundEntry(EngineType.XRAY, item))
             elif "type" in item:
                 if str(item.get("type")).lower() not in NON_PROXY_PROTOCOLS:
-                    res.append(("sing-box", item))
+                    res.append(OutboundEntry(EngineType.SINGBOX, item))
         return res
     if "://" in doc:
-        try:
-            eng, obj = link_to_outbound(doc)
-            return [(eng, obj)] if obj else []
-        except Exception:
-            return []
+        entry = link_to_outbound(doc)
+        return [entry] if entry.outbound else []
     return []
 
 
-def parse_subscription(data: bytes) -> list[tuple[str, dict]]:
+def parse_subscription(data: bytes) -> list[OutboundEntry]:
     text = decode_body(data)
-    res: list[tuple[str, dict]] = []
+    res: list[OutboundEntry] = []
     for block in split_blocks(text):
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(ValueError, TypeError, KeyError):
             res.extend(parse_outbound_doc(block))
     return res
 
 
-def extract_host_port(obj: dict) -> tuple[str, int]:
+def extract_host_port(obj: dict[str, Any]) -> HostPort:
     sett = obj.get("settings")
     sett_dict: dict[str, Any] = sett if isinstance(sett, dict) else {}
     srv = obj.get("server") or sett_dict.get("address")
@@ -480,7 +506,7 @@ def extract_host_port(obj: dict) -> tuple[str, int]:
     if not srv and (first_peer := first_dict(obj.get("peers"))):
         srv = first_peer.get("address") or first_peer.get("server")
         prt = prt or first_peer.get("port")
-    return str(srv or ""), int(prt or 0)
+    return HostPort(host=str(srv or ""), port=int(prt or 0))
 
 
 def extract_tag(obj: dict) -> str:

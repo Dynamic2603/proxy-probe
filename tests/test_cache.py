@@ -425,3 +425,42 @@ def test_result_cache_clear_dead(tmp_path: Path) -> None:
     assert "block1" in reloaded.entries
 
 
+def test_result_cache_drops_legacy_zapret_and_insecure_entries_on_load(tmp_path: Path) -> None:
+    cache_file = tmp_path / "legacy_zapret.json"
+    payload = {
+        "version": 1,
+        "servers": {
+            "direct_ok": {
+                "result": RESULT_OK,
+                "note": "OK",
+                "engine": "sing-box",
+                "import_obj": {
+                    "type": "shadowsocks",
+                    "server": "1.1.1.1",
+                    "server_port": 443,
+                    "method": "aes-256-gcm",
+                    "password": "p",
+                },
+            },
+            "zapret_strat": {"result": RESULT_OK, "antidpi_strategy": 59, "note": "OK"},
+            "zapret_note": {"result": RESULT_OK, "note": "оживлен через Zapret S84"},
+            "weak_ss_rc4": {
+                "result": RESULT_OK,
+                "note": "OK",
+                "engine": "sing-box",
+                "import_obj": {
+                    "type": "shadowsocks",
+                    "server": "2.2.2.2",
+                    "server_port": 8388,
+                    "method": "rc4-md5",
+                    "password": "p",
+                },
+            },
+        },
+    }
+    cache_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    loaded = ResultCache.from_file(path=cache_file)
+    assert list(loaded.entries.keys()) == ["direct_ok"]
+
+

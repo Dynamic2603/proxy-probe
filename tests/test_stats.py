@@ -127,12 +127,12 @@ def test_compute_summary_stats_group_fresh_vs_cached_sorting() -> None:
     fresh_s.from_cache = False
 
     stats = compute_summary_stats([*cached_servers, fresh_s])
-    assert len(stats.group_stats) == 2
-    # Fresh Group (1 fresh OK) must be ranked ahead of Cached Group (0 fresh OK)
-    assert stats.group_stats[0].group_id == 2
-    assert stats.group_stats[0].fresh_ok_count == 1
-    assert stats.group_stats[1].group_id == 1
-    assert stats.group_stats[1].fresh_ok_count == 0
+    first_grp, second_grp = stats.group_stats
+    # Cached Group (10 OK) is ranked ahead of Fresh Group (1 OK) by absolute AGY-OK count
+    assert first_grp.group_id == 1
+    assert first_grp.ok_count == 10
+    assert second_grp.group_id == 2
+    assert second_grp.ok_count == 1
 
 
 def test_compute_summary_stats_failure_classification() -> None:
@@ -152,15 +152,13 @@ def test_compute_summary_stats_failure_classification() -> None:
     assert fail_dict["Ошибка запуска движка (sing-box/Xray)"] == 1
 
 
-def test_compute_summary_stats_includes_degraded_nodes() -> None:
-    # DEGRADED nodes count as working for summary table and stats
+def test_compute_summary_stats_excludes_dead_degraded_nodes() -> None:
     s_ok = _make_server(1, result=RESULT_OK, latency_ms=80, state=STATE_ACTIVE)
     s_deg = _make_server(2, result=RESULT_DEAD, latency_ms=120, state=STATE_DEGRADED)
     s_dead = _make_server(3, result=RESULT_DEAD, latency_ms=0, state=RESULT_DEAD)
 
     stats = compute_summary_stats([s_ok, s_deg, s_dead])
-    # Latencies should include s_ok and s_deg (80 and 120 -> avg 100)
-    assert stats.latency_avg == 100
+    assert stats.latency_avg == 80
     assert stats.latency_min == 80
 
 

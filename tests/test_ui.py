@@ -67,10 +67,10 @@ def test_format_live_counters() -> None:
         RESULT_UNKNOWN: 1,
     }
     res = format_live_counters(counts)
-    assert res == "AGY-OK: 32 | ALIVE: 4 | AGY-BLOCK: 5 | DEAD: 532 | UNKNOWN: 1"
+    assert res == "AO: 32 | A: 4 | AB: 5 | D: 532 | U: 1"
 
     res_partial = format_live_counters({RESULT_OK: 10})
-    assert res_partial == "AGY-OK: 10 | ALIVE: 0 | AGY-BLOCK: 0 | DEAD: 0 | UNKNOWN: 0"
+    assert res_partial == "AO: 10 | A: 0 | AB: 0 | D: 0"
 
 
 def test_build_results_table_mode_none() -> None:

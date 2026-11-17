@@ -224,7 +224,7 @@ def test_write_import_file_tags(tmp_path: Path) -> None:
         "tag": "old-sb-tag",
         "server": "1.1.1.1",
         "server_port": 443,
-        "tls": {"server_name": "sb.com"},
+        "tls": {"enabled": True, "server_name": "sb.com"},
     }
     s_sb = Server(
         group_id=1,

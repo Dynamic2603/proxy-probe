@@ -82,15 +82,15 @@ Supported variables:
 6. **Results Cache, Reliability Scoring, Grace Period, and Network Outage Guard**:
    - Entries in `results.json` are keyed by `Server.cache_key` (`{host}:{port}:{engine}:{sha256(config_identity)[:8]}`), so distinct configurations and uTLS fingerprints sharing the same `host:port` (e.g. behind a CDN) are cached without collisions. On export to `proxy-ok.txt`, profiles are deduplicated by `endpoint_identity`, retaining the highest-ranked profile per `Server.export_rank`.
    - **Reliability Scoring ($0..100$)**: nodes receive a base score of 70 on first success, up to +20 bonus for consecutive successes, and latency penalties. Canonical tags include badges: `[95⭐]` for stable (`score >= 90`), `[70]` for active, and `[40⚠️]` for nodes on probation.
-   - **Dual Export Pools (`proxy-alive.txt` and `proxy-ok.txt`)**: any node whose tunnel passes `gstatic.com/generate_204` (`AGY-OK`, `ALIVE`, `AGY-BLOCK`, or `DEGRADED`) is exported to `proxy-alive.txt`, while `proxy-ok.txt` strictly contains Gemini-capable nodes (`AGY-OK` and `DEGRADED` nodes with `was_agy_ok=True`).
-   - **Grace Period**: on a transient network failure (`DEAD`), a previously working node transitions to `DEGRADED` (probation 1/3 and 2/3). Terminal geo-restrictions (`AGY-BLOCK`) are excluded from `proxy-ok.txt` immediately without probation.
-   - **Local Network Outage Guard**: if at least 5 servers are probed in a run and 100% return `DEAD`, `consecutive_fails` penalties are suppressed for previously working (`ACTIVE`/`DEGRADED`) cache entries.
+   - **Strict Alive-Only Dual Export (`proxy-alive.txt` and `proxy-ok.txt`) and Mandatory Security Filtering**: `proxy-alive.txt` exports all nodes with a verified live tunnel (`AGY-OK`, `ALIVE`, `AGY-BLOCK`), while `proxy-ok.txt` strictly exports verified `AGY-OK` nodes. Insecure configurations (plaintext/raw traffic, `allowInsecure` TLS without pinning, legacy Shadowsocks stream ciphers) are unconditionally filtered across subscription ingestion, cache loading (`results.json`), and export. Servers that fail (`DEAD`) in the current run are never exported to subscriptions, while their `ok_count` history is retained in `results.json` (up to 3 consecutive failures) to restore their score bonus when they recover.
+   - **Accumulating Pool Pattern**: keeping the local or Gist `PROXY-OK` (`agy-ok`) subscription group selected in Throne allows `pxp` to accumulate and re-verify working configurations across runs even after upstream public subscriptions rotate or remove them.
+   - **Local Network Outage Guard**: if at least 5 servers are probed in a run and 100% return `DEAD`, `consecutive_fails` penalties are suppressed for previously working cache entries.
    - **Fast Pruning (`--clear-dead`)**: removes all `DEAD` entries from `results.json` while preserving `AGY-OK`, `ALIVE`, and `AGY-BLOCK`.
    - TTL per status: OK — 3 days, ALIVE — 3 days, BLOCK — 7 days, DEAD — 1 day (`--ttl-ok`, `--ttl-alive`, `--ttl-blocked`, `--ttl-dead`; 0 = never expires).
 
-7. **Quota Exhaustion Protection (`Individual quota reached`) and High-Throughput Probing**:
+7. **Quota Exhaustion Protection (`Individual quota reached`) and Batch Multi-Inbound Probing**:
    - Automatically detects and caches (for 24h in `results.json`) the lightest available Flash or Hydrogen model (`flash.*low` -> `flash.*medium` -> `flash` -> `hydrogen.*low` -> `hydrogen.*medium` -> `hydrogen`) via `detect_best_agy_model` (configurable via `--agy-model` or `AGY_MODEL` env).
-   - Stage 1 URL Liveness (`gstatic.com/generate_204`) runs at full `--jobs` concurrency without waiting on the `agy` semaphore (`--agy-concurrency 2`), and Stage 2 (`agy`) runs only on verified `ALIVE` servers.
+   - **Batch Multi-Inbound Sandbox (`run_liveness_batch`) and Egress IP Deduplication**: Stage 1 and Stage 3 pre-validate outbound configs (`validate_outbound_config`), group profiles into batches of up to 64 outbounds inside a single in-memory `sing-box` / `Xray` process with early `geo_precheck`, and apply Host-Representative filtering (`(server, server_port)`), while Stage 2 and Stage 3b deduplicate `agy.exe` probes by unique egress IP (`ip_out`, `--agy-concurrency 4`).
    - Stage 0 L4 TCP prefilter runs across 200 threads (`--tcp-concurrency 200`), filtering dead TCP sockets before spawning engines (UDP protocols `hysteria2`/`tuic`/`wireguard` pass directly to Stage 1).
    - Online subscriptions are fetched in parallel (`fetch_subscriptions_batch`), and `results.json` is serialized compactly (`separators=(',', ':')`).
    - Fail-fast `QuotaCircuitBreaker`: when an account quota exhaustion error is encountered, subsequent `agy` invocations are immediately skipped while verified tunnels retain `ALIVE` status and are saved to `proxy-alive.txt`.
@@ -102,9 +102,9 @@ Supported variables:
    - `--check-web`: probes `gemini.google.com` to detect interactive Google CAPTCHA challenges (`google.com/sorry`), adding an informational `[captcha]` badge without disqualifying `AGY-OK` API capability.
 
 9. **Proxy Chaining Retry (Stage 3 Chain Bridge)**:
-   - Servers that fail direct checks in Stage 0 (TCP) or Stage 1 (URL Liveness) due to ISP IP/subnet blocks or DPI are automatically re-tested in Stage 3 (`--chain`, disable via `--no-chain`) without requiring kernel drivers or Administrator privileges.
-   - `ChainBridge` launches a single in-memory `sing-box` instance with a native `urltest` group over the top-5 fastest direct alive proxies (`--chain-top 5`, or explicit selection via `--chain-proxy <index|host:port|name>`).
-   - Stage 3a performs a fast 200-thread `SOCKS5 CONNECT` prefilter (`probe_tcp_via_socks5` with remote domain resolution `ATYP=0x03`) through the bridge, Stage 3b verifies `gstatic.com/generate_204` (`proxy-alive.txt`), and Stage 3c verifies Gemini API (`proxy-ok.txt`).
+   - Servers whose TCP port is open (passed Stage 0) but whose tunnel handshake is dropped by DPI in Stage 1 (`preflight:`) are automatically re-tested in Stage 3 (`--chain`, disable via `--no-chain`) without requiring kernel drivers or Administrator privileges.
+   - `ChainBridge` launches a single in-memory `sing-box` instance with a native `urltest` group over the top-5 fastest freshly verified direct proxies (`--chain-top 5`, or explicit selection via `--chain-proxy <index|host:port|name>`).
+   - Stage 3a verifies `gstatic.com/generate_204` (`proxy-alive.txt`) using batch multi-inbound sandboxes and endpoint representative filtering through the bridge, and Stage 3b verifies Gemini API (`proxy-ok.txt`).
    - Rescued servers receive the `[chain]` badge in their canonical tag; if a previously chained server later passes Stage 1 directly, its `via_chain` flag is automatically cleared in cache.
 
 ---
@@ -131,9 +131,10 @@ To deliver verified proxies to mobile devices, laptops, or remote PCs without ru
    *(GitHub CLI creates an unlisted Secret Gist with a 128-bit hash ID, e.g. `5b0e0062eb8e9654adad7bb1d81cc75f`).*
 2. **Configure auto-sync**:
    Set `PROXY_PROBE_GIST_ID=<GIST_ID>` in `.env` (or pass `--gist <GIST_ID>`).
-   Every `pxp` run will automatically push the latest `proxy-ok.txt` to the Gist.
+   Every `pxp` run will automatically push both `proxy-ok.txt` and `proxy-alive.txt` to the Gist (masking the secret Gist ID in terminal output).
 3. **In Throne on any device**:
-   - **Subscription URL**: `https://gist.githubusercontent.com/<username>/<gist_id>/raw/proxy-ok.txt`
+   - **Subscription URL (Gemini OK)**: `https://gist.githubusercontent.com/<username>/<gist_id>/raw/proxy-ok.txt`
+   - **Subscription URL (All Alive)**: `https://gist.githubusercontent.com/<username>/<gist_id>/raw/proxy-alive.txt`
    - **Update Interval**: e.g., 30 or 60 minutes.
    - GitHub Fastly CDN caches this dynamic permalink for 5 minutes (`max-age=300`), ensuring all devices receive the latest verified proxies automatically.
 

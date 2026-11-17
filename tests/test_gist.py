@@ -151,10 +151,12 @@ def test_sync_file_to_gist_http_error(tmp_path: Path) -> None:
 def test_ui_summary_panel_renders_gist(tmp_path: Path) -> None:
     s = Server(1, "Group 1", "S1", "sing-box", "1.1.1.1", 443, {}, "fresh", 1, result=RESULT_OK, latency_ms=50)
 
+    secret_id = "ae7c898aae560906ba5ec3a0357fe53f"
     success_res = GistSyncResult(
         success=True,
-        gist_id="gist123",
-        raw_url="https://gist.githubusercontent.com/user/gist123/raw/proxy-ok.txt",
+        gist_id=secret_id,
+        raw_url=f"https://gist.githubusercontent.com/user/{secret_id}/raw/proxy-ok.txt",
+        alive_raw_url=f"https://gist.githubusercontent.com/user/{secret_id}/raw/proxy-alive.txt",
     )
     panel_ok = build_summary_panel(
         servers=[s],
@@ -167,8 +169,11 @@ def test_ui_summary_panel_renders_gist(tmp_path: Path) -> None:
         gist_res=success_res,
     )
     rendered_ok = str(panel_ok.renderable)
-    assert "GitHub Gist:" in rendered_ok
-    assert "https://gist.githubusercontent.com/user/gist123/raw/proxy-ok.txt" in rendered_ok
+    assert "GitHub Gist (OK):" in rendered_ok
+    assert "GitHub Gist (ALIVE):" in rendered_ok
+    assert "https://gist.githubusercontent.com/user/ae7c...e53f/raw/proxy-ok.txt" in rendered_ok
+    assert "https://gist.githubusercontent.com/user/ae7c...e53f/raw/proxy-alive.txt" in rendered_ok
+    assert secret_id not in rendered_ok
     assert "(обновлён)" in rendered_ok
 
     fail_res = GistSyncResult(

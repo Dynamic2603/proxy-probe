@@ -102,23 +102,31 @@ def select_chain_proxies(
     if not direct_alive:
         return []
 
-    def _rank_key(srv: Server) -> tuple[int, int, int, int]:
+    def _rank_key(srv: Server) -> tuple[int, int, int, int, int]:
+        fresh_prio = 0 if getattr(srv, "from_cache", False) else 1
         ok_prio = 2 if srv.result == RESULT_OK else (1 if srv.result == RESULT_ALIVE else 0)
         state_prio = 1 if srv.state == STATE_ACTIVE else 0
         lat_prio = -(srv.latency_ms if srv.latency_ms > 0 else 999999)
-        return (ok_prio, state_prio, srv.score, lat_prio)
+        return (fresh_prio, ok_prio, state_prio, srv.score, lat_prio)
 
     sb_candidates = [s for s in direct_alive if s.engine == EngineType.SINGBOX]
     if sb_candidates:
         sb_candidates.sort(key=_rank_key, reverse=True)
-        unique_by_ep: dict[str, Server] = {}
+        selected: list[Server] = []
+        seen_hosts: set[str] = set()
+        seen_ips: set[str] = set()
         for s in sb_candidates:
-            ep = s.endpoint_identity
-            if ep not in unique_by_ep:
-                unique_by_ep[ep] = s
-                if len(unique_by_ep) >= max(1, top_n):
-                    break
-        return list(unique_by_ep.values())
+            h_key = s.host_port.lower()
+            ip_key = (s.ip_out or "").strip().lower()
+            if h_key in seen_hosts or (ip_key and ip_key in seen_ips):
+                continue
+            seen_hosts.add(h_key)
+            if ip_key:
+                seen_ips.add(ip_key)
+            selected.append(s)
+            if len(selected) >= max(1, top_n):
+                break
+        return selected
 
     xr_candidates = [s for s in direct_alive if s.engine == EngineType.XRAY]
     if xr_candidates:

@@ -180,3 +180,38 @@ def test_wait_port_with_stop_event() -> None:
     stop_event = threading.Event()
     stop_event.set()
     assert wait_port(21001, None, timeout=10.0, stop_event=stop_event) is False
+
+
+def test_build_batch_configs() -> None:
+    from proxy_probe.engines import build_singbox_batch_config, build_xray_batch_config
+    from proxy_probe.models import BatchSandboxItem
+
+    items_sb = [
+        BatchSandboxItem(port=20100, outbound={"type": "vless", "server": "1.1.1.1", "server_port": 443}),
+        BatchSandboxItem(port=20101, outbound={"type": "vless", "server": "2.2.2.2", "server_port": 443}),
+    ]
+    cfg_sb = build_singbox_batch_config(items_sb)
+    assert len(cfg_sb["inbounds"]) == 2
+    assert len(cfg_sb["route"]["rules"]) == 2
+    assert cfg_sb["route"]["rules"][0] == {"inbound": ["in-0"], "outbound": "probe-0"}
+
+    items_xr = [
+        BatchSandboxItem(port=20200, outbound={"protocol": "vless", "settings": {"address": "1.1.1.1", "port": 443}}),
+    ]
+    cfg_xr = build_xray_batch_config(items_xr)
+    assert len(cfg_xr["inbounds"]) == 1
+    assert cfg_xr["routing"]["rules"][0]["outboundTag"] == "probe-0"
+
+
+def test_validate_outbound_config() -> None:
+    from proxy_probe.engines import validate_outbound_config
+
+    assert validate_outbound_config({"type": "vless", "server_port": 443}) is None
+    assert validate_outbound_config({"type": "shadowsocks", "method": "bf-cfb"}) is not None
+    assert validate_outbound_config({"type": "shadowsocks", "method": "aes-256-gcm"}) is None
+    assert (
+        validate_outbound_config(
+            {"type": "vless", "tls": {"reality": {"enabled": True, "public_key": "short"}}},
+        )
+        is not None
+    )

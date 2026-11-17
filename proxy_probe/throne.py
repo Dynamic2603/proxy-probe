@@ -136,7 +136,7 @@ def read_groups(throne_dir: Path | None = None) -> list[ThroneGroup]:
         try:
             rows = con.execute(
                 """
-                SELECT g.id, g.name, g.url, g.sub_options_json
+                SELECT g.id, g.name, g.url
                 FROM groups g
                 LEFT JOIN groups_order go ON g.id = go.group_id
                 WHERE g.archive = 0
@@ -145,28 +145,16 @@ def read_groups(throne_dir: Path | None = None) -> list[ThroneGroup]:
             ).fetchall()
         except sqlite3.OperationalError:
             rows = con.execute(
-                "SELECT id, name, url, sub_options_json FROM groups WHERE archive=0 ORDER BY id"
+                "SELECT id, name, url FROM groups WHERE archive=0 ORDER BY id"
             ).fetchall()
-        result: list[ThroneGroup] = []
-        for r in rows:
-            raw_opt = r["sub_options_json"]
-            remove_insecure = False
-            if raw_opt:
-                try:
-                    opts = json.loads(raw_opt)
-                    if isinstance(opts, dict):
-                        remove_insecure = bool(opts.get("remove_insecure", False))
-                except (json.JSONDecodeError, TypeError):
-                    pass
-            result.append(
-                ThroneGroup(
-                    id=int(r["id"]),
-                    name=str(r["name"] or ""),
-                    url=str(r["url"] or ""),
-                    remove_insecure=remove_insecure,
-                )
+        return [
+            ThroneGroup(
+                id=int(r["id"]),
+                name=str(r["name"] or ""),
+                url=str(r["url"] or ""),
             )
-        return result
+            for r in rows
+        ]
     finally:
         con.close()
 

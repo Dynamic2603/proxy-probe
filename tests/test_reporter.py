@@ -264,15 +264,15 @@ def test_write_import_file_scoring_and_degraded_retention(tmp_path: Path) -> Non
     counts = write_import_file(
         None, import_file, fallback_servers=[s_degraded, s_mid, s_top, s_dead]
     )
-    assert counts.singbox == 3
+    assert counts.singbox == 2
     assert counts.xray == 0
 
     content = import_file.read_text(encoding="utf-8").strip()
     data = json.loads(content)
-    assert len(data) == 3
-    assert data[0]["server"] == "1.1.1.1"
-    assert data[1]["server"] == "2.2.2.2"
-    assert data[2]["server"] == "3.3.3.3"
+    assert len(data) == 2
+    first_srv, second_srv = data
+    assert first_srv["server"] == "1.1.1.1"
+    assert second_srv["server"] == "2.2.2.2"
 
 
 def test_write_report_includes_org_ranking(tmp_path: Path) -> None:
@@ -417,7 +417,7 @@ def test_deduplicate_quality_overrides_fingerprint() -> None:
             "server": "novonl.subv.ru",
             "server_port": 443,
             "uuid": "test-uuid",
-            "tls": {"utls": {"fingerprint": "firefox"}},
+            "tls": {"enabled": True, "utls": {"fingerprint": "firefox"}},
         },
         source="fresh",
         index=1,
@@ -438,7 +438,7 @@ def test_deduplicate_quality_overrides_fingerprint() -> None:
             "server": "novonl.subv.ru",
             "server_port": 443,
             "uuid": "test-uuid",
-            "tls": {"utls": {"fingerprint": "chrome"}},
+            "tls": {"enabled": True, "utls": {"fingerprint": "chrome"}},
         },
         source="fresh",
         index=2,
@@ -470,7 +470,7 @@ def test_deduplicate_active_overrides_degraded() -> None:
             "server": "novonl.subv.ru",
             "server_port": 443,
             "uuid": "test-uuid",
-            "tls": {"utls": {"fingerprint": "chrome"}},
+            "tls": {"enabled": True, "utls": {"fingerprint": "chrome"}},
         },
         source="fresh",
         index=1,
@@ -492,7 +492,7 @@ def test_deduplicate_active_overrides_degraded() -> None:
             "server": "novonl.subv.ru",
             "server_port": 443,
             "uuid": "test-uuid",
-            "tls": {"utls": {"fingerprint": "qq"}},
+            "tls": {"enabled": True, "utls": {"fingerprint": "qq"}},
         },
         source="fresh",
         index=2,

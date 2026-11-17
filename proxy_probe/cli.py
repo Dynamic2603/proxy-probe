@@ -55,7 +55,7 @@ from .prober import (
     enrich_cached_ok_geo,
     get_default_agy_bin,
     run_agy_probe,
-    run_liveness_probe,
+    run_liveness_batch,
 )
 from .reporter import write_import_file, write_report
 from .stats import compute_summary_stats
@@ -120,8 +120,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--agy-concurrency",
         type=int,
-        default=2,
-        help="максимальное число одновременных процессов agy (по умолчанию 2)",
+        default=4,
+        help="максимальное число одновременных процессов agy (по умолчанию 4)",
     )
     ap.add_argument(
         "--skip-precheck",
@@ -177,18 +177,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--clear-dead",
         action="store_true",
         help="удалить из кэша results.json все записи со статусом DEAD и сразу завершить работу",
-    )
-    ap.add_argument(
-        "--filter-insecure",
-        action="store_true",
-        default=None,
-        help="принудительно фильтровать небезопасные серверы (allowInsecure TLS, слабые шифры, открытый трафик)",
-    )
-    ap.add_argument(
-        "--allow-insecure",
-        action="store_true",
-        default=False,
-        help="разрешить небезопасные серверы (отключить фильтрацию, даже если она включена в Throne)",
     )
     ap.add_argument(
         "--no-tcp-prefilter",
@@ -419,6 +407,13 @@ class PoolProbeSummary:
     interrupted: bool
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _StageResult:
+    servers: list[Server]
+    count: int
+    interrupted: bool
+
+
 def _collect_and_select_servers(
     args: argparse.Namespace,
     groups: list[ThroneGroup],
@@ -434,17 +429,10 @@ def _collect_and_select_servers(
         if not selected:
             return None
 
-    filter_insecure: bool | None = None
-    if args.filter_insecure:
-        filter_insecure = True
-    elif args.allow_insecure:
-        filter_insecure = False
-
     gathered = gather_sources(
         groups,
         selected,
         no_fetch=args.no_fetch,
-        filter_insecure=filter_insecure,
     )
     servers = dedupe_servers(gathered.servers)
     if args.subset > 0:
@@ -495,26 +483,54 @@ def _collect_and_select_servers(
     )
 
 
-def _liveness_worker(
+LIVENESS_BATCH_SIZE: int = 64
+
+
+def _liveness_batch_worker(
     bin_path: str,
     is_xray: bool,
-    import_obj: dict[str, object],
+    import_objs: list[dict[str, object]],
     timeouts: ProbeTimeouts | dict[str, float],
     stop_event: threading.Event | None = None,
     registry: ProcessRegistry | None = None,
     chain_port: int | None = None,
-) -> ProbeOutcome:
-    port = alloc_port()
-    return run_liveness_probe(
+    max_workers: int = 64,
+    use_geo_precheck: bool = False,
+) -> list[ProbeOutcome]:
+    return run_liveness_batch(
         engine_bin=bin_path,
         is_xray=is_xray,
-        import_obj=import_obj,
-        port=port,
+        import_objs=import_objs,
         timeouts=timeouts,
         stop_event=stop_event,
         registry=registry,
         chain_port=chain_port,
+        max_workers=max_workers,
+        use_geo_precheck=use_geo_precheck,
     )
+
+
+def _chunk_servers_by_engine(
+    servers: list[Server],
+    batch_size: int = LIVENESS_BATCH_SIZE,
+) -> list[list[Server]]:
+    """Группирует серверы по типу движка в пачки фиксированного размера для пакетного запуска."""
+    sb_servers = [s for s in servers if s.engine != EngineType.XRAY]
+    xr_servers = [s for s in servers if s.engine == EngineType.XRAY]
+    step = max(1, batch_size)
+    batches: list[list[Server]] = []
+    for group in (sb_servers, xr_servers):
+        for i in range(0, len(group), step):
+            batches.append(group[i : i + step])
+    return batches
+
+
+def _is_chain_retry_candidate(server: Server) -> bool:
+    """Отбирает для Stage 3 серверы с открытым TCP-портом, чей туннель был сброшен DPI на Stage 1."""
+    if server.result != RESULT_DEAD:
+        return False
+    note = (server.note or "").lower()
+    return "preflight:" in note
 
 
 def _agy_worker(
@@ -562,11 +578,11 @@ def _run_tcp_stage(
     max_workers: int,
     stop_event: threading.Event,
     chain_port: int | None = None,
-    desc: str = "Stage 0: L4 TCP предфильтр",
-) -> tuple[list[Server], int, bool]:
+    desc: str = "Stage 0: L4 TCP",
+) -> _StageResult:
     tcp_endpoints = {(s.server, s.server_port) for s in candidates if s.is_tcp_protocol}
     if not tcp_endpoints:
-        return list(candidates), 0, False
+        return _StageResult(servers=list(candidates), count=0, interrupted=False)
 
     t0_tcp = time.perf_counter()
     pbar_tcp = tqdm(
@@ -587,7 +603,7 @@ def _run_tcp_stage(
     except KeyboardInterrupt:
         stop_event.set()
         pbar_tcp.close()
-        return [], 0, True
+        return _StageResult(servers=[], count=0, interrupted=True)
     finally:
         pbar_tcp.close()
 
@@ -612,7 +628,7 @@ def _run_tcp_stage(
             f"[dim]L4 TCP-предфильтр: проверено {len(tcp_endpoints)} эндпоинтов, "
             f"отсеяно {dead_cnt} серверов ({dead_endpoints_cnt} узлов) за {dt_tcp:.1f} с[/dim]"
         )
-    return survivors, dead_cnt, False
+    return _StageResult(servers=survivors, count=dead_cnt, interrupted=False)
 
 
 def _run_liveness_stage(
@@ -623,61 +639,96 @@ def _run_liveness_stage(
     ctx: RuntimeContext,
     stop_event: threading.Event,
     registry: ProcessRegistry,
-    engine_counts: Counter[str],
     use_rep_filter: bool = False,
     chain_port: int | None = None,
-    desc: str = "Stage 1: Liveness (gstatic)",
-) -> tuple[list[Server], int, bool]:
+    desc: str = "Stage 1: Liveness",
+) -> _StageResult:
     if not candidates or stop_event.is_set():
-        return [], 0, False
+        return _StageResult(servers=[], count=0, interrupted=False)
 
     total = len(candidates)
     completed = 0
     interrupted = False
     alive_servers: list[Server] = []
+    stage_counts: Counter[str] = Counter()
     pbar = tqdm(total=total, desc=desc, unit="srv", dynamic_ncols=True)
-    pbar.set_postfix_str(format_live_counters(engine_counts), refresh=True)
+    pbar.set_postfix_str(format_live_counters(stage_counts), refresh=True)
 
-    def _apply_live(server: Server, future: concurrent.futures.Future[ProbeOutcome]) -> None:
-        nonlocal completed
-        prev_res = server.result
-        try:
-            outcome = future.result()
-        except Exception as e:
-            if chain_port is None:
-                server.result = RESULT_DEAD
-                server.note = f"ошибка: {e}"
-        else:
-            if chain_port is not None and outcome.result == RESULT_DEAD:
-                pass
-            else:
-                if chain_port is not None and prev_res == RESULT_DEAD and engine_counts[RESULT_DEAD] > 0:
-                    engine_counts[RESULT_DEAD] -= 1
-                server.apply_outcome(outcome)
-                engine_counts[server.result] += 1
-                if server.result in (RESULT_ALIVE, RESULT_OK):
-                    alive_servers.append(server)
-        completed += 1
-        pbar.set_postfix_str(format_live_counters(engine_counts), refresh=False)
-        pbar.update(1)
+    batch_size = max(1, min(LIVENESS_BATCH_SIZE, max(16, jobs * 2)))
+    parallel_batches = 4 if jobs >= 8 else max(1, jobs)
+    use_geo_precheck = bool(getattr(ctx, "use_geo_precheck", True))
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=parallel_batches)
 
-    ex = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
-
-    def _submit(server: Server) -> concurrent.futures.Future[ProbeOutcome]:
-        bin_path = str(ctx.xr_exe if server.engine == EngineType.XRAY else ctx.sb_exe)
+    def _submit_batch(srv_batch: list[Server]) -> concurrent.futures.Future[list[ProbeOutcome]]:
+        first_srv, *_ = srv_batch
+        is_xr = first_srv.engine == EngineType.XRAY
+        bin_path = str(ctx.xr_exe if is_xr else ctx.sb_exe)
+        objs = [s.import_obj for s in srv_batch]
         return ex.submit(
-            _liveness_worker,
+            _liveness_batch_worker,
             bin_path,
-            server.engine == EngineType.XRAY,
-            server.import_obj,
+            is_xr,
+            objs,
             timeouts,
             stop_event=stop_event,
             registry=registry,
             chain_port=chain_port,
+            max_workers=len(srv_batch),
+            use_geo_precheck=use_geo_precheck,
         )
 
+    def _apply_outcome(server: Server, outcome: ProbeOutcome) -> None:
+        nonlocal completed
+        if chain_port is not None and outcome.result == RESULT_DEAD:
+            stage_counts[RESULT_DEAD] += 1
+        else:
+            server.apply_outcome(outcome)
+            stage_counts[server.result] += 1
+            if server.result in (RESULT_ALIVE, RESULT_OK):
+                alive_servers.append(server)
+        completed += 1
+        pbar.update(1)
+
+    def _run_batch_wave(
+        wave_servers: list[Server],
+        siblings_map: dict[tuple[str, int], list[Server]] | None = None,
+    ) -> list[Server]:
+        nonlocal completed
+        surviving_siblings: list[Server] = []
+        batches = _chunk_servers_by_engine(wave_servers, batch_size=batch_size)
+        fut_map = {_submit_batch(b): b for b in batches}
+        for fut in concurrent.futures.as_completed(fut_map):
+            srv_batch = fut_map[fut]
+            if stop_event.is_set():
+                break
+            try:
+                outcomes = fut.result()
+            except Exception as exc:
+                outcomes = [
+                    ProbeOutcome(result=RESULT_DEAD, note=f"ошибка: {exc}", via_chain=chain_port is not None)
+                    for _ in srv_batch
+                ]
+            for s, out in zip(srv_batch, outcomes, strict=True):
+                _apply_outcome(s, out)
+                if siblings_map is not None:
+                    ep = (s.server, s.server_port)
+                    if ep in siblings_map:
+                        if out.result == RESULT_DEAD:
+                            for sib in siblings_map[ep]:
+                                if chain_port is None:
+                                    sib.result = RESULT_DEAD
+                                    sib.latency_ms = s.latency_ms
+                                    sib.note = f"отсев по узлу ({s.note})"
+                                stage_counts[RESULT_DEAD] += 1
+                                completed += 1
+                                pbar.update(1)
+                        else:
+                            surviving_siblings.extend(siblings_map[ep])
+            pbar.set_postfix_str(format_live_counters(stage_counts), refresh=False)
+        return surviving_siblings
+
     try:
-        if use_rep_filter and chain_port is None:
+        if use_rep_filter:
             ep_to_servers: dict[tuple[str, int], list[Server]] = {}
             for s in candidates:
                 ep_to_servers.setdefault((s.server, s.server_port), []).append(s)
@@ -690,41 +741,11 @@ def _run_liveness_stage(
                 if rest_srvs:
                     siblings_map[ep] = rest_srvs
 
-            surviving_siblings: list[Server] = []
-            fut_map = {_submit(s): s for s in representatives}
-            for fut in concurrent.futures.as_completed(fut_map):
-                s = fut_map[fut]
-                if stop_event.is_set():
-                    break
-                _apply_live(s, fut)
-                ep = (s.server, s.server_port)
-                if ep in siblings_map:
-                    if s.result == RESULT_DEAD:
-                        for sib in siblings_map[ep]:
-                            sib.result = RESULT_DEAD
-                            sib.latency_ms = s.latency_ms
-                            sib.note = f"отсев по узлу ({s.note})"
-                            completed += 1
-                            engine_counts[RESULT_DEAD] += 1
-                            pbar.update(1)
-                        pbar.set_postfix_str(format_live_counters(engine_counts), refresh=False)
-                    else:
-                        surviving_siblings.extend(siblings_map[ep])
-
+            surviving_siblings = _run_batch_wave(representatives, siblings_map=siblings_map)
             if surviving_siblings and not stop_event.is_set():
-                fut_map2 = {_submit(s): s for s in surviving_siblings}
-                for fut in concurrent.futures.as_completed(fut_map2):
-                    s = fut_map2[fut]
-                    if stop_event.is_set():
-                        break
-                    _apply_live(s, fut)
+                _run_batch_wave(surviving_siblings)
         else:
-            fut_map = {_submit(s): s for s in candidates}
-            for fut in concurrent.futures.as_completed(fut_map):
-                s = fut_map[fut]
-                if stop_event.is_set():
-                    break
-                _apply_live(s, fut)
+            _run_batch_wave(candidates)
     except KeyboardInterrupt:
         interrupted = True
         console.print(
@@ -743,7 +764,7 @@ def _run_liveness_stage(
         else:
             ex.shutdown(wait=True)
 
-    return alive_servers, completed, interrupted
+    return _StageResult(servers=alive_servers, count=completed, interrupted=interrupted)
 
 
 def _run_agy_stage(
@@ -757,20 +778,38 @@ def _run_agy_stage(
     cb: QuotaCircuitBreaker | None,
     stop_event: threading.Event,
     registry: ProcessRegistry,
-    engine_counts: Counter[str],
     chain_port: int | None = None,
-    desc: str = "Stage 2: AGY (Gemini)",
-) -> tuple[int, bool]:
+    desc: str = "Stage 2: AGY",
+) -> _StageResult:
     candidates = [s for s in alive_servers if s.result == RESULT_ALIVE]
     if not candidates or stop_event.is_set():
-        return 0, False
+        return _StageResult(servers=[], count=0, interrupted=False)
 
     total = len(candidates)
     completed = 0
     interrupted = False
+    stage_counts: Counter[str] = Counter()
     model = getattr(ctx, "agy_model", None)
     pbar = tqdm(total=total, desc=desc, unit="srv", dynamic_ncols=True)
-    pbar.set_postfix_str(format_live_counters(engine_counts), refresh=True)
+    pbar.set_postfix_str(format_live_counters(stage_counts), refresh=True)
+
+    # Дедупликация по уникальному выходному IP (ip_out): один вызов agy.exe на уникальный egress IP
+    representatives: list[Server] = []
+    ip_siblings_map: dict[str, list[Server]] = {}
+    by_ip: dict[str, list[Server]] = {}
+    for s in candidates:
+        ip_key = (s.ip_out or "").strip()
+        if ip_key:
+            by_ip.setdefault(ip_key, []).append(s)
+        else:
+            representatives.append(s)
+
+    for ip_key, ip_srvs in by_ip.items():
+        ip_srvs.sort(key=lambda srv: srv.latency_ms if srv.latency_ms > 0 else 999999)
+        fastest_srv, *rest_ip_srvs = ip_srvs
+        representatives.append(fastest_srv)
+        if rest_ip_srvs:
+            ip_siblings_map[ip_key] = rest_ip_srvs
 
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
 
@@ -808,13 +847,11 @@ def _run_agy_stage(
         )
 
     try:
-        fut_map = {_submit(s): s for s in candidates}
+        fut_map = {_submit(s): s for s in representatives}
         for fut in concurrent.futures.as_completed(fut_map):
             s = fut_map[fut]
             if stop_event.is_set():
                 break
-            if engine_counts[RESULT_ALIVE] > 0:
-                engine_counts[RESULT_ALIVE] -= 1
             try:
                 outcome = fut.result()
             except Exception as e:
@@ -822,10 +859,20 @@ def _run_agy_stage(
                 s.note = f"agy ошибка: {e}"
             else:
                 s.apply_outcome(outcome)
-            engine_counts[s.result] += 1
+            stage_counts[s.result] += 1
             completed += 1
-            pbar.set_postfix_str(format_live_counters(engine_counts), refresh=False)
             pbar.update(1)
+
+            ip_key = (s.ip_out or "").strip()
+            if ip_key and ip_key in ip_siblings_map:
+                for sib in ip_siblings_map[ip_key]:
+                    sib.result = s.result
+                    sib.note = s.note
+                    sib.web_status = s.web_status
+                    stage_counts[sib.result] += 1
+                    completed += 1
+                    pbar.update(1)
+            pbar.set_postfix_str(format_live_counters(stage_counts), refresh=False)
     except KeyboardInterrupt:
         interrupted = True
         console.print(
@@ -844,7 +891,7 @@ def _run_agy_stage(
         else:
             ex.shutdown(wait=True)
 
-    return completed, interrupted
+    return _StageResult(servers=candidates, count=completed, interrupted=interrupted)
 
 
 def _execute_probe_pool(
@@ -866,45 +913,44 @@ def _execute_probe_pool(
     if not to_probe:
         return PoolProbeSummary(completed=0, interrupted=False)
 
-    engine_counts: Counter[str] = Counter()
     registry = ProcessRegistry()
     stop_event = threading.Event()
-    concurrency = getattr(ctx, "agy_concurrency", 2)
+    concurrency = getattr(ctx, "agy_concurrency", 4)
     agy_semaphore = threading.Semaphore(concurrency)
     completed_count = 0
 
     # Stage 0: Прямой L4 TCP-предфильтр
     to_probe_stage1 = list(to_probe)
     if getattr(ctx, "use_tcp_prefilter", True):
-        survivors, dead_stage0, interrupted = _run_tcp_stage(
+        stage0_res = _run_tcp_stage(
             to_probe,
             timeout=getattr(ctx, "tcp_timeout", 1.5),
             max_workers=getattr(ctx, "tcp_concurrency", 100),
             stop_event=stop_event,
             chain_port=None,
-            desc="Stage 0: L4 TCP предфильтр",
+            desc="Stage 0: L4 TCP",
         )
-        completed_count += dead_stage0
-        if interrupted:
+        completed_count += stage0_res.count
+        if stage0_res.interrupted:
             return PoolProbeSummary(completed=completed_count, interrupted=True)
-        to_probe_stage1 = survivors
+        to_probe_stage1 = stage0_res.servers
 
-    # Stage 1: Прямая проверка проходимости туннеля по URL (gstatic.com/generate_204)
-    tcp_prefilter_enabled = bool(getattr(ctx, "use_tcp_prefilter", True))
-    use_rep_filter = bool(getattr(ctx, "use_rep_filter", True)) and not tcp_prefilter_enabled
-    alive_direct, done_s1, interrupted = _run_liveness_stage(
+    # Stage 1: Пакетная проверка проходимости туннелей по URL (gstatic.com/generate_204)
+    use_rep_filter = bool(getattr(ctx, "use_rep_filter", True))
+    stage1_res = _run_liveness_stage(
         to_probe_stage1,
         jobs=jobs,
         timeouts=timeouts,
         ctx=ctx,
         stop_event=stop_event,
         registry=registry,
-        engine_counts=engine_counts,
         use_rep_filter=use_rep_filter,
         chain_port=None,
-        desc="Stage 1: Liveness (gstatic)",
+        desc="Stage 1: Liveness",
     )
-    completed_count += done_s1
+    completed_count += stage1_res.count
+    interrupted = stage1_res.interrupted
+    alive_direct = stage1_res.servers
     if interrupted:
         return PoolProbeSummary(completed=completed_count, interrupted=True)
 
@@ -915,7 +961,7 @@ def _execute_probe_pool(
 
     # Stage 2: Прямая проверка живых серверов на работу с Gemini API (agy)
     if alive_direct and not stop_event.is_set():
-        _done_s2, interrupted = _run_agy_stage(
+        stage2_res = _run_agy_stage(
             alive_direct,
             jobs=jobs,
             timeouts=timeouts,
@@ -925,18 +971,18 @@ def _execute_probe_pool(
             cb=cb,
             stop_event=stop_event,
             registry=registry,
-            engine_counts=engine_counts,
             chain_port=None,
-            desc="Stage 2: AGY (Gemini)",
+            desc="Stage 2: AGY",
         )
+        interrupted = stage2_res.interrupted
         if interrupted:
             return PoolProbeSummary(completed=completed_count, interrupted=True)
         if getattr(ctx, "import_path", None):
             with contextlib.suppress(OSError):
                 write_import_file(ctx.cache, ctx.import_path, fallback_servers=pool_for_export, alive_only=False)
 
-    # Stage 3: Повторная проверка упавших (DEAD) серверов через цепочку живых прокси
-    dead_candidates = [s for s in to_probe if s.result == RESULT_DEAD]
+    # Stage 3: Пакетная перепроверка сброшенных DPI серверов (с открытым TCP) через мост цепочки
+    dead_candidates = [s for s in to_probe if _is_chain_retry_candidate(s)]
     if getattr(ctx, "chain", True) and dead_candidates and not stop_event.is_set():
         chain_proxies = select_chain_proxies(
             pool_for_export,
@@ -948,7 +994,7 @@ def _execute_probe_pool(
             more = f" +{len(chain_proxies) - 3}" if len(chain_proxies) > 3 else ""
             console.print(
                 f"[dim]Stage 3 (Chain Retry): мост через {len(chain_proxies)} прокси "
-                f"({proxy_labels}{more}) для {len(dead_candidates)} DEAD-серверов...[/dim]"
+                f"({proxy_labels}{more}) для {len(dead_candidates)} серверов...[/dim]"
             )
             start_tm = timeouts.start if isinstance(timeouts, ProbeTimeouts) else float(timeouts.get("start", 12.0))
             try:
@@ -958,44 +1004,33 @@ def _execute_probe_pool(
                     xr_exe=ctx.xr_exe,
                     start_timeout=start_tm,
                 ) as bridge:
-                    chain_tcp_survivors = dead_candidates
-                    if getattr(ctx, "use_tcp_prefilter", True):
-                        chain_tcp_survivors, _dead_3a, interrupted = _run_tcp_stage(
-                            dead_candidates,
-                            timeout=max(getattr(ctx, "tcp_timeout", 1.5), 2.5),
-                            max_workers=getattr(ctx, "tcp_concurrency", 100),
-                            stop_event=stop_event,
-                            chain_port=bridge.port,
-                            desc="Stage 3a: Chain TCP",
-                        )
-                    if not interrupted and chain_tcp_survivors:
-                        alive_chained, _done_3b, interrupted = _run_liveness_stage(
-                            chain_tcp_survivors,
+                    stage3a_res = _run_liveness_stage(
+                        dead_candidates,
+                        jobs=jobs,
+                        timeouts=timeouts,
+                        ctx=ctx,
+                        stop_event=stop_event,
+                        registry=registry,
+                        use_rep_filter=use_rep_filter,
+                        chain_port=bridge.port,
+                        desc="Stage 3a: Chain URL",
+                    )
+                    interrupted = stage3a_res.interrupted
+                    if not interrupted and stage3a_res.servers:
+                        stage3b_res = _run_agy_stage(
+                            stage3a_res.servers,
                             jobs=jobs,
                             timeouts=timeouts,
                             ctx=ctx,
+                            print_timeout=print_timeout,
+                            agy_semaphore=agy_semaphore,
+                            cb=cb,
                             stop_event=stop_event,
                             registry=registry,
-                            engine_counts=engine_counts,
-                            use_rep_filter=False,
                             chain_port=bridge.port,
-                            desc="Stage 3b: Chain Liveness",
+                            desc="Stage 3b: Chain AGY",
                         )
-                        if not interrupted and alive_chained:
-                            _done_3c, interrupted = _run_agy_stage(
-                                alive_chained,
-                                jobs=jobs,
-                                timeouts=timeouts,
-                                ctx=ctx,
-                                print_timeout=print_timeout,
-                                agy_semaphore=agy_semaphore,
-                                cb=cb,
-                                stop_event=stop_event,
-                                registry=registry,
-                                engine_counts=engine_counts,
-                                chain_port=bridge.port,
-                                desc="Stage 3c: Chain AGY",
-                            )
+                        interrupted = stage3b_res.interrupted
             except (OSError, RuntimeError, ValueError) as exc:
                 console.print(f"[yellow]⚠️ Stage 3 пропущен: не удалось запустить мост цепочки ({exc})[/yellow]")
 
@@ -1123,7 +1158,11 @@ def _finalize_and_report(
 
     gist_res = None
     if ctx.gist_id:
-        gist_res = sync_file_to_gist(ctx.import_path, ctx.gist_id)
+        gist_res = sync_file_to_gist(
+            ctx.import_path,
+            ctx.gist_id,
+            alive_file_path=ctx.alive_path,
+        )
 
     print_results_table(servers, mode=ctx.table_mode, limit=ctx.table_limit)
     print_summary_panel(

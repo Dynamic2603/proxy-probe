@@ -10,7 +10,6 @@ from .models import (
     RESULT_BLOCK,
     RESULT_DEAD,
     RESULT_OK,
-    STATE_DEGRADED,
     Server,
     is_alive_exportable,
     normalize_org_name,
@@ -91,8 +90,8 @@ def compute_summary_stats(servers: list[Server]) -> SummaryStats:
     tested = sum(1 for s in servers if s.result)
     counts = dict(Counter(s.result for s in servers if s.result))
 
-    # 1. Рабочие серверы (AGY-OK и удерживаемые DEGRADED)
-    working_servers = [s for s in servers if s.result == RESULT_OK or s.state == STATE_DEGRADED]
+    # 1. Реально рабочие серверы (только подтверждённые AGY-OK)
+    working_servers = [s for s in servers if s.result == RESULT_OK]
 
     # 2. Задержка для рабочих серверов
     latencies = [s.latency_ms for s in working_servers if s.latency_ms > 0]
@@ -143,7 +142,7 @@ def compute_summary_stats(servers: list[Server]) -> SummaryStats:
                 "fresh_ok": 0,
             }
         groups_data[gid]["total"] += 1
-        if s.result == RESULT_OK or s.state == STATE_DEGRADED:
+        if s.result == RESULT_OK:
             groups_data[gid]["ok"] += 1
         if s.result == RESULT_OK and not getattr(s, "from_cache", False):
             groups_data[gid]["fresh_ok"] += 1
@@ -166,10 +165,9 @@ def compute_summary_stats(servers: list[Server]) -> SummaryStats:
             )
         )
 
-    # Сортировка подписок: по количеству выявленных AGY-OK в текущей проверке (без кэша),
-    # затем по общему числу OK и проценту успеха
+    # Сортировка подписок: строго по абсолютному числу AGY-OK, затем по % успеха и свежим OK
     group_stats.sort(
-        key=lambda g: (g.fresh_ok_count, g.ok_count, g.success_rate),
+        key=lambda g: (g.ok_count, g.success_rate, g.fresh_ok_count),
         reverse=True,
     )
 
@@ -187,7 +185,7 @@ def compute_summary_stats(servers: list[Server]) -> SummaryStats:
 
     org_stats: list[OrgStat] = []
     for org_name, org_servers in orgs_map.items():
-        ok_servers = [s for s in org_servers if s.result == RESULT_OK or s.state == STATE_DEGRADED]
+        ok_servers = [s for s in org_servers if s.result == RESULT_OK]
         ok_cnt = len(ok_servers)
         lats = [s.latency_ms for s in ok_servers if s.latency_ms > 0]
         avg_l = int(sum(lats) / len(lats)) if lats else 0

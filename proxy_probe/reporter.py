@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .cache import ResultCache, server_from_cache_entry
+from .cache import ResultCache, _has_real_security_fields, server_from_cache_entry
 from .models import (
     RESULT_OK,
     STATE_DEGRADED,
@@ -20,6 +20,7 @@ from .models import (
     is_alive_exportable,
     is_exportable,
 )
+from .security import is_insecure_server
 from .stats import SummaryStats, compute_summary_stats
 
 
@@ -141,11 +142,13 @@ def deduplicate_by_endpoint(
     *,
     alive_only: bool = False,
 ) -> list[Server]:
-    """Отбирает ровно один лучший профиль для каждого уникального эндпоинта (SRP)."""
+    """Отбирает ровно один лучший безопасный профиль для каждого уникального эндпоинта (SRP)."""
     best_by_endpoint: dict[str, Server] = {}
     for s in servers:
         allowed = s.is_alive_exportable if alive_only else s.is_exportable
         if not allowed or not s.import_obj:
+            continue
+        if _has_real_security_fields(s.import_obj) and is_insecure_server(s):
             continue
         key = s.endpoint_identity
         current = best_by_endpoint.get(key)

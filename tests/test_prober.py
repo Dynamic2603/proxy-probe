@@ -182,7 +182,8 @@ def test_probe_tcp_port_success() -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         s.listen(1)
-        _, port = s.getsockname()
+        sock_addr = s.getsockname()
+        _, port = sock_addr
 
         res = prober.probe_tcp_port("127.0.0.1", port, timeout=1.0)
         assert res.alive is True
@@ -195,7 +196,8 @@ def test_probe_tcp_port_refused() -> None:
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
-        _, port = s.getsockname()
+        sock_addr = s.getsockname()
+        _, port = sock_addr
 
     res = prober.probe_tcp_port("127.0.0.1", port, timeout=0.5)
     assert res.alive is False
@@ -217,7 +219,8 @@ def test_batch_probe_tcp() -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         s.listen(1)
-        _, alive_port = s.getsockname()
+        sock_addr = s.getsockname()
+        _, alive_port = sock_addr
 
         endpoints = {("127.0.0.1", alive_port)}
         res = prober.batch_probe_tcp(endpoints, timeout=1.0)
@@ -425,3 +428,40 @@ def test_run_probe_web_probe_integrated() -> None:
         assert res.result == RESULT_OK
         assert res.web_status == WEB_STATUS_CAPTCHA
         assert "[captcha]" in res.note
+
+
+def test_run_liveness_batch_and_bisection() -> None:
+    import sys
+    from unittest.mock import patch
+
+    from proxy_probe.models import RESULT_ALIVE
+
+    objs = [
+        {"type": "vless", "server": "1.1.1.1", "server_port": 443},
+        {"type": "vless", "server": "2.2.2.2", "server_port": 443},
+    ]
+
+    # 1. Успешный старт пачки из 2 серверов
+    with (
+        patch("proxy_probe.prober.wait_port", return_value=True),
+        patch("proxy_probe.prober.preflight_check", side_effect=[True, False]),
+        patch("proxy_probe.prober.fetch_geo", return_value=GeoLocation("🇩🇪 DE", "1.1.1.1", "DE", "Berlin", "ISP")),
+    ):
+        outcomes = prober.run_liveness_batch(sys.executable, False, objs, timeouts={"start": 0.2})
+        assert len(outcomes) == 2
+        first_out, second_out = outcomes
+        assert first_out.result == RESULT_ALIVE
+        assert second_out.result == RESULT_DEAD
+
+    # 2. Сбой старта пачки размера 2 -> автоматическая бисекция до одиночных проверок
+    wait_calls = iter([False, True, False])
+    with (
+        patch("proxy_probe.prober.wait_port", side_effect=lambda *_a, **_kw: next(wait_calls)),
+        patch("proxy_probe.prober.preflight_check", return_value=True),
+        patch("proxy_probe.prober.fetch_geo", return_value=GeoLocation("🇩🇪 DE", "1.1.1.1", "DE", "Berlin", "ISP")),
+    ):
+        outcomes_bisect = prober.run_liveness_batch(sys.executable, False, objs, timeouts={"start": 0.1})
+        assert len(outcomes_bisect) == 2
+        first_b, second_b = outcomes_bisect
+        assert first_b.result == RESULT_ALIVE
+        assert second_b.result == RESULT_DEAD

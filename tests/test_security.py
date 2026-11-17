@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import pytest
 
-from proxy_probe.cli import build_arg_parser
 from proxy_probe.models import Server, ThroneGroup
 from proxy_probe.orchestrator import filter_insecure_servers, gather_sources
 from proxy_probe.security import (
@@ -253,48 +252,16 @@ def test_filter_insecure_servers() -> None:
     assert insecure[0].name == "insecure"
 
 
-def test_gather_sources_with_filtering(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_gather_sources_unconditional_filtering(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("proxy_probe.orchestrator.read_profiles_for_group", lambda gid, gname="": [])
     link_safe = "vless://00000000-0000-0000-0000-000000000000@1.1.1.1:443?security=tls#Safe1"
     link_insecure = "vless://00000000-0000-0000-0000-000000000000@1.1.1.1:443?security=none#Insecure1"
-    sub_payload = f"{link_safe}\n{link_insecure}".encode()
+    link_ss_weak = "ss://cmM0LW1kNTpwYXNz@2.2.2.2:8388#WeakSS"
+    sub_payload = f"{link_safe}\n{link_insecure}\n{link_ss_weak}".encode()
     prefetched = {"http://example.com/sub": sub_payload}
 
-    # 1. Группа без remove_insecure, filter_insecure=None -> оба сервера загружаются
-    groups_no_filter = [ThroneGroup(id=1, name="G1", url="http://example.com/sub", remove_insecure=False)]
-    res1 = gather_sources(groups_no_filter, selected={1}, no_fetch=False, prefetched=prefetched)
-    assert len(res1.servers) == 2
-    assert len(res1.warnings) == 0
-
-    # 2. Группа с remove_insecure=True -> небезопасный отфильтровывается
-    groups_with_filter = [ThroneGroup(id=2, name="G2", url="http://example.com/sub", remove_insecure=True)]
-    res2 = gather_sources(groups_with_filter, selected={2}, no_fetch=False, prefetched=prefetched)
-    assert len(res2.servers) == 1
-    assert res2.servers[0].name == "Safe1"
-    assert any("Отфильтровано 1 небезопасных" in w for w in res2.warnings)
-
-    # 3. Принудительный filter_insecure=True
-    res3 = gather_sources(
-        groups_no_filter, selected={1}, no_fetch=False, prefetched=prefetched, filter_insecure=True
-    )
-    assert len(res3.servers) == 1
-    assert res3.servers[0].name == "Safe1"
-
-    # 4. Принудительный filter_insecure=False (allow-insecure)
-    res4 = gather_sources(
-        groups_with_filter, selected={2}, no_fetch=False, prefetched=prefetched, filter_insecure=False
-    )
-    assert len(res4.servers) == 2
-
-
-def test_cli_flags_insecure() -> None:
-    parser = build_arg_parser()
-    args_default = parser.parse_args([])
-    assert args_default.filter_insecure is None
-    assert args_default.allow_insecure is False
-
-    args_filter = parser.parse_args(["--filter-insecure"])
-    assert args_filter.filter_insecure is True
-
-    args_allow = parser.parse_args(["--allow-insecure"])
-    assert args_allow.allow_insecure is True
+    groups = [ThroneGroup(id=1, name="G1", url="http://example.com/sub")]
+    res = gather_sources(groups, selected={1}, no_fetch=False, prefetched=prefetched)
+    (only_safe,) = res.servers
+    assert only_safe.name == "Safe1"
+    assert any("Отфильтровано 2 небезопасных" in w for w in res.warnings)

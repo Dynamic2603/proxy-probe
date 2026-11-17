@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 from conftest import make_runtime_context
 from tqdm import tqdm
 
-from proxy_probe.cli import _execute_probe_pool, build_arg_parser
+from proxy_probe.cli import _execute_probe_pool, _is_chain_retry_candidate, build_arg_parser
 from proxy_probe.models import (
     RESULT_ALIVE,
     RESULT_DEAD,
@@ -29,12 +29,12 @@ def test_execute_probe_pool_interrupted() -> None:
             group_name="Test",
             name=f"s{i}",
             engine="sing-box",
-            server="1.1.1.1",
+            server=f"1.1.1.{i}",
             server_port=443,
             import_obj={},
             source="fresh",
         )
-        for i in range(5)
+        for i in range(1, 6)
     ]
 
     def mock_as_completed(_futures: Any) -> Any:
@@ -65,7 +65,7 @@ def test_execute_probe_pool_success_with_cached_counts(tmp_path: Path) -> None:
         source="fresh",
     )
 
-    live_res = ProbeOutcome(result=RESULT_ALIVE, country="US", ip_out="1.1.1.1", latency_ms=80, note="alive")
+    live_res = [ProbeOutcome(result=RESULT_ALIVE, country="US", ip_out="1.1.1.1", latency_ms=80, note="alive")]
     agy_res = ProbeOutcome(result=RESULT_OK, country="US", ip_out="1.1.1.1", latency_ms=80, note="ok")
 
     ctx = make_runtime_context(
@@ -74,7 +74,7 @@ def test_execute_probe_pool_success_with_cached_counts(tmp_path: Path) -> None:
         import_path=tmp_path / "proxy-ok.txt",
     )
     with (
-        patch("proxy_probe.cli._liveness_worker", return_value=live_res),
+        patch("proxy_probe.cli._liveness_batch_worker", return_value=live_res),
         patch("proxy_probe.cli._agy_worker", return_value=agy_res),
     ):
         summary = _execute_probe_pool(
@@ -111,7 +111,7 @@ def test_execute_probe_pool_stage0_dead_filtered() -> None:
 
     with (
         patch("proxy_probe.cli.batch_probe_tcp", return_value=mock_tcp_results),
-        patch("proxy_probe.cli._liveness_worker") as mock_live,
+        patch("proxy_probe.cli._liveness_batch_worker") as mock_live,
     ):
         summary = _execute_probe_pool(
             to_probe=[server],
@@ -143,7 +143,7 @@ def test_execute_probe_pool_stage0_alive_passed_to_engine(tmp_path: Path) -> Non
     mock_tcp_results = {
         ("1.1.1.1", 443): TcpProbeResult(True, 50, ""),
     }
-    live_res = ProbeOutcome(result=RESULT_ALIVE, country="US", ip_out="1.1.1.1", latency_ms=100, note="alive")
+    live_res = [ProbeOutcome(result=RESULT_ALIVE, country="US", ip_out="1.1.1.1", latency_ms=100, note="alive")]
     agy_res = ProbeOutcome(result=RESULT_OK, country="US", ip_out="1.1.1.1", latency_ms=120, note="ok")
 
     ctx = make_runtime_context(
@@ -153,7 +153,7 @@ def test_execute_probe_pool_stage0_alive_passed_to_engine(tmp_path: Path) -> Non
     )
     with (
         patch("proxy_probe.cli.batch_probe_tcp", return_value=mock_tcp_results),
-        patch("proxy_probe.cli._liveness_worker", return_value=live_res),
+        patch("proxy_probe.cli._liveness_batch_worker", return_value=live_res),
         patch("proxy_probe.cli._agy_worker", return_value=agy_res),
     ):
         summary = _execute_probe_pool(
@@ -192,26 +192,46 @@ def test_execute_probe_pool_stage3_chain_rescues_dead(tmp_path: Path) -> None:
         source="fresh",
         index=2,
     )
+    s_broken_cfg = Server(
+        group_id=1,
+        group_name="Test",
+        name="broken_cfg",
+        engine="sing-box",
+        server="3.3.3.3",
+        server_port=443,
+        import_obj={"type": "vless", "server": "3.3.3.3", "server_port": 443, "uuid": "u3"},
+        source="fresh",
+        index=3,
+    )
 
-    def fake_live(
+    def fake_live_batch(
         _bin: str,
         _is_xr: bool,
-        obj: dict[str, Any],
+        objs: list[dict[str, Any]],
         _tm: Any,
         chain_port: int | None = None,
         **_kw: Any,
-    ) -> ProbeOutcome:
-        if obj.get("server") == "1.1.1.1" and chain_port is None:
-            return ProbeOutcome(result=RESULT_ALIVE, country_code="DE", ip_out="1.1.1.1", latency_ms=60)
-        if obj.get("server") == "2.2.2.2" and chain_port is not None:
-            return ProbeOutcome(
-                result=RESULT_ALIVE,
-                country_code="NL",
-                ip_out="2.2.2.2",
-                latency_ms=110,
-                via_chain=True,
-            )
-        return ProbeOutcome(result=RESULT_DEAD, note="preflight drop")
+    ) -> list[ProbeOutcome]:
+        res: list[ProbeOutcome] = []
+        for obj in objs:
+            srv_host = obj.get("server")
+            if srv_host == "1.1.1.1" and chain_port is None:
+                res.append(ProbeOutcome(result=RESULT_ALIVE, country_code="DE", ip_out="1.1.1.1", latency_ms=60))
+            elif srv_host == "2.2.2.2" and chain_port is not None:
+                res.append(
+                    ProbeOutcome(
+                        result=RESULT_ALIVE,
+                        country_code="NL",
+                        ip_out="2.2.2.2",
+                        latency_ms=110,
+                        via_chain=True,
+                    )
+                )
+            elif srv_host == "3.3.3.3":
+                res.append(ProbeOutcome(result=RESULT_DEAD, note="движок не поднял порт: bad key"))
+            else:
+                res.append(ProbeOutcome(result=RESULT_DEAD, note="preflight: туннель не пропускает трафик"))
+        return res
 
     def fake_agy(
         _bin: str,
@@ -240,23 +260,25 @@ def test_execute_probe_pool_stage3_chain_rescues_dead(tmp_path: Path) -> None:
     mock_bridge.__enter__.return_value.port = 20888
 
     with (
-        patch("proxy_probe.cli._liveness_worker", side_effect=fake_live),
+        patch("proxy_probe.cli._liveness_batch_worker", side_effect=fake_live_batch),
         patch("proxy_probe.cli._agy_worker", side_effect=fake_agy),
         patch("proxy_probe.cli.ChainBridge", return_value=mock_bridge),
     ):
         summary = _execute_probe_pool(
-            to_probe=[s_direct, s_blocked],
+            to_probe=[s_direct, s_blocked, s_broken_cfg],
             jobs=2,
             timeouts={"start": 1.0, "probe": 1.0, "geo": 1.0},
             ctx=ctx,
             print_timeout="5s",
-            all_servers=[s_direct, s_blocked],
+            all_servers=[s_direct, s_blocked, s_broken_cfg],
         )
 
     assert summary.interrupted is False
     assert s_direct.result == RESULT_OK and s_direct.via_chain is False
     assert s_blocked.result == RESULT_OK and s_blocked.via_chain is True
     assert "[chain]" in s_blocked.formatted_tag
+    assert s_broken_cfg.result == RESULT_DEAD
+    assert not _is_chain_retry_candidate(s_broken_cfg)
 
 
 def test_cli_parser_tcp_and_chain_flags() -> None:
@@ -304,7 +326,7 @@ def test_execute_probe_pool_engine_counters_isolated_from_cache(tmp_path: Path) 
         source="fresh",
     )
 
-    live_res = ProbeOutcome(result=RESULT_ALIVE, country="US", ip_out="1.1.1.1", latency_ms=100, note="alive")
+    live_res = [ProbeOutcome(result=RESULT_ALIVE, country="US", ip_out="1.1.1.1", latency_ms=100, note="alive")]
     agy_res = ProbeOutcome(result=RESULT_OK, country="US", ip_out="1.1.1.1", latency_ms=100, note="ok")
 
     postfix_calls: list[str] = []
@@ -320,7 +342,7 @@ def test_execute_probe_pool_engine_counters_isolated_from_cache(tmp_path: Path) 
         import_path=tmp_path / "proxy-ok.txt",
     )
     with (
-        patch("proxy_probe.cli._liveness_worker", return_value=live_res),
+        patch("proxy_probe.cli._liveness_batch_worker", return_value=live_res),
         patch("proxy_probe.cli._agy_worker", return_value=agy_res),
         patch.object(tqdm, "set_postfix_str", side_effect=fake_set_postfix, autospec=True),
     ):
@@ -335,9 +357,9 @@ def test_execute_probe_pool_engine_counters_isolated_from_cache(tmp_path: Path) 
 
     assert summary.interrupted is False
     assert summary.completed == 1
-    assert any("AGY-OK: 0" in call for call in postfix_calls)
-    assert any("AGY-OK: 1" in call for call in postfix_calls)
-    assert not any("AGY-OK: 50" in call or "AGY-OK: 51" in call for call in postfix_calls)
+    assert any("AO: 0" in call for call in postfix_calls)
+    assert any("AO: 1" in call for call in postfix_calls)
+    assert not any("AO: 50" in call or "AO: 51" in call for call in postfix_calls)
 
 
 def test_execute_probe_pool_stage0_log_semantics() -> None:
@@ -372,13 +394,15 @@ def test_execute_probe_pool_representative_filter_dead() -> None:
     s2 = Server(1, "g", "s2", "sing-box", "1.2.3.4", 443, {}, "fresh")
     s3 = Server(1, "g", "s3", "sing-box", "1.2.3.4", 443, {}, "fresh")
 
-    mock_dead_result = ProbeOutcome(
-        result=RESULT_DEAD,
-        latency_ms=2500,
-        note="preflight: туннель не пропускает трафик",
-    )
+    mock_dead_result = [
+        ProbeOutcome(
+            result=RESULT_DEAD,
+            latency_ms=2500,
+            note="preflight: туннель не пропускает трафик",
+        )
+    ]
 
-    with patch("proxy_probe.cli._liveness_worker", return_value=mock_dead_result) as mock_live:
+    with patch("proxy_probe.cli._liveness_batch_worker", return_value=mock_dead_result) as mock_live:
         summary = _execute_probe_pool(
             to_probe=[s1, s2, s3],
             jobs=1,
@@ -401,7 +425,7 @@ def test_execute_probe_pool_representative_filter_alive(tmp_path: Path) -> None:
     s1 = Server(1, "g", "s1", "sing-box", "1.2.3.4", 443, {}, "fresh")
     s2 = Server(1, "g", "s2", "sing-box", "1.2.3.4", 443, {}, "fresh")
 
-    live_res = ProbeOutcome(result=RESULT_ALIVE, country="US", ip_out="1.2.3.4", latency_ms=150, note="alive")
+    live_res = [ProbeOutcome(result=RESULT_ALIVE, country="US", ip_out="1.2.3.4", latency_ms=150, note="alive")]
     agy_res = ProbeOutcome(result=RESULT_OK, country="US", ip_out="1.2.3.4", latency_ms=150, note="ok")
 
     ctx = make_runtime_context(
@@ -411,7 +435,7 @@ def test_execute_probe_pool_representative_filter_alive(tmp_path: Path) -> None:
         import_path=tmp_path / "proxy-ok.txt",
     )
     with (
-        patch("proxy_probe.cli._liveness_worker", return_value=live_res) as mock_live,
+        patch("proxy_probe.cli._liveness_batch_worker", return_value=live_res) as mock_live,
         patch("proxy_probe.cli._agy_worker", return_value=agy_res),
     ):
         summary = _execute_probe_pool(
@@ -573,43 +597,6 @@ def test_cli_clear_dead_flag(tmp_path: Path) -> None:
     assert len(reloaded.entries) == 1
     assert "ok" in reloaded.entries
     assert "dead" not in reloaded.entries
-
-
-def test_execute_probe_pool_rep_filter_bypassed_when_tcp_prefilter_enabled(tmp_path: Path) -> None:
-    s1 = Server(1, "g", "s1", "sing-box", "1.2.3.4", 443, {"type": "vless", "uuid": "u1"}, "fresh")
-    s2 = Server(1, "g", "s2", "sing-box", "1.2.3.4", 443, {"type": "vless", "uuid": "u2"}, "fresh")
-
-    mock_tcp_results = {("1.2.3.4", 443): TcpProbeResult(True, 40, "")}
-    live_results = [
-        ProbeOutcome(result=RESULT_DEAD, note="preflight drop"),
-        ProbeOutcome(result=RESULT_ALIVE, country="DE", ip_out="1.2.3.4", latency_ms=95),
-    ]
-    agy_res = ProbeOutcome(result=RESULT_OK, country="DE", ip_out="1.2.3.4", latency_ms=95, note="ok")
-
-    ctx = make_runtime_context(
-        use_tcp_prefilter=True,
-        use_rep_filter=True,
-        alive_path=tmp_path / "proxy-alive.txt",
-        import_path=tmp_path / "proxy-ok.txt",
-    )
-    with (
-        patch("proxy_probe.cli.batch_probe_tcp", return_value=mock_tcp_results),
-        patch("proxy_probe.cli._liveness_worker", side_effect=live_results) as mock_live,
-        patch("proxy_probe.cli._agy_worker", return_value=agy_res),
-    ):
-        summary = _execute_probe_pool(
-            to_probe=[s1, s2],
-            jobs=1,
-            timeouts={"start": 1.0, "probe": 1.0, "geo": 1.0},
-            ctx=ctx,
-            print_timeout="5s",
-        )
-
-    assert summary.interrupted is False
-    assert summary.completed == 2
-    assert mock_live.call_count == 2
-    assert s1.result == RESULT_DEAD
-    assert s2.result == RESULT_OK
 
 
 def test_sync_and_save_cache_mass_outage_guard(tmp_path: Path) -> None:

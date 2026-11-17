@@ -71,11 +71,11 @@ def test_select_chain_proxies_auto_top_n_and_deduplication() -> None:
     assert [s.server for s in selected] == ["2.2.2.2", "1.1.1.1"]
 
     # При запросе по индексу или подстроке
-    by_idx = select_chain_proxies([s1, s2, s3], query="3")
-    assert len(by_idx) == 1 and by_idx[0].server == "3.3.3.3"
+    (by_idx_srv,) = select_chain_proxies([s1, s2, s3], query="3")
+    assert by_idx_srv.server == "3.3.3.3"
 
-    by_host = select_chain_proxies([s1, s2, s3], query="2.2.2.2")
-    assert len(by_host) == 1 and by_host[0].server == "2.2.2.2"
+    (by_host_srv,) = select_chain_proxies([s1, s2, s3], query="2.2.2.2")
+    assert by_host_srv.server == "2.2.2.2"
 
 
 def test_build_chain_bridge_config_urltest_and_single() -> None:
@@ -120,7 +120,8 @@ def test_probe_tcp_via_socks5_domain_and_ipv4() -> None:
     received_atyp: list[int] = []
 
     def _fake_socks_server(srv_sock: socket.socket) -> None:
-        conn, _ = srv_sock.accept()
+        accepted = srv_sock.accept()
+        conn, _ = accepted
         with conn:
             conn.recv(3)
             conn.sendall(b"\x05\x00")
@@ -134,24 +135,25 @@ def test_probe_tcp_via_socks5_domain_and_ipv4() -> None:
                 conn.recv(dlen + 2)
             conn.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x01\xbb")
 
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
-            srv.bind(("127.0.0.1", 0))
-            srv.listen(2)
-            _, socks_port = srv.getsockname()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(2)
+        sock_addr = srv.getsockname()
+        _, socks_port = sock_addr
 
-            t1 = threading.Thread(target=_fake_socks_server, args=(srv,), daemon=True)
-            t1.start()
-            res_ip = probe_tcp_via_socks5("1.2.3.4", 443, socks_port, timeout=1.0)
-            t1.join(timeout=1.0)
-            assert res_ip.alive is True
-            assert res_ip.latency_ms >= 1
+        t1 = threading.Thread(target=_fake_socks_server, args=(srv,), daemon=True)
+        t1.start()
+        res_ip = probe_tcp_via_socks5("1.2.3.4", 443, socks_port, timeout=1.0)
+        t1.join(timeout=1.0)
+        assert res_ip.alive is True
+        assert res_ip.latency_ms >= 1
 
-            t2 = threading.Thread(target=_fake_socks_server, args=(srv,), daemon=True)
-            t2.start()
-            res_dom = probe_tcp_via_socks5("node.example.com", 443, socks_port, timeout=1.0)
-            t2.join(timeout=1.0)
-            assert res_dom.alive is True
-            assert received_atyp == [1, 3]
+        t2 = threading.Thread(target=_fake_socks_server, args=(srv,), daemon=True)
+        t2.start()
+        res_dom = probe_tcp_via_socks5("node.example.com", 443, socks_port, timeout=1.0)
+        t2.join(timeout=1.0)
+        assert res_dom.alive is True
+        assert received_atyp == [1, 3]
 
 
 def test_chain_bridge_context_manager() -> None:

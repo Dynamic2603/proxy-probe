@@ -23,6 +23,7 @@ from .models import (
     is_alive_exportable,
 )
 from .parsers import extract_host_port
+from .security import is_insecure_server
 
 CACHE_VERSION = 1
 DEFAULT_CACHE_NAME = "results.json"
@@ -100,12 +101,45 @@ def _normalize_entry(rec: dict[str, Any]) -> dict[str, Any]:
     return rec
 
 
+_REAL_OUTBOUND_KEYS: frozenset[str] = frozenset({
+    "uuid",
+    "method",
+    "password",
+    "tls",
+    "streamSettings",
+})
+
+
+def _has_real_security_fields(raw_obj: dict[str, Any]) -> bool:
+    if any(k in raw_obj for k in _REAL_OUTBOUND_KEYS):
+        return True
+    sett = raw_obj.get("settings")
+    return isinstance(sett, dict) and bool(sett)
+
+
+def _is_legacy_or_insecure_entry(rec: dict[str, Any]) -> bool:
+    """Выявляет устаревшие записи Zapret и небезопасные конфигурации (weak ciphers / insecure TLS)."""
+    if rec.get("antidpi_strategy") is not None:
+        return True
+    note_lower = str(rec.get("note") or "").lower()
+    if "zapret" in note_lower:
+        return True
+    raw_obj = rec.get("import_obj")
+    if isinstance(raw_obj, dict) and _has_real_security_fields(raw_obj):
+        eng = str(rec.get("engine") or (EngineType.XRAY if raw_obj.get("protocol") else EngineType.SINGBOX))
+        if is_insecure_server(raw_obj, engine=eng):
+            return True
+    return False
+
+
 def server_from_cache_entry(
     entry: dict[str, Any],
     *,
     require_endpoint: bool = False,
 ) -> Server | None:
     """Восстанавливает объект Server из записи кэша results.json (SSOT)."""
+    if _is_legacy_or_insecure_entry(entry):
+        return None
     raw_obj = entry.get("import_obj")
     if not isinstance(raw_obj, dict):
         return None
@@ -190,7 +224,9 @@ class ResultCache:
                     self.entries = {
                         k: _normalize_entry(v)
                         for k, v in servers.items()
-                        if isinstance(k, str) and isinstance(v, dict)
+                        if isinstance(k, str)
+                        and isinstance(v, dict)
+                        and not _is_legacy_or_insecure_entry(v)
                     }
                 else:
                     self.entries = {}
@@ -314,7 +350,7 @@ class ResultCache:
             "first_seen": first_seen,
             "last_ok": last_ok,
         }
-        if is_alive_exportable(server.result, new_state):
+        if is_alive_exportable(server.result, new_state) or new_state == STATE_DEGRADED:
             rec["engine"] = server.engine or cur.get("engine", "")
             rec["import_obj"] = server.import_obj or cur.get("import_obj")
         self.put(server.cache_key, rec, force=True, now=now_dt)

@@ -54,24 +54,19 @@ MAX_CONSECUTIVE_FAILS = 3
 TERMINAL_FAILURES = {RESULT_BLOCK}
 
 
-def is_exportable(result: str, state: str, *, was_agy_ok: bool = True) -> bool:
+def is_exportable(result: str, state: str = STATE_ACTIVE, *, was_agy_ok: bool = True) -> bool:
     """SSOT-критерий доступности сервера для экспорта в proxy-ok.txt.
 
-    Сервер экспортируется, если:
-    1. Он подтвержден как рабочий для Gemini (result == AGY-OK).
-    2. Либо он на испытательном сроке по сети (state == STATE_DEGRADED),
-       ранее подтверждал AGY-OK (was_agy_ok) и не получил геоблок/ALIVE.
+    В подписку экспортируются только реально живые на момент проверки серверы AGY-OK.
     """
-    if result in (RESULT_BLOCK, RESULT_ALIVE):
-        return False
-    if result == RESULT_OK:
-        return True
-    return state == STATE_DEGRADED and was_agy_ok
+    _ = (state, was_agy_ok)
+    return result == RESULT_OK
 
 
-def is_alive_exportable(result: str, state: str) -> bool:
+def is_alive_exportable(result: str, state: str = STATE_ACTIVE) -> bool:
     """SSOT-критерий доступности живого туннеля для экспорта в proxy-alive.txt."""
-    return result in (RESULT_OK, RESULT_ALIVE, RESULT_BLOCK) or state == STATE_DEGRADED
+    _ = state
+    return result in (RESULT_OK, RESULT_ALIVE, RESULT_BLOCK)
 
 
 def format_score_display(score: int, state: str = STATE_ACTIVE) -> str:
@@ -237,11 +232,16 @@ class OutboundEntry:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class BatchSandboxItem:
+    port: int
+    outbound: dict[str, Any]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class ThroneGroup:
     id: int
     name: str
     url: str = ""
-    remove_insecure: bool = False
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

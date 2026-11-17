@@ -112,7 +112,6 @@ def gather_sources(
     selected: set[int],
     no_fetch: bool,
     prefetched: dict[str, bytes] | None = None,
-    filter_insecure: bool | None = None,
     fetch_workers: int = 8,
 ) -> GatheredSources:
     warnings: list[str] = []
@@ -134,7 +133,6 @@ def gather_sources(
         if gid not in selected:
             continue
         gname = g.name or f"Group {gid}"
-        remove_insecure = g.remove_insecure
 
         try:
             db_items = read_profiles_for_group(gid, gname)
@@ -173,8 +171,7 @@ def gather_sources(
 
         items = dedupe_servers(db_items + online_items)
 
-        should_filter = (filter_insecure is True) or (filter_insecure is None and remove_insecure)
-        if should_filter and items:
+        if items:
             filtered = filter_insecure_servers(items)
             if filtered.insecure:
                 warnings.append(

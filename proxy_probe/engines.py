@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import copy
 import hashlib
 import json
@@ -16,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .models import EngineBinaries
+from .models import BatchSandboxItem, EngineBinaries
 from .parsers import USER_AGENT
 from .ui import console
 
@@ -30,6 +32,77 @@ SINGBOX_REPO = "SagerNet/sing-box"
 XRAY_REPO = "XTLS/Xray-core"
 DEFAULT_SINGBOX_VERSION = "1.14.1"
 DEFAULT_XRAY_VERSION = "26.9.9"
+
+SUPPORTED_SINGBOX_SS_METHODS: frozenset[str] = frozenset({
+    "aes-128-gcm",
+    "aes-192-gcm",
+    "aes-256-gcm",
+    "chacha20-ietf-poly1305",
+    "xchacha20-ietf-poly1305",
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+    "2022-blake3-chacha20-poly1305",
+    "none",
+    "plain",
+})
+_RE_HEX_SHORT_ID = re.compile(r"^[0-9a-fA-F]{0,16}$")
+
+
+def _validate_reality_fields(pbk: str, sid: str) -> str | None:
+    if not pbk:
+        return "пустой Reality public_key"
+    pad = "=" * ((-len(pbk)) % 4)
+    try:
+        raw_key = base64.urlsafe_b64decode(pbk + pad)
+        if len(raw_key) != 32:
+            return "некорректная длина Reality public_key"
+    except (binascii.Error, ValueError):
+        return "некорректный base64 в Reality public_key"
+    if sid and not _RE_HEX_SHORT_ID.match(sid):
+        return "некорректный hex в Reality short_id"
+    return None
+
+
+def validate_outbound_config(outbound: dict[str, Any], is_xray: bool = False) -> str | None:
+    """Проверяет аутбаунд на наличие параметров, вызывающих фатальный сбой старта sing-box/Xray."""
+    if not isinstance(outbound, dict) or not outbound:
+        return None
+
+    raw_port = outbound.get("server_port")
+    if raw_port is None and isinstance(sett := outbound.get("settings"), dict):
+        raw_port = sett.get("port")
+    if raw_port is not None:
+        try:
+            port_val = int(raw_port)
+            if not (0 < port_val <= 65535):
+                return f"порт вне диапазона ({port_val})"
+        except (TypeError, ValueError):
+            return "некорректный порт"
+
+    if is_xray:
+        if isinstance(ss := outbound.get("streamSettings"), dict):
+            sec = str(ss.get("security") or "").strip().lower()
+            if sec == "reality" and isinstance(rs := ss.get("realitySettings"), dict):
+                pbk = str(rs.get("publicKey") or rs.get("password") or "").strip()
+                sid = str(rs.get("shortId") or rs.get("short_id") or "").strip()
+                if err := _validate_reality_fields(pbk, sid):
+                    return err
+        return None
+
+    ptype = str(outbound.get("type") or "").strip().lower()
+    if ptype == "shadowsocks":
+        method = str(outbound.get("method") or "").strip().lower()
+        if method and method not in SUPPORTED_SINGBOX_SS_METHODS:
+            return f"неподдерживаемый шифр Shadowsocks ({method})"
+
+    if isinstance(tls := outbound.get("tls"), dict):
+        reality = tls.get("reality")
+        if isinstance(reality, dict) and reality.get("enabled"):
+            pbk = str(reality.get("public_key") or "").strip()
+            sid = str(reality.get("short_id") or "").strip()
+            if err := _validate_reality_fields(pbk, sid):
+                return err
+    return None
 
 _PROXY_ENV_KEYS = frozenset({"http_proxy", "https_proxy", "all_proxy", "no_proxy"})
 
@@ -339,6 +412,81 @@ def build_xray_config(
         "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "http"}],
         "outbounds": outbounds,
         "routing": {"domainStrategy": "AsIs", "rules": []},
+    }
+
+
+def build_singbox_batch_config(
+    items: list[BatchSandboxItem],
+    extra_outbounds: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Формирует мультипортовую конфигурацию sing-box для пакетной проверки пачки серверов."""
+    inbounds: list[dict[str, Any]] = []
+    outbounds: list[dict[str, Any]] = []
+    rules: list[dict[str, Any]] = []
+    for idx, item in enumerate(items):
+        in_tag = f"in-{idx}"
+        out_tag = f"probe-{idx}"
+        inbounds.append(
+            {
+                "type": "mixed",
+                "tag": in_tag,
+                "listen": "127.0.0.1",
+                "listen_port": item.port,
+            }
+        )
+        ob = copy.deepcopy(item.outbound)
+        ob["tag"] = out_tag
+        outbounds.append(ob)
+        rules.append({"inbound": [in_tag], "outbound": out_tag})
+
+    if extra_outbounds:
+        outbounds.extend(extra_outbounds)
+    outbounds.append({"type": "direct", "tag": "direct"})
+    return {
+        "log": {"level": "error"},
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "route": {"rules": rules, "final": "direct"},
+    }
+
+
+def build_xray_batch_config(
+    items: list[BatchSandboxItem],
+    extra_outbounds: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Формирует мультипортовую конфигурацию Xray для пакетной проверки пачки серверов."""
+    inbounds: list[dict[str, Any]] = []
+    outbounds: list[dict[str, Any]] = []
+    rules: list[dict[str, Any]] = []
+    for idx, item in enumerate(items):
+        in_tag = f"in-{idx}"
+        out_tag = f"probe-{idx}"
+        inbounds.append(
+            {
+                "listen": "127.0.0.1",
+                "port": item.port,
+                "protocol": "http",
+                "tag": in_tag,
+            }
+        )
+        ob = xray_shorthand_to_v2ray(item.outbound)
+        ob["tag"] = out_tag
+        outbounds.append(ob)
+        rules.append(
+            {
+                "type": "field",
+                "inboundTag": [in_tag],
+                "outboundTag": out_tag,
+            }
+        )
+
+    if extra_outbounds:
+        outbounds.extend(extra_outbounds)
+    return {
+        "log": {"loglevel": "error", "access": ""},
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "routing": {"domainStrategy": "AsIs", "rules": rules},
     }
 
 

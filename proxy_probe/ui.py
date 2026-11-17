@@ -18,7 +18,6 @@ from .models import (
     RESULT_DEAD,
     RESULT_OK,
     RESULT_UNKNOWN,
-    STATE_DEGRADED,
     Server,
     ThroneGroup,
 )
@@ -78,8 +77,16 @@ def format_cached_counters(
 
 
 def format_live_counters(counts: dict[str, int]) -> str:
-    order = [RESULT_OK, RESULT_ALIVE, RESULT_BLOCK, RESULT_DEAD, RESULT_UNKNOWN]
-    return " | ".join(f"{k}: {counts.get(k, 0)}" for k in order)
+    short_labels = (
+        (RESULT_OK, "AO"),
+        (RESULT_ALIVE, "A"),
+        (RESULT_BLOCK, "AB"),
+        (RESULT_DEAD, "D"),
+    )
+    parts = [f"{short}: {counts.get(key, 0)}" for key, short in short_labels]
+    if counts.get(RESULT_UNKNOWN, 0) > 0:
+        parts.append(f"U: {counts[RESULT_UNKNOWN]}")
+    return " | ".join(parts)
 
 
 def select_main_action_interactive() -> str:
@@ -152,7 +159,7 @@ def build_results_table(
         return None
 
     if mode == "ok":
-        candidates = [s for s in servers if s.result == RESULT_OK or (s.state == STATE_DEGRADED and s.was_agy_ok)]
+        candidates = [s for s in servers if s.result == RESULT_OK]
         title = "Рабочие серверы (AGY-OK)"
     else:
         candidates = [s for s in servers if s.result]
@@ -271,7 +278,7 @@ def build_summary_panel(
     if stats.alive_count > 0:
         breakdown.append(f"[cyan]Всего живых:[/] {stats.alive_count}")
     if stats.chained_count > 0:
-        breakdown.append(f"[bold magenta][chain]:[/] {stats.chained_count}")
+        breakdown.append(f"[bold magenta]\\[chain]:[/] {stats.chained_count}")
 
     if breakdown:
         lines.append(" | ".join(breakdown))
@@ -352,8 +359,12 @@ def build_summary_panel(
     if gist_res:
         if gist_res.success:
             lines.append(
-                f"[bold cyan]GitHub Gist:[/] {gist_res.raw_url} [bold green](обновлён)[/]"
+                f"[bold cyan]GitHub Gist (OK):[/] {gist_res.masked_raw_url} [bold green](обновлён)[/]"
             )
+            if gist_res.masked_alive_raw_url:
+                lines.append(
+                    f"[bold cyan]GitHub Gist (ALIVE):[/] {gist_res.masked_alive_raw_url} [bold green](обновлён)[/]"
+                )
         else:
             lines.append(
                 f"[bold cyan]GitHub Gist:[/] [bold yellow]Не удалось обновить[/] ({gist_res.error_message})"

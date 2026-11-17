@@ -19,7 +19,20 @@ class GistSyncResult:
     success: bool
     gist_id: str
     raw_url: str = ""
+    alive_raw_url: str = ""
     error_message: str = ""
+
+    @property
+    def masked_raw_url(self) -> str:
+        if not self.raw_url or not self.gist_id:
+            return self.raw_url
+        return self.raw_url.replace(self.gist_id, mask_gist_id(self.gist_id))
+
+    @property
+    def masked_alive_raw_url(self) -> str:
+        if not self.alive_raw_url or not self.gist_id:
+            return self.alive_raw_url
+        return self.alive_raw_url.replace(self.gist_id, mask_gist_id(self.gist_id))
 
 
 def resolve_gist_id(cli_arg: str | None = None) -> str | None:
@@ -73,8 +86,9 @@ def sync_file_to_gist(
     filename: str | None = None,
     description: str | None = None,
     timeout: float = 15.0,
+    alive_file_path: Path | str | None = None,
 ) -> GistSyncResult:
-    """Отправляет содержимое файла в существующий Secret Gist через GitHub API (PATCH)."""
+    """Отправляет proxy-ok.txt (и опционально proxy-alive.txt) в Secret Gist через GitHub API (PATCH)."""
     path = Path(file_path)
     clean_id = gist_id.strip()
     if not path.is_file():
@@ -102,11 +116,22 @@ def sync_file_to_gist(
             error_message=f"Ошибка чтения файла: {e}",
         )
 
-    payload: dict[str, Any] = {
-        "files": {
-            target_filename: {"content": content}
-        }
+    files_dict: dict[str, dict[str, str]] = {
+        target_filename: {"content": content},
     }
+    alive_filename = ""
+    if alive_file_path is not None:
+        alive_p = Path(alive_file_path)
+        if alive_p.is_file():
+            try:
+                alive_content = alive_p.read_text(encoding="utf-8")
+                if alive_content.strip():
+                    alive_filename = alive_p.name
+                    files_dict[alive_filename] = {"content": alive_content}
+            except OSError:
+                pass
+
+    payload: dict[str, Any] = {"files": files_dict}
     if description:
         payload["description"] = description
 
@@ -130,7 +155,15 @@ def sync_file_to_gist(
             if not owner:
                 owner = "gist"
             raw_url = f"{GITHUB_RAW_BASE}/{owner}/{clean_id}/raw/{target_filename}"
-            return GistSyncResult(success=True, gist_id=clean_id, raw_url=raw_url)
+            alive_raw_url = (
+                f"{GITHUB_RAW_BASE}/{owner}/{clean_id}/raw/{alive_filename}" if alive_filename else ""
+            )
+            return GistSyncResult(
+                success=True,
+                gist_id=clean_id,
+                raw_url=raw_url,
+                alive_raw_url=alive_raw_url,
+            )
     except urllib.error.HTTPError as e:
         body = (e.read() or b"").decode("utf-8", "replace")
         return GistSyncResult(

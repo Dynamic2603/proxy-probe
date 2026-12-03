@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 from proxy_probe.cache import ResultCache
+
+if TYPE_CHECKING:
+    from pathlib import Path
 from proxy_probe.models import RESULT_BLOCK, RESULT_DEAD, RESULT_OK, Server
 
 
@@ -462,5 +465,32 @@ def test_result_cache_drops_legacy_zapret_and_insecure_entries_on_load(tmp_path:
 
     loaded = ResultCache.from_file(path=cache_file)
     assert list(loaded.entries.keys()) == ["direct_ok"]
+
+
+def test_prune_expired_dead(tmp_path: Path) -> None:
+    from proxy_probe.models import STATE_ACTIVE, STATE_DEAD, STATE_DEGRADED
+
+    cache = ResultCache(path=tmp_path / "results.json", ttl_map={RESULT_OK: 3600, RESULT_DEAD: 1800})
+    now = _dt.datetime(2026, 12, 1, 12, 0, 0)
+    expired_ts = (now - _dt.timedelta(seconds=2000)).isoformat(timespec="seconds")
+    fresh_ts = (now - _dt.timedelta(seconds=300)).isoformat(timespec="seconds")
+
+    cache.entries = {
+        "expired_final_dead": {"checked": expired_ts, "result": RESULT_DEAD, "state": STATE_DEAD},
+        "fresh_dead": {"checked": fresh_ts, "result": RESULT_DEAD, "state": STATE_DEAD},
+        "expired_degraded": {"checked": expired_ts, "result": RESULT_DEAD, "state": STATE_DEGRADED, "ok_count": 2},
+        "expired_ok": {"checked": expired_ts, "result": RESULT_OK, "state": STATE_ACTIVE},
+        "expired_block": {"checked": expired_ts, "result": RESULT_BLOCK, "state": STATE_DEAD},
+    }
+
+    removed = cache.prune_expired_dead(now=now)
+    assert removed == 1
+    assert "expired_final_dead" not in cache.entries
+    assert {"fresh_dead", "expired_degraded", "expired_ok", "expired_block"} == set(cache.entries.keys())
+
+    cache_forever = ResultCache(path=tmp_path / "forever.json", ttl_map={RESULT_DEAD: 0})
+    cache_forever.entries = {"old_dead": {"checked": expired_ts, "result": RESULT_DEAD, "state": STATE_DEAD}}
+    assert cache_forever.prune_expired_dead(now=now) == 0
+    assert "old_dead" in cache_forever.entries
 
 

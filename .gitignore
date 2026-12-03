@@ -26,21 +26,32 @@ htmlcov/
 bin/
 .bin/
 
+# Local WireGuard / AmneziaWG configs (contain private keys)
+conf/*.conf
+
 # Runtime reports and probe output
 report.md
 proxy-alive.txt
 proxy-ok.txt
+proxy-alive-*.txt
+proxy-alive-*.txt.bak
+proxy-ok-*.txt
+proxy-ok-*.txt.bak
+warp-awg.txt
 results.json
+.pxp.lock
 *-report.md
 *-verify.md
 *-ok.txt
 agy-report.md
 agy-ok.txt
+wfpstate.xml
 
 # Environment configurations and secrets
 .env
 .env.*
 !.env.example
+subscriptions.json
 .keys/
 *.key
 id_*
@@ -57,5 +68,5 @@ Thumbs.db
 desktop.ini
 *.lnk
 
-# Repomix (контекст для LLM)
-repomix-output.md
+# Контекст для LLM
+context-output.md

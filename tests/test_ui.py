@@ -168,3 +168,84 @@ def test_build_summary_panel_cached_header() -> None:
     assert "проверено:" in panel_text
     assert "1 за" in panel_text
     assert "из кэша:" in panel_text
+
+
+def test_build_summary_panel_split_export(tmp_path: Path) -> None:
+    from proxy_probe.reporter import ExportCounts, SplitExportResult
+
+    s = Server(1, "G1", "S1", "sing-box", "1.1.1.1", 443, {}, "fresh", result=RESULT_OK)
+    split = SplitExportResult(
+        ok_direct=ExportCounts(2, 1),
+        ok_chain=ExportCounts(1, 0),
+        alive_direct=ExportCounts(4, 1),
+        alive_chain=ExportCounts(3, 0),
+    )
+    panel = build_summary_panel(
+        servers=[s],
+        cached_counts={},
+        report_path=tmp_path / "report.md",
+        import_path=tmp_path / "proxy-ok-direct.txt",
+        nb=3,
+        nx=1,
+        elapsed_s=3.0,
+        split_export=split,
+        out_dir=tmp_path,
+    )
+    panel_text = str(panel.renderable)
+    assert "Живые (direct / chain):" in panel_text
+    assert "proxy-alive-direct.txt (5)" in panel_text
+    assert "proxy-alive-chain.txt (3)" in panel_text
+    assert "proxy-ok-direct.txt (3)" in panel_text
+    assert "proxy-ok-chain.txt (1)" in panel_text
+
+
+def test_select_groups_interactive_respects_default_selected(monkeypatch) -> None:
+    from InquirerPy import inquirer
+
+    from proxy_probe.models import ThroneGroup
+    from proxy_probe.ui import select_groups_interactive
+
+    class _FakePrompt:
+        def __init__(self, choices) -> None:
+            self._choices = choices
+
+        def execute(self):
+            return [c.value for c in self._choices if c.enabled]
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr(inquirer, "checkbox", lambda **kwargs: _FakePrompt(kwargs["choices"]))
+
+    groups = [
+        ThroneGroup(id=1, name="G1", url=""),
+        ThroneGroup(id=2, name="G2", url=""),
+    ]
+    res = select_groups_interactive(groups, {1: 10, 2: 5}, default_selected={2})
+    assert res == {2}
+
+
+def test_prompt_probe_options_interactive_custom_and_off(monkeypatch) -> None:
+    from InquirerPy import inquirer
+
+    from proxy_probe.ui import prompt_probe_options_interactive
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+
+    select_answers = iter(["dead", ("suggested", "100.64.0.10:1080"), True, "ttl", ("off", None)])
+
+    class _FakeSelect:
+        def execute(self):
+            return next(select_answers)
+
+    monkeypatch.setattr(inquirer, "select", lambda **_kwargs: _FakeSelect())
+    opts = prompt_probe_options_interactive(suggested_proxies=[("100.64.0.10:1080", "local-socks (100.64.0.10:1080) [user]")])
+    assert opts is not None
+    assert opts.refresh_mode == "dead"
+    assert opts.chain_enabled is True
+    assert opts.chain_proxy == "100.64.0.10:1080"
+    assert opts.chain_tcp_dead is True
+
+    opts2 = prompt_probe_options_interactive()
+    assert opts2 is not None
+    assert opts2.chain_enabled is False
+    assert opts2.chain_proxy is None
+    assert opts2.chain_tcp_dead is False

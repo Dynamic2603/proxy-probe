@@ -75,19 +75,23 @@ def fetch_subscriptions_batch(
     return results
 
 
+_SOURCE_PRIORITY: dict[str, int] = {"fresh": 3, "db": 2, "cache": 1}
+
+
 def dedupe_servers(items: list[Server]) -> list[Server]:
     """Дедуплицирует серверы по их канонической конфигурации (SSOT).
 
-    Свежие записи из онлайн-подписок (source: fresh) замещают
-    устаревшие копии из локальной БД (source: db).
+    Приоритет источников: fresh (онлайн/конфиг) > db (БД Throne) > cache (накопительный пул).
     """
     seen: dict[str, Server] = {}
     for it in items:
         key = it.config_identity
         if key in seen:
             cur = seen[key]
-            if (cur.source == "db" and it.source == "fresh") or (
-                cur.name == cur.host_port and it.name != it.host_port
+            cur_prio = _SOURCE_PRIORITY.get(cur.source, 0)
+            new_prio = _SOURCE_PRIORITY.get(it.source, 0)
+            if new_prio > cur_prio or (
+                new_prio == cur_prio and cur.name == cur.host_port and it.name != it.host_port
             ):
                 seen[key] = it
             continue
@@ -113,6 +117,7 @@ def gather_sources(
     no_fetch: bool,
     prefetched: dict[str, bytes] | None = None,
     fetch_workers: int = 8,
+    extra_group_servers: dict[int, list[Server]] | None = None,
 ) -> GatheredSources:
     warnings: list[str] = []
     all_items: list[Server] = []
@@ -134,10 +139,13 @@ def gather_sources(
             continue
         gname = g.name or f"Group {gid}"
 
-        try:
-            db_items = read_profiles_for_group(gid, gname)
-        except (OSError, SystemExit):
-            db_items = []
+        if extra_group_servers is not None and gid in extra_group_servers:
+            db_items = list(extra_group_servers[gid])
+        else:
+            try:
+                db_items = read_profiles_for_group(gid, gname)
+            except (OSError, SystemExit):
+                db_items = []
 
         online_items: list[Server] = []
         url = g.url
@@ -184,5 +192,10 @@ def gather_sources(
     return GatheredSources(servers=all_items, warnings=warnings)
 
 
-def interactive_select(groups: list[ThroneGroup], counts: dict[int, int]) -> set[int]:
-    return select_groups_interactive(groups, counts)
+def interactive_select(
+    groups: list[ThroneGroup],
+    counts: dict[int, int],
+    *,
+    default_selected: set[int] | None = None,
+) -> set[int]:
+    return select_groups_interactive(groups, counts, default_selected=default_selected)

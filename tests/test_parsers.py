@@ -46,7 +46,7 @@ def test_link_to_outbound_hysteria2() -> None:
     assert obj["type"] == "hysteria2"
     assert obj["server"] == "example.com"
     assert obj["server_port"] == 8443
-    assert obj["password"] == "pass123"
+    assert obj["password"] == "pass123"  # pragma: allowlist secret
     assert obj["tls"]["server_name"] == "sni.com"
 
 
@@ -106,7 +106,7 @@ def test_parse_shadowsocks_formats() -> None:
     assert eng == "sing-box"
     assert obj["type"] == "shadowsocks"
     assert obj["method"] == "aes-128-gcm"
-    assert obj["password"] == "pass123"
+    assert obj["password"] == "pass123"  # pragma: allowlist secret
     assert obj["server"] == "1.2.3.4"
     assert obj["server_port"] == 8388
 
@@ -116,7 +116,7 @@ def test_parse_shadowsocks_formats() -> None:
     eng, obj = res2.engine, res2.outbound
     assert eng == "sing-box"
     assert obj["method"] == "aes-128-gcm"
-    assert obj["password"] == "pass123"
+    assert obj["password"] == "pass123"  # pragma: allowlist secret
 
     # 4. Legacy format: ss://BASE64(method:password@host:port)#tag
     link_legacy = "ss://YmYtY2ZiOnRlc3RAMTkyLjE2OC4xMDAuMTo4ODg4#SS-Legacy"
@@ -125,7 +125,7 @@ def test_parse_shadowsocks_formats() -> None:
     assert eng == "sing-box"
     assert obj["type"] == "shadowsocks"
     assert obj["method"] == "bf-cfb"
-    assert obj["password"] == "test"
+    assert obj["password"] == "test"  # pragma: allowlist secret
     assert obj["server"] == "192.168.100.1"
     assert obj["server_port"] == 8888
 
@@ -217,19 +217,17 @@ def test_parse_uri_ipv6_variants() -> None:
 
 
 def test_parse_subscription_mixed_corrupt_and_valid() -> None:
-    text = "\n".join(
-        [
-            "trojan://[invalid#Broken1",
-            "vless://???#Broken2",
-            "trojan://p[ass]word@example.com:443?sni=example.com#ValidTrojan",
-            "not-a-valid-url-at-all",
-            "vless://uuid-1@1.2.3.4:443?security=reality&pbk=key#ValidVless",
-        ]
+    text = (
+        "trojan://[invalid#Broken1\n"
+        "vless://???#Broken2\n"
+        "trojan://p[ass]word@example.com:443?sni=example.com#ValidTrojan\n"
+        "not-a-valid-url-at-all\n"
+        "vless://uuid-1@1.2.3.4:443?security=reality&pbk=key#ValidVless"
     )
     res = parse_subscription(text.encode("utf-8"))
     assert len(res) == 2
     first_entry, second_entry = res
     assert first_entry.outbound["tag"] == "ValidTrojan"
-    assert first_entry.outbound["password"] == "p[ass]word"
+    assert first_entry.outbound["password"] == "p[ass]word"  # pragma: allowlist secret
     assert second_entry.outbound["tag"] == "ValidVless"
     assert second_entry.outbound["server"] == "1.2.3.4"

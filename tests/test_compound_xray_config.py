@@ -40,7 +40,7 @@ def test_extract_host_port_servers() -> None:
                 {
                     "address": "ss.example.org",
                     "port": 8388,
-                    "password": "test-password",
+                    "password": "test-password",  # pragma: allowlist secret
                 }
             ]
         },

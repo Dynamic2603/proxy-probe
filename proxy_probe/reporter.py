@@ -5,13 +5,19 @@ import datetime as _dt
 import json
 import shutil
 from collections import Counter
-from collections.abc import Iterable
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from pathlib import Path
 
 from .cache import ResultCache, _has_real_security_fields, server_from_cache_entry
 from .models import (
+    ALIVE_CHAIN_FILENAME,
+    ALIVE_DIRECT_FILENAME,
+    OK_CHAIN_FILENAME,
+    OK_DIRECT_FILENAME,
     RESULT_OK,
     STATE_DEGRADED,
     EngineType,
@@ -32,6 +38,28 @@ class ExportCounts:
     @property
     def total(self) -> int:
         return self.singbox + self.xray
+
+
+@dataclass(frozen=True, slots=True)
+class SplitExportResult:
+    ok_direct: ExportCounts
+    ok_chain: ExportCounts
+    alive_direct: ExportCounts
+    alive_chain: ExportCounts
+
+    @property
+    def ok_total(self) -> ExportCounts:
+        return ExportCounts(
+            singbox=self.ok_direct.singbox + self.ok_chain.singbox,
+            xray=self.ok_direct.xray + self.ok_chain.xray,
+        )
+
+    @property
+    def alive_total(self) -> ExportCounts:
+        return ExportCounts(
+            singbox=self.alive_direct.singbox + self.alive_chain.singbox,
+            xray=self.alive_direct.xray + self.alive_chain.xray,
+        )
 
 
 def write_report(
@@ -83,8 +111,7 @@ def write_report(
         lines.append("- Итог: " + ", ".join(f"{k} = {v}" for k, v in counts.most_common()))
     if warnings:
         lines.append("\n## Предупреждения\n")
-        for w in warnings:
-            lines.append(f"- {w}")
+        lines.extend(f"- {w}" for w in warnings)
     lines.append("\n## Методика предупреждений\n")
     lines.append(
         "- Тестовый трафик идёт через живой туннель Throne (двойной хоп через активный сервер) — возможны\n"
@@ -157,23 +184,13 @@ def deduplicate_by_endpoint(
     return list(best_by_endpoint.values())
 
 
-def write_import_file(
+def _collect_export_candidates(
     cache: ResultCache | None,
-    path: Path,
-    fallback_servers: list[Server] | None = None,
+    fallback_servers: list[Server] | None,
     *,
-    alive_only: bool = False,
-) -> ExportCounts:
-    sb: list[dict[str, Any]] = []
-    xr: list[dict[str, Any]] = []
-
-    def _prepare_obj(srv: Server) -> dict[str, Any]:
-        obj = copy.deepcopy(srv.import_obj)
-        obj["tag"] = srv.formatted_tag
-        return obj
-
+    alive_only: bool,
+) -> list[Server]:
     candidates: list[Server] = []
-
     if fallback_servers:
         for s in fallback_servers:
             allowed = s.is_alive_exportable if alive_only else s.is_exportable
@@ -195,12 +212,16 @@ def write_import_file(
             cached_srv = server_from_cache_entry(entry)
             if cached_srv is not None:
                 candidates.append(cached_srv)
+    return candidates
 
-    exported_servers = deduplicate_by_endpoint(candidates, alive_only=alive_only)
-    exported_servers.sort(key=lambda s: s.export_rank, reverse=True)
+
+def _write_single_import_file(exported_servers: list[Server], path: Path) -> ExportCounts:
+    sb: list[dict[str, Any]] = []
+    xr: list[dict[str, Any]] = []
 
     for s in exported_servers:
-        prepared = _prepare_obj(s)
+        prepared = copy.deepcopy(s.import_obj)
+        prepared["tag"] = s.formatted_tag
         is_xray = bool(s.engine == EngineType.XRAY or (not s.engine and s.import_obj.get("protocol")))
         prepared.pop("detour", None)
         if (
@@ -223,10 +244,62 @@ def write_import_file(
 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(".tmp")
-    with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+    with tmp_path.open("w", encoding="utf-8", newline="\n") as f:
         if sb:
             f.write(json.dumps(sb, ensure_ascii=False) + "\n")
         if xr:
             f.write(json.dumps(xr, ensure_ascii=False) + "\n")
+        if not sb and not xr:
+            f.write("[]\n")
     tmp_path.replace(path)
     return ExportCounts(singbox=len(sb), xray=len(xr))
+
+
+def write_import_file(
+    cache: ResultCache | None,
+    path: Path,
+    fallback_servers: list[Server] | None = None,
+    *,
+    alive_only: bool = False,
+    via_chain: bool | None = None,
+) -> ExportCounts:
+    candidates = _collect_export_candidates(cache, fallback_servers, alive_only=alive_only)
+    exported_servers = deduplicate_by_endpoint(candidates, alive_only=alive_only)
+    exported_servers.sort(key=lambda s: s.export_rank, reverse=True)
+    if via_chain is not None:
+        exported_servers = [s for s in exported_servers if s.via_chain == via_chain]
+    return _write_single_import_file(exported_servers, path)
+
+
+def write_split_import_files(
+    cache: ResultCache | None,
+    out_dir: Path,
+    fallback_servers: list[Server] | None = None,
+) -> SplitExportResult:
+    """Экспортирует 4 раздельных файла подписок: прямые и цепочечные для AGY-OK и ALIVE."""
+    ok_candidates = _collect_export_candidates(cache, fallback_servers, alive_only=False)
+    ok_deduped = deduplicate_by_endpoint(ok_candidates, alive_only=False)
+    ok_deduped.sort(key=lambda s: s.export_rank, reverse=True)
+
+    alive_candidates = _collect_export_candidates(cache, fallback_servers, alive_only=True)
+    alive_deduped = deduplicate_by_endpoint(alive_candidates, alive_only=True)
+    alive_deduped.sort(key=lambda s: s.export_rank, reverse=True)
+
+    return SplitExportResult(
+        ok_direct=_write_single_import_file(
+            [s for s in ok_deduped if not s.via_chain],
+            out_dir / OK_DIRECT_FILENAME,
+        ),
+        ok_chain=_write_single_import_file(
+            [s for s in ok_deduped if s.via_chain],
+            out_dir / OK_CHAIN_FILENAME,
+        ),
+        alive_direct=_write_single_import_file(
+            [s for s in alive_deduped if not s.via_chain],
+            out_dir / ALIVE_DIRECT_FILENAME,
+        ),
+        alive_chain=_write_single_import_file(
+            [s for s in alive_deduped if s.via_chain],
+            out_dir / ALIVE_CHAIN_FILENAME,
+        ),
+    )

@@ -246,3 +246,18 @@ def read_profiles_for_group(gid: int, group_name: str = "", throne_dir: Path | N
             )
         )
     return out
+
+
+def read_all_db_servers(throne_dir: Path | None = None) -> list[Server]:
+    """Считывает серверы из всех активных групп БД Throne без обращения к сети."""
+    servers: list[Server] = []
+    try:
+        groups = read_groups(throne_dir)
+    except (OSError, SystemExit):
+        return []
+    for g in groups:
+        try:
+            servers.extend(read_profiles_for_group(g.id, g.name, throne_dir=throne_dir))
+        except (OSError, SystemExit):
+            continue
+    return servers

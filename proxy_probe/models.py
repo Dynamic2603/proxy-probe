@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import json
 import re
 from enum import StrEnum
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 class ProbeResult(StrEnum):
@@ -33,6 +36,18 @@ class EngineType(StrEnum):
     XRAY = "xray"
 
 
+class Stage2Mode(StrEnum):
+    AGY = "agy"
+    TOKENLESS = "tokenless"
+
+
+class GeminiGeoStatus(StrEnum):
+    ALLOWED = "allowed"
+    BLOCKED = "blocked"
+    CAPTCHA = "captcha"
+    INDETERMINATE = "indeterminate"
+
+
 RESULT_OK: str = ProbeResult.OK
 RESULT_ALIVE: str = ProbeResult.ALIVE
 RESULT_BLOCK: str = ProbeResult.BLOCK
@@ -40,7 +55,30 @@ RESULT_DEAD: str = ProbeResult.DEAD
 RESULT_UNKNOWN: str = ProbeResult.UNKNOWN
 
 LIVENESS_URL = "http://www.gstatic.com/generate_204"
-GEO_PRECHECK_URL = "https://aistudio.google.com"
+# Опора на https://github.com/DanielLavrushin/tspu-docs (коммит 964e6c4ad99dae10b7696e0c2a76fe94429d44e0,
+# обзор 2026-11-18): обрыв TCP на зарубежных хостингах ТСПУ срабатывает на ~16-33 КБ (~25 пакетов).
+# Порог 64 КБ (Accept-Encoding: identity) отсеивает такие туннели на Stage 1 до запуска agy.
+PAYLOAD_CHECK_URLS: tuple[str, ...] = (
+    "https://ajax.googleapis.com/ajax/libs/jquery/3.7.1/jquery.min.js",
+    "https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.min.js",
+)
+PAYLOAD_CHECK_MIN_BYTES: int = 65536
+GEMINI_APP_URL = "https://gemini.google.com/app?hl=en"
+BANNED_GEMINI_ALPHA3: frozenset[str] = frozenset({
+    "RUS",
+    "BLR",
+    "CHN",
+    "HKG",
+    "MAC",
+    "IRN",
+    "PRK",
+    "SYR",
+    "CUB",
+})
+OK_DIRECT_FILENAME = "proxy-ok-direct.txt"
+OK_CHAIN_FILENAME = "proxy-ok-chain.txt"
+ALIVE_DIRECT_FILENAME = "proxy-alive-direct.txt"
+ALIVE_CHAIN_FILENAME = "proxy-alive-chain.txt"
 WEB_CHECK_URL = "https://gemini.google.com"
 WEB_STATUS_OK: str = WebStatus.OK
 WEB_STATUS_CAPTCHA: str = WebStatus.CAPTCHA
@@ -81,7 +119,7 @@ def format_score_display(score: int, state: str = STATE_ACTIVE) -> str:
 DEFAULT_TTLS = {
     RESULT_OK: 3 * 86400,
     RESULT_ALIVE: 3 * 86400,
-    RESULT_BLOCK: 7 * 86400,
+    RESULT_BLOCK: 3 * 86400,
     RESULT_DEAD: 86400,
 }
 RESULT_PRIORITIES = {
@@ -193,6 +231,38 @@ def normalize_org_name(org: str) -> str:
     return " ".join(raw.split()) if raw else ""
 
 
+def _short_hash(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+
+
+def _wireguard_cred_parts(obj: dict[str, Any]) -> list[str]:
+    """Формирует несекретные компоненты идентичности WireGuard / AmneziaWG (SSOT)."""
+    parts: list[str] = []
+    if pk := str(obj.get("private_key") or "").strip():
+        parts.append(f"wgpk={_short_hash(pk)}")
+    if isinstance(addrs := obj.get("address"), list) and addrs:
+        norm_addrs = ",".join(sorted(str(x).strip() for x in addrs if str(x).strip()))
+        if norm_addrs:
+            parts.append(f"wgaddr={norm_addrs}")
+    if isinstance(peers := obj.get("peers"), list) and peers:
+        peer_sigs: list[str] = []
+        for peer in peers:
+            if not isinstance(peer, dict):
+                continue
+            p_addr = str(peer.get("address") or "").strip()
+            p_port = str(peer.get("port") or "").strip()
+            p_pub = str(peer.get("public_key") or "").strip()
+            p_psk = str(peer.get("pre_shared_key") or "").strip()
+            p_res = peer.get("reserved")
+            peer_sigs.append(f"{p_addr}:{p_port}:{p_pub}:{p_psk}:{p_res or ''}")
+        if peer_sigs:
+            parts.append(f"wgpeers={_short_hash('|'.join(sorted(peer_sigs)))}")
+    if isinstance(awg := obj.get("amnezia_wg"), dict) and awg:
+        canonical_awg = json.dumps(awg, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        parts.append(f"awg={_short_hash(canonical_awg)}")
+    return parts
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class ConfigParts:
     proto: str
@@ -283,12 +353,23 @@ class HttpTunnelResponse:
     status_code: int
     body: str = ""
     headers: dict[str, str] = dataclasses.field(default_factory=dict)
+    final_url: str = ""
+    error: str = ""
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class PayloadCheckResult:
+    ok: bool
+    bytes_read: int = 0
+    detail: str = ""
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class GeoCheckResult:
     blocked: bool
     reason: str = ""
+    status: GeminiGeoStatus = GeminiGeoStatus.INDETERMINATE
+    region: str = ""
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -312,9 +393,10 @@ class AgyHealthStatus:
 @dataclasses.dataclass(frozen=True, slots=True)
 class ProbeTimeouts:
     start: float = 12.0
-    preflight: float = 2.5
-    geo_precheck: float = 2.5
-    probe: float = 35.0
+    preflight: float = 5.0
+    payload: float = 8.0
+    geo_precheck: float = 8.0
+    probe: float = 60.0
     geo: float = 8.0
     web_check: float = 3.5
 
@@ -587,6 +669,8 @@ class Server:
             cred_parts.append(f"pwd={pwd}")
         if method := (obj.get("method") or s.get("method") or user_obj.get("method")):
             cred_parts.append(f"method={method}")
+        if proto == "wireguard":
+            cred_parts.extend(_wireguard_cred_parts(obj))
         cred = ";".join(sorted(cred_parts))
 
         raw_flow = str(obj.get("flow") or s.get("flow") or user_obj.get("flow") or "").strip()

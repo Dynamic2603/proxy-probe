@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import patch
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 from proxy_probe.models import RESULT_BLOCK, RESULT_DEAD, RESULT_OK, Server, ThroneGroup
 from proxy_probe.orchestrator import gather_sources

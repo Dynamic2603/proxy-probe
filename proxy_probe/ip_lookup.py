@@ -96,7 +96,7 @@ def _open_bytes(
 def parse_ipwho_payload(data: dict[str, Any]) -> IpGeoInfo:
     """Разбирает JSON-ответ от ipwho.is в канонический IpGeoInfo."""
     if not isinstance(data, dict):
-        raise ValueError("ipwho.is вернул некорректный JSON")
+        raise TypeError("ipwho.is вернул некорректный JSON")
     if not data.get("success", True):
         raise ValueError(str(data.get("message") or "ipwho.is returned failure"))
 
@@ -128,7 +128,7 @@ def parse_ipwho_payload(data: dict[str, Any]) -> IpGeoInfo:
 def parse_ipapi_payload(data: dict[str, Any]) -> IpGeoInfo:
     """Разбирает JSON-ответ от ipapi.co в канонический IpGeoInfo."""
     if not isinstance(data, dict):
-        raise ValueError("ipapi.co вернул некорректный JSON")
+        raise TypeError("ipapi.co вернул некорректный JSON")
     if data.get("error"):
         raise ValueError(str(data.get("reason") or data.get("message") or "ipapi.co returned error"))
 
@@ -201,14 +201,14 @@ def parse_whois_ru_html(html_text: str, ip: str) -> IpGeoInfo:
             tokens = head_part.strip().split()
             if tokens:
                 first_tok, *_ = tokens
-                token = first_tok.upper()
+                code_tok = first_tok.upper()
             else:
-                token = ""
-            if len(token) == 2 and token.isalpha():
-                if token != "ZZ" and not country_code:
-                    country_code = token
+                code_tok = ""
+            if len(code_tok) == 2 and code_tok.isalpha():
+                if code_tok != "ZZ" and not country_code:
+                    country_code = code_tok
                 elif not fallback_country:
-                    fallback_country = token
+                    fallback_country = code_tok
         elif key == "city" and not city:
             city = val
         elif key in ("org-name", "orgname") and not org_name:
@@ -358,12 +358,15 @@ def lookup_ip_info(
     for name, provider in IP_LOOKUP_PROVIDERS:
         try:
             info = provider(ip, timeout, opener, user_agent)
-            if require_isp:
-                if not (info.asn or info.isp or info.org):
-                    raise ValueError(f"{name} не вернул данных ASN/ISP")
-            elif not (info.ip or info.country_code or info.country_name):
-                raise ValueError(f"{name} не вернул гео-данных")
-            return info
-        except (OSError, urllib.error.URLError, ValueError, json.JSONDecodeError) as exc:
+        except (OSError, urllib.error.URLError, ValueError, TypeError, json.JSONDecodeError) as exc:
             errors.append(f"{name}: {exc}")
+            continue
+        if require_isp:
+            if not (info.asn or info.isp or info.org):
+                errors.append(f"{name}: {name} не вернул данных ASN/ISP")
+                continue
+        elif not (info.ip or info.country_code or info.country_name):
+            errors.append(f"{name}: {name} не вернул гео-данных")
+            continue
+        return info
     raise IpLookupError("; ".join(errors) or "Все сервисы определения IP недоступны")

@@ -21,6 +21,7 @@ classifiers = [
     "Topic :: Internet :: Proxy Servers",
 ]
 dependencies = [
+    "curl-cffi>=0.17.0",
     "inquirerpy>=0.3.4",
     "python-dotenv>=1.2.4",
     "rich>=15.0.0",
@@ -45,8 +46,65 @@ line-length = 120
 target-version = "py311"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
-ignore = ["RUF001", "RUF002", "RUF003", "SIM115"]
+select = ["ALL"]
+ignore = [
+    # Конфликты правил и форматтера
+    "D203",    # incorrect-blank-line-before-class: конфликтует с D211
+    "D213",    # multi-line-summary-second-line: конфликтует с D212
+    "COM812",  # missing-trailing-comma: конфликтует с ruff format
+    "CPY001",  # missing-copyright-notice: лицензия хранится в корневом LICENSE без шапок в каждом файле
+    # Русскоязычные строки UI, docstrings и комментарии
+    "RUF001",  # ambiguous-unicode-character-string: кириллица в строках CLI/TUI
+    "RUF002",  # ambiguous-unicode-character-docstring: кириллица в docstrings
+    "RUF003",  # ambiguous-unicode-character-comment: кириллица в комментариях
+    # Обязательность docstrings (форматные правила D2xx-D4xx для написанных docstrings остаются активны)
+    "D100",    # undocumented-public-module: не требуем docstring для каждого модуля
+    "D101",    # undocumented-public-class: модели и датаклассы самодокументируемы
+    "D102",    # undocumented-public-method: не требуем docstring для коротких методов
+    "D103",    # undocumented-public-function: не требуем docstring для вспомогательных функций
+    "D104",    # undocumented-public-package: __init__.py содержит только реэкспорт
+    "D105",    # undocumented-magic-method: стандартные магические методы самоочевидны
+    "D107",    # undocumented-public-init: параметры конструктора заданы типами и описанием класса
+    # Исключения, пороги сложности и устоявшиеся сигнатуры CLI-пакета
+    "EM101",   # raw-string-in-exception: литералы в исключениях допустимы для CLI-утилиты
+    "EM102",   # f-string-in-exception: f-строки в исключениях допустимы для CLI-утилиты
+    "TRY003",  # raise-vanilla-args: избыточно выделять отдельный подкласс на каждое сообщение CLI
+    "PLR2004", # magic-value-comparison: HTTP-коды, порты, таймауты и пороги скоринга
+    "PLR0911", # too-many-return-statements: устоявшиеся парсеры и классификаторы
+    "PLR0912", # too-many-branches: устоявшиеся парсеры и оркестраторы
+    "PLR0913", # too-many-arguments: устоявшиеся публичные сигнатуры CLI/prober
+    "PLR0915", # too-many-statements: устоявшиеся оркестраторы cli.py/prober.py
+    "PLR0917", # too-many-positional-arguments: устоявшиеся сигнатуры внутри пакета
+    "C901",    # complex-structure: устоявшиеся оркестраторы и парсеры
+    "FBT001",  # boolean-type-hint-positional-argument: устоявшиеся булевы флаги (is_xray, force, awg)
+    "FBT002",  # boolean-default-value-positional-argument: устоявшиеся булевы флаги по умолчанию
+    "FBT003",  # boolean-positional-value-in-call: устоявшиеся вызовы с булевыми флагами внутри пакета
+    # Специфика сетевого и процессного профиля proxy-probe
+    "S310",    # suspicious-url-open-usage: штатное чтение подписок, гео-API и Gist через urllib
+    "S603",    # subprocess-without-shell-equals-true: штатный запуск бинарников sing-box/xray/agy/gh
+    "S311",    # suspicious-non-cryptographic-random-usage: некриптографическая рандомизация заголовков/портов WARP
+    "ANN401",  # any-type: произвольные JSON-словари конфигов Xray/sing-box
+    "BLE001",  # blind-except: изоляция сбоев на границах сетевых и фоновых воркеров
+    "S110",    # try-except-pass: изоляция некритичных ошибок ввода-вывода и очистки процессов
+    "SIM115",  # open-file-with-context-handler: унаследованное исключение проекта
+    "PLW0603", # global-statement: модульные синглтоны счётчика портов и снимка БД Throne
+    "PLC0415", # import-outside-top-level: ленивый импорт тяжёлого InquirerPy и разрыв циклов
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+    "S101",    # assert: штатный механизм проверок pytest
+    "INP001",  # implicit-namespace-package: каталог tests не является пакетом с __init__.py
+    "SLF001",  # private-member-access: тесты проверяют мемоизацию и внутренние поля
+    "ARG001",  # unused-function-argument: сигнатуры моков и monkeypatch-стабов
+    "ARG005",  # unused-lambda-argument: короткие lambda-заглушки monkeypatch
+    "ANN001",  # missing-type-function-argument: фикстуры monkeypatch и локальные стабы
+    "ANN202",  # missing-return-type-private-function: вспомогательные фейки в тестах
+    "S105",    # hardcoded-password-string: синтетические тестовые ключи и токены
+    "S106",    # hardcoded-password-func-arg: синтетические тестовые аргументы токенов/паролей
+    "PT018",   # pytest-composite-assertion: устоявшиеся составные проверки пар полей
+    "DTZ001",  # call-datetime-without-tzinfo: наивные фиктивные даты в test_cache.py
+]
 
 [tool.vulture]
 exclude = [".venv"]

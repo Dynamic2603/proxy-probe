@@ -6,9 +6,12 @@ import shutil
 import subprocess
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 GITHUB_API_BASE = "https://api.github.com"
 GITHUB_RAW_BASE = "https://gist.githubusercontent.com"
@@ -18,21 +21,15 @@ GITHUB_RAW_BASE = "https://gist.githubusercontent.com"
 class GistSyncResult:
     success: bool
     gist_id: str
-    raw_url: str = ""
-    alive_raw_url: str = ""
+    raw_urls: dict[str, str] = field(default_factory=dict)
     error_message: str = ""
 
-    @property
-    def masked_raw_url(self) -> str:
-        if not self.raw_url or not self.gist_id:
-            return self.raw_url
-        return self.raw_url.replace(self.gist_id, mask_gist_id(self.gist_id))
-
-    @property
-    def masked_alive_raw_url(self) -> str:
-        if not self.alive_raw_url or not self.gist_id:
-            return self.alive_raw_url
-        return self.alive_raw_url.replace(self.gist_id, mask_gist_id(self.gist_id))
+    def masked_urls(self) -> dict[str, str]:
+        """Возвращает словарь URL загруженных файлов с замаскированным ID гиста."""
+        if not self.gist_id:
+            return dict(self.raw_urls)
+        masked = mask_gist_id(self.gist_id)
+        return {name: url.replace(self.gist_id, masked) for name, url in self.raw_urls.items()}
 
 
 def resolve_gist_id(cli_arg: str | None = None) -> str | None:
@@ -63,10 +60,10 @@ def get_github_token() -> str | None:
         if tok and tok.strip():
             return tok.strip()
 
-    if shutil.which("gh"):
+    if gh_bin := shutil.which("gh"):
         try:
             res = subprocess.run(
-                ["gh", "auth", "token"],
+                [gh_bin, "auth", "token"],
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -79,23 +76,23 @@ def get_github_token() -> str | None:
     return None
 
 
-def sync_file_to_gist(
-    file_path: Path | str,
+def sync_files_to_gist(
+    file_paths: Sequence[Path | str],
     gist_id: str,
+    *,
     token: str | None = None,
-    filename: str | None = None,
     description: str | None = None,
     timeout: float = 15.0,
-    alive_file_path: Path | str | None = None,
+    remove_filenames: Sequence[str] = (),
 ) -> GistSyncResult:
-    """Отправляет proxy-ok.txt (и опционально proxy-alive.txt) в Secret Gist через GitHub API (PATCH)."""
-    path = Path(file_path)
+    """Отправляет набор файлов подписок в Secret Gist единым PATCH-запросом."""
     clean_id = gist_id.strip()
-    if not path.is_file():
+    masked = mask_gist_id(clean_id)
+    if not file_paths:
         return GistSyncResult(
             success=False,
             gist_id=clean_id,
-            error_message=f"Файл не найден: {path}",
+            error_message="Список файлов для публикации пуст",
         )
 
     auth_token = (token or get_github_token() or "").strip()
@@ -106,30 +103,32 @@ def sync_file_to_gist(
             error_message="GitHub токен не найден (задайте GITHUB_TOKEN или авторизуйтесь через 'gh auth login')",
         )
 
-    target_filename = filename or path.name
-    try:
-        content = path.read_text(encoding="utf-8")
-    except Exception as e:
-        return GistSyncResult(
-            success=False,
-            gist_id=clean_id,
-            error_message=f"Ошибка чтения файла: {e}",
-        )
+    files_dict: dict[str, dict[str, str] | None] = {}
+    uploaded_names: list[str] = []
+    for fp in file_paths:
+        path = Path(fp)
+        if not path.is_file():
+            return GistSyncResult(
+                success=False,
+                gist_id=clean_id,
+                error_message=f"Файл не найден: {path}",
+            )
+        try:
+            content = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            return GistSyncResult(
+                success=False,
+                gist_id=clean_id,
+                error_message=f"Ошибка чтения файла {path.name}: {exc}",
+            )
+        normalized = content if content.strip() else "[]\n"
+        files_dict[path.name] = {"content": normalized}
+        uploaded_names.append(path.name)
 
-    files_dict: dict[str, dict[str, str]] = {
-        target_filename: {"content": content},
-    }
-    alive_filename = ""
-    if alive_file_path is not None:
-        alive_p = Path(alive_file_path)
-        if alive_p.is_file():
-            try:
-                alive_content = alive_p.read_text(encoding="utf-8")
-                if alive_content.strip():
-                    alive_filename = alive_p.name
-                    files_dict[alive_filename] = {"content": alive_content}
-            except OSError:
-                pass
+    for legacy_name in remove_filenames:
+        clean_legacy = legacy_name.strip()
+        if clean_legacy and clean_legacy not in files_dict:
+            files_dict[clean_legacy] = None
 
     payload: dict[str, Any] = {"files": files_dict}
     if description:
@@ -151,29 +150,28 @@ def sync_file_to_gist(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            owner = data.get("owner", {}).get("login", "")
-            if not owner:
-                owner = "gist"
-            raw_url = f"{GITHUB_RAW_BASE}/{owner}/{clean_id}/raw/{target_filename}"
-            alive_raw_url = (
-                f"{GITHUB_RAW_BASE}/{owner}/{clean_id}/raw/{alive_filename}" if alive_filename else ""
-            )
+            owner = str(data.get("owner", {}).get("login") or "gist")
+            raw_urls = {
+                fname: f"{GITHUB_RAW_BASE}/{owner}/{clean_id}/raw/{fname}"
+                for fname in uploaded_names
+            }
             return GistSyncResult(
                 success=True,
                 gist_id=clean_id,
-                raw_url=raw_url,
-                alive_raw_url=alive_raw_url,
+                raw_urls=raw_urls,
             )
-    except urllib.error.HTTPError as e:
-        body = (e.read() or b"").decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        body = (exc.read() or b"").decode("utf-8", "replace")
+        safe_body = body[:150].strip().replace(clean_id, masked) if clean_id else body[:150].strip()
         return GistSyncResult(
             success=False,
             gist_id=clean_id,
-            error_message=f"HTTP {e.code}: {body[:150].strip()}",
+            error_message=f"HTTP {exc.code}: {safe_body}",
         )
-    except Exception as e:
+    except Exception as exc:
+        err_text = str(exc).replace(clean_id, masked) if clean_id else str(exc)
         return GistSyncResult(
             success=False,
             gist_id=clean_id,
-            error_message=str(e),
+            error_message=err_text,
         )

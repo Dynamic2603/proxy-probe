@@ -11,6 +11,7 @@ from proxy_probe.models import (
     RESULT_UNKNOWN,
     AgyCliResult,
     GeoLocation,
+    PayloadCheckResult,
     Server,
     parse_quota_info,
 )
@@ -137,11 +138,13 @@ def test_run_probe_skips_agy_when_circuit_breaker_tripped() -> None:
         patch("subprocess.Popen") as mock_popen,
         patch("proxy_probe.prober.wait_port", return_value=True),
         patch("proxy_probe.prober.preflight_check", return_value=True),
+        patch("proxy_probe.prober.payload_check", return_value=PayloadCheckResult(ok=True, bytes_read=65536)),
         patch("proxy_probe.prober.fetch_geo", return_value=GeoLocation("🇩🇪 Germany", "1.2.3.4")),
         patch("proxy_probe.prober.agy_probe") as mock_agy,
     ):
         mock_proc = MagicMock()
         mock_proc.poll.return_value = None
+        mock_proc.stdout.readline.return_value = b""
         mock_popen.return_value = mock_proc
 
         res = run_probe(
@@ -170,11 +173,15 @@ def test_run_probe_trips_circuit_breaker_on_quota_error() -> None:
         patch("subprocess.Popen") as mock_popen,
         patch("proxy_probe.prober.wait_port", return_value=True),
         patch("proxy_probe.prober.preflight_check", return_value=True),
+        patch("proxy_probe.prober.payload_check", return_value=PayloadCheckResult(ok=True, bytes_read=65536)),
         patch("proxy_probe.prober.fetch_geo", return_value=GeoLocation("🇳🇱 Netherlands", "5.6.7.8")),
+        patch("proxy_probe.prober.get_default_agy_bin", return_value="dummy_agy"),
+        patch("proxy_probe.prober.detect_best_agy_model", return_value="gemini-3-flash"),
         patch("proxy_probe.prober.agy_probe", return_value=AgyCliResult(output=quota_err, returncode=1)),
     ):
         mock_proc = MagicMock()
         mock_proc.poll.return_value = None
+        mock_proc.stdout.readline.return_value = b""
         mock_popen.return_value = mock_proc
 
         res = run_probe(

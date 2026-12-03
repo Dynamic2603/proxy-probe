@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import json
 import time
-import unittest.mock as mock
-from pathlib import Path
+from typing import TYPE_CHECKING
+from unittest import mock
 
 from proxy_probe.cache import ResultCache
+
+if TYPE_CHECKING:
+    from pathlib import Path
 from proxy_probe.prober import detect_best_agy_model
 
 

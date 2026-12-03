@@ -3,7 +3,7 @@ from __future__ import annotations
 import socket
 import threading
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -162,6 +162,7 @@ def test_chain_bridge_context_manager() -> None:
         patch("subprocess.Popen") as mock_popen,
         patch("proxy_probe.chain.wait_port", return_value=True),
     ):
+        mock_popen.return_value.stdout.readline.return_value = b""
         with ChainBridge([s1], Path("sb.exe"), Path("xr.exe"), port=20999) as bridge:
             assert bridge.port == 20999
         mock_popen.return_value.terminate.assert_called_once()
@@ -170,11 +171,17 @@ def test_chain_bridge_context_manager() -> None:
 def test_run_liveness_and_agy_probe_split() -> None:
     import sys
 
-    from proxy_probe.models import GeoCheckResult, GeoLocation
+    from proxy_probe.models import GeoCheckResult, GeoLocation, PayloadCheckResult
+
+    mock_proc = MagicMock()
+    mock_proc.poll.return_value = None
+    mock_proc.stdout.readline.return_value = b""
 
     with (
+        patch("subprocess.Popen", return_value=mock_proc),
         patch("proxy_probe.prober.wait_port", return_value=True),
         patch("proxy_probe.prober.preflight_check", return_value=True),
+        patch("proxy_probe.prober.payload_check", return_value=PayloadCheckResult(ok=True, bytes_read=65536)),
         patch("proxy_probe.prober.fetch_geo", return_value=GeoLocation("🇩🇪 DE", "1.2.3.4", "DE", "Berlin", "ISP")),
     ):
         live_out = run_liveness_probe(sys.executable, False, {"type": "direct"}, 21990, chain_port=20880)
@@ -183,6 +190,7 @@ def test_run_liveness_and_agy_probe_split() -> None:
         assert live_out.country_code == "DE"
 
     with (
+        patch("subprocess.Popen", return_value=mock_proc),
         patch("proxy_probe.prober.wait_port", return_value=True),
         patch("proxy_probe.prober.geo_precheck", return_value=GeoCheckResult(blocked=False)),
         patch("proxy_probe.prober.agy_probe") as mock_agy,
@@ -196,6 +204,8 @@ def test_run_liveness_and_agy_probe_split() -> None:
             {"type": "direct"},
             21991,
             base_outcome=live_out,
+            agy_bin="dummy_agy",
+            agy_model="gemini-3-flash",
             chain_port=20880,
         )
         assert agy_out.result == RESULT_OK

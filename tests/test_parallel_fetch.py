@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import unittest.mock as mock
+from unittest import mock
 
 from proxy_probe.orchestrator import fetch_subscriptions_batch
 

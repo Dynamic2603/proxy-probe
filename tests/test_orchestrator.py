@@ -297,3 +297,26 @@ def test_dedupe_servers_identical_utls_fingerprints() -> None:
     deduped = dedupe_servers([s1, s2])
     assert len(deduped) == 1
     assert deduped[0].source == "fresh"
+
+
+def test_dedupe_servers_priority_fresh_db_cache() -> None:
+    obj = {
+        "type": "vless",
+        "server": "1.2.3.4",
+        "server_port": 443,
+        "uuid": "uuid-1234",
+        "tls": {"server_name": "example.com"},
+    }
+    s_cache = Server(1, "Pool", "from-cache", "sing-box", "1.2.3.4", 443, obj, "cache")
+    s_db = Server(2, "DB", "from-db", "sing-box", "1.2.3.4", 443, obj, "db")
+    s_fresh = Server(3, "Fresh", "from-fresh", "sing-box", "1.2.3.4", 443, obj, "fresh")
+
+    res_db = dedupe_servers([s_cache, s_db])
+    (only_db,) = res_db
+    assert only_db.source == "db"
+    assert only_db.name == "from-db"
+
+    res_fresh = dedupe_servers([s_cache, s_db, s_fresh])
+    (only_fresh,) = res_fresh
+    assert only_fresh.source == "fresh"
+    assert only_fresh.name == "from-fresh"

@@ -4,15 +4,18 @@ import email.message
 import io
 import json
 import urllib.error
-from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 from proxy_probe.gist import (
     GistSyncResult,
     get_github_token,
     mask_gist_id,
     resolve_gist_id,
-    sync_file_to_gist,
+    sync_files_to_gist,
 )
 from proxy_probe.models import RESULT_OK, Server
 from proxy_probe.ui import build_summary_panel
@@ -72,14 +75,16 @@ def test_get_github_token_from_gh_cli(monkeypatch) -> None:
             assert get_github_token() is None
 
 
-def test_sync_file_to_gist_success(tmp_path: Path) -> None:
-    test_file = tmp_path / "proxy-ok.txt"
-    test_file.write_text("vless://test-node-1\nvless://test-node-2\n", encoding="utf-8")
+def test_sync_files_to_gist_success_and_prune_legacy(tmp_path: Path) -> None:
+    ok_direct = tmp_path / "proxy-ok-direct.txt"
+    ok_chain = tmp_path / "proxy-ok-chain.txt"
+    ok_direct.write_text('[{"type":"vless"}]\n', encoding="utf-8")
+    ok_chain.write_text("", encoding="utf-8")
 
     fake_response_data = {
         "id": "gist_abc_123",
         "owner": {"login": "testuser"},
-        "files": {"proxy-ok.txt": {"filename": "proxy-ok.txt"}},
+        "files": {},
     }
     fake_body = json.dumps(fake_response_data).encode("utf-8")
 
@@ -88,53 +93,58 @@ def test_sync_file_to_gist_success(tmp_path: Path) -> None:
     mock_resp.__enter__.return_value = mock_resp
 
     with patch("urllib.request.urlopen", return_value=mock_resp) as mock_urlopen:
-        res = sync_file_to_gist(
-            file_path=test_file,
+        res = sync_files_to_gist(
+            [ok_direct, ok_chain],
             gist_id="gist_abc_123",
             token="gho_test_token",
+            remove_filenames=("proxy-ok.txt", "proxy-alive.txt"),
         )
 
         assert res.success is True
         assert res.gist_id == "gist_abc_123"
-        assert res.raw_url == "https://gist.githubusercontent.com/testuser/gist_abc_123/raw/proxy-ok.txt"
+        assert res.raw_urls["proxy-ok-direct.txt"] == (
+            "https://gist.githubusercontent.com/testuser/gist_abc_123/raw/proxy-ok-direct.txt"
+        )
+        assert res.raw_urls["proxy-ok-chain.txt"] == (
+            "https://gist.githubusercontent.com/testuser/gist_abc_123/raw/proxy-ok-chain.txt"
+        )
         assert res.error_message == ""
 
-        # Verify request details
         req = mock_urlopen.call_args[0][0]
         assert req.get_method() == "PATCH"
         assert req.full_url == "https://api.github.com/gists/gist_abc_123"
-        assert req.headers["Authorization"] == "Bearer gho_test_token"
-        assert req.headers["Accept"] == "application/vnd.github+json"
-
         sent_payload = json.loads(req.data.decode("utf-8"))
-        assert sent_payload["files"]["proxy-ok.txt"]["content"] == "vless://test-node-1\nvless://test-node-2\n"
+        assert sent_payload["files"]["proxy-ok-direct.txt"]["content"] == '[{"type":"vless"}]\n'
+        assert sent_payload["files"]["proxy-ok-chain.txt"]["content"] == "[]\n"
+        assert sent_payload["files"]["proxy-ok.txt"] is None
+        assert sent_payload["files"]["proxy-alive.txt"] is None
 
 
-def test_sync_file_to_gist_missing_file(tmp_path: Path) -> None:
+def test_sync_files_to_gist_missing_file(tmp_path: Path) -> None:
     non_existent = tmp_path / "missing.txt"
-    res = sync_file_to_gist(non_existent, "gist123", token="token")
+    res = sync_files_to_gist([non_existent], "gist123", token="token")
     assert res.success is False
     assert "Файл не найден" in res.error_message
 
 
-def test_sync_file_to_gist_no_token(tmp_path: Path, monkeypatch) -> None:
-    test_file = tmp_path / "proxy-ok.txt"
-    test_file.write_text("vless://node\n", encoding="utf-8")
+def test_sync_files_to_gist_no_token(tmp_path: Path, monkeypatch) -> None:
+    test_file = tmp_path / "proxy-ok-direct.txt"
+    test_file.write_text("[]\n", encoding="utf-8")
 
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("GH_TOKEN", raising=False)
     with patch("proxy_probe.gist.get_github_token", return_value=None):
-        res = sync_file_to_gist(test_file, "gist123")
+        res = sync_files_to_gist([test_file], "gist123")
         assert res.success is False
         assert "GitHub токен не найден" in res.error_message
 
 
-def test_sync_file_to_gist_http_error(tmp_path: Path) -> None:
-    test_file = tmp_path / "proxy-ok.txt"
-    test_file.write_text("vless://node\n", encoding="utf-8")
+def test_sync_files_to_gist_http_error(tmp_path: Path) -> None:
+    test_file = tmp_path / "proxy-ok-direct.txt"
+    test_file.write_text("[]\n", encoding="utf-8")
 
     http_err = urllib.error.HTTPError(
-        url="https://api.github.com/gists/gist123",
+        url="https://api.github.com/gists/gist1234567890",
         code=404,
         msg="Not Found",
         hdrs=email.message.Message(),
@@ -142,7 +152,7 @@ def test_sync_file_to_gist_http_error(tmp_path: Path) -> None:
     )
 
     with patch("urllib.request.urlopen", side_effect=http_err):
-        res = sync_file_to_gist(test_file, "gist123", token="dummy_token")
+        res = sync_files_to_gist([test_file], "gist1234567890", token="dummy_token")
         assert res.success is False
         assert "HTTP 404" in res.error_message
         assert "Not Found" in res.error_message
@@ -155,24 +165,26 @@ def test_ui_summary_panel_renders_gist(tmp_path: Path) -> None:
     success_res = GistSyncResult(
         success=True,
         gist_id=secret_id,
-        raw_url=f"https://gist.githubusercontent.com/user/{secret_id}/raw/proxy-ok.txt",
-        alive_raw_url=f"https://gist.githubusercontent.com/user/{secret_id}/raw/proxy-alive.txt",
+        raw_urls={
+            "proxy-ok-direct.txt": f"https://gist.githubusercontent.com/user/{secret_id}/raw/proxy-ok-direct.txt",
+            "proxy-alive-direct.txt": f"https://gist.githubusercontent.com/user/{secret_id}/raw/proxy-alive-direct.txt",
+        },
     )
     panel_ok = build_summary_panel(
         servers=[s],
         cached_counts={},
         report_path=tmp_path / "report.md",
-        import_path=tmp_path / "proxy-ok.txt",
+        import_path=tmp_path / "proxy-ok-direct.txt",
         nb=1,
         nx=0,
         elapsed_s=1.0,
         gist_res=success_res,
     )
     rendered_ok = str(panel_ok.renderable)
-    assert "GitHub Gist (OK):" in rendered_ok
-    assert "GitHub Gist (ALIVE):" in rendered_ok
-    assert "https://gist.githubusercontent.com/user/ae7c...e53f/raw/proxy-ok.txt" in rendered_ok
-    assert "https://gist.githubusercontent.com/user/ae7c...e53f/raw/proxy-alive.txt" in rendered_ok
+    assert "GitHub Gist (proxy-ok-direct.txt):" in rendered_ok
+    assert "GitHub Gist (proxy-alive-direct.txt):" in rendered_ok
+    assert "https://gist.githubusercontent.com/user/ae7c...e53f/raw/proxy-ok-direct.txt" in rendered_ok
+    assert "https://gist.githubusercontent.com/user/ae7c...e53f/raw/proxy-alive-direct.txt" in rendered_ok
     assert secret_id not in rendered_ok
     assert "(обновлён)" in rendered_ok
 

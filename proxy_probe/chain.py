@@ -10,8 +10,10 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Self
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 from .engines import alloc_port, clean_proxy_env, wait_port, xray_shorthand_to_v2ray
 from .models import (
@@ -333,7 +335,7 @@ class ChainBridge:
         self._drain_thread: threading.Thread | None = None
         self._logs: deque[str] = deque(maxlen=30)
 
-    def __enter__(self) -> ChainBridge:
+    def __enter__(self) -> Self:
         bridge_cfg = build_chain_bridge_config(self.proxies, self.port)
         if bridge_cfg.engine == EngineType.XRAY:
             cmd = [str(self.xr_exe), "run", "-c", "stdin:"]

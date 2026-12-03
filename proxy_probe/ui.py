@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import sys
-from pathlib import Path
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from .gist import GistSyncResult
-    from .reporter import ExportCounts
+    from .reporter import ExportCounts, SplitExportResult
 
 from rich.console import Console
 from rich.panel import Panel
@@ -103,8 +105,12 @@ def select_main_action_interactive() -> str:
             name="1. Проверить и обновить пул прокси",
         ),
         Choice(
+            value="gen_warp",
+            name="2. Сгенерировать и проверить WARP (AWG 3.1) -> warp-awg.txt",
+        ),
+        Choice(
             value="clear_dead",
-            name="2. Очистить кэш results.json от нерабочих записей (DEAD)",
+            name="3. Очистить кэш results.json от нерабочих записей (DEAD)",
         ),
         Choice(
             value="exit",
@@ -123,7 +129,181 @@ def select_main_action_interactive() -> str:
         return "exit"
 
 
-def select_groups_interactive(groups: list[ThroneGroup], counts: dict[int, int]) -> set[int]:
+@dataclass(frozen=True, slots=True)
+class WarpRunOptions:
+    """Параметры генерации и проверки WARP/AWG, выбранные пользователем в TUI."""
+
+    count: int = 12
+    awg: bool = True
+    check_agy: bool = False
+
+
+def prompt_warp_options_interactive() -> WarpRunOptions | None:
+    """Интерактивный опрос параметров генерации и проверки WARP/AWG."""
+    if not sys.stdin or not sys.stdin.isatty():
+        return WarpRunOptions()
+
+    from InquirerPy import inquirer
+    from InquirerPy.base.control import Choice
+
+    try:
+        raw_count = inquirer.text(
+            message="Сколько эндпоинтов WARP сгенерировать и проверить:",
+            default="12",
+            validate=lambda v: v.strip().isdigit() and 1 <= int(v.strip()) <= 100,
+            invalid_message="Введите число от 1 до 100",
+        ).execute()
+        awg = bool(
+            inquirer.select(
+                message="Режим WireGuard:",
+                choices=[
+                    Choice(value=True, name="AWG 3.1 (AmneziaWG обфускация против ТСПУ)"),
+                    Choice(value=False, name="Обычный WireGuard (без amnezia_wg)"),
+                ],
+                default=True,
+            ).execute()
+        )
+        check_agy = bool(
+            inquirer.select(
+                message="Проверять ли выжившие WARP-туннели через agy (Gemini API):",
+                choices=[
+                    Choice(value=False, name="Нет — только Liveness (gstatic 204) и гео"),
+                    Choice(value=True, name="Да — полный прогон Stage 1 + Stage 2 (agy)"),
+                ],
+                default=False,
+            ).execute()
+        )
+        return WarpRunOptions(count=int(str(raw_count).strip()), awg=awg, check_agy=check_agy)
+    except (EOFError, KeyboardInterrupt):
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class ProbeRunOptions:
+    """Параметры запуска проверки, выбранные пользователем в TUI."""
+
+    refresh_mode: str = "ttl"
+    chain_enabled: bool = True
+    chain_proxy: str | None = None
+    chain_tcp_dead: bool = False
+
+
+def prompt_probe_options_interactive(
+    *,
+    default_refresh_mode: str = "ttl",
+    default_chain_enabled: bool = True,
+    default_chain_proxy: str | None = None,
+    default_chain_tcp_dead: bool = False,
+    suggested_proxies: list[tuple[str, str]] | None = None,
+) -> ProbeRunOptions | None:
+    """Интерактивный выбор режима кэша и входного прокси Stage 3 для TUI."""
+    if not sys.stdin or not sys.stdin.isatty():
+        return ProbeRunOptions(
+            refresh_mode=default_refresh_mode,
+            chain_enabled=default_chain_enabled,
+            chain_proxy=default_chain_proxy,
+            chain_tcp_dead=default_chain_tcp_dead,
+        )
+
+    from InquirerPy import inquirer
+    from InquirerPy.base.control import Choice
+
+    refresh_choices = [
+        Choice(value="ttl", name="По умолчанию (пропускать актуальный кэш по TTL)"),
+        Choice(value="dead", name="Обновить только DEAD (--refresh-dead)"),
+        Choice(value="alive_blocked", name="Перепроверить ALIVE и AGY-BLOCK (сохранить DEAD)"),
+        Choice(value="all", name="Перепроверить всё заново (--refresh-cache)"),
+    ]
+    valid_modes = {"ttl", "dead", "alive_blocked", "all"}
+    refresh_default = default_refresh_mode if default_refresh_mode in valid_modes else "ttl"
+
+    chain_choices: list[Choice] = []
+    seen_vals: set[str] = set()
+    if default_chain_proxy:
+        chain_choices.append(
+            Choice(value=("saved", default_chain_proxy), name=f"Последний: {default_chain_proxy}")
+        )
+        seen_vals.add(default_chain_proxy)
+    for val, label in suggested_proxies or []:
+        if val and val not in seen_vals:
+            chain_choices.append(Choice(value=("suggested", val), name=f"Через {label}"))
+            seen_vals.add(val)
+    chain_choices.extend(
+        [
+            Choice(value=("auto", None), name="Автовыбор (топ-5 прямых живых прокси)"),
+            Choice(value=("custom", None), name="Указать прокси вручную (host:port или имя)..."),
+            Choice(value=("off", None), name="Отключить Stage 3 (--no-chain)"),
+        ]
+    )
+
+    if not default_chain_enabled:
+        chain_default: tuple[str, str | None] = ("off", None)
+    elif default_chain_proxy:
+        chain_default = ("saved", default_chain_proxy)
+    else:
+        chain_default = ("auto", None)
+
+    try:
+        refresh_mode = str(
+            inquirer.select(
+                message="Режим кэша (results.json):",
+                choices=refresh_choices,
+                default=refresh_default,
+                cycle=True,
+            ).execute()
+        )
+        chain_sel = inquirer.select(
+            message="Входной прокси для Stage 3 (цепочка для недоступных напрямую):",
+            choices=chain_choices,
+            default=chain_default,
+            cycle=True,
+        ).execute()
+        kind, val = chain_sel
+        if kind == "off":
+            return ProbeRunOptions(
+                refresh_mode=refresh_mode,
+                chain_enabled=False,
+                chain_proxy=None,
+                chain_tcp_dead=False,
+            )
+        resolved_proxy: str | None
+        if kind == "custom":
+            raw = inquirer.text(
+                message="Введите host:port или подстроку имени прокси (пусто — автовыбор):",
+                default=default_chain_proxy or "",
+            ).execute()
+            custom_val = str(raw).strip() if raw else ""
+            resolved_proxy = custom_val or None
+        else:
+            resolved_proxy = str(val) if val else None
+
+        chain_tcp_dead = bool(
+            inquirer.select(
+                message="Перепроверять через мост серверы с TCP-таймаутом Stage 0 (--chain-tcp-dead):",
+                choices=[
+                    Choice(value=False, name="Нет — только сброшенные DPI на Stage 1 (быстро)"),
+                    Choice(value=True, name="Да — проверять TCP-dead через мост (спасает IP-баны ТСПУ)"),
+                ],
+                default=default_chain_tcp_dead,
+                cycle=True,
+            ).execute()
+        )
+        return ProbeRunOptions(
+            refresh_mode=refresh_mode,
+            chain_enabled=True,
+            chain_proxy=resolved_proxy,
+            chain_tcp_dead=chain_tcp_dead,
+        )
+    except (EOFError, KeyboardInterrupt):
+        return None
+
+
+def select_groups_interactive(
+    groups: list[ThroneGroup],
+    counts: dict[int, int],
+    *,
+    default_selected: set[int] | None = None,
+) -> set[int]:
     if not sys.stdin or not sys.stdin.isatty():
         return {g.id for g in groups}
 
@@ -135,7 +315,8 @@ def select_groups_interactive(groups: list[ThroneGroup], counts: dict[int, int])
         gid = g.id
         cnt = counts.get(gid, 0)
         label = f"[{gid:>2}] {g.name} (серверов: {cnt})"
-        choices.append(Choice(value=gid, name=label, enabled=True))
+        enabled = gid in default_selected if default_selected is not None else cnt > 0 if gid < 0 else True
+        choices.append(Choice(value=gid, name=label, enabled=enabled))
 
     try:
         selected = inquirer.checkbox(
@@ -241,6 +422,8 @@ def build_summary_panel(
     gist_res: GistSyncResult | None = None,
     alive_path: Path | None = None,
     alive_counts: ExportCounts | None = None,
+    split_export: SplitExportResult | None = None,
+    out_dir: Path | None = None,
 ) -> Panel:
     """Чистая функция сборки итоговой аналитической панели Rich (Functional Core)."""
     if stats is None:
@@ -348,22 +531,38 @@ def build_summary_panel(
 
     lines.append("")
     lines.append(f"[bold cyan]Отчёт:[/] {report_path}")
-    if alive_path is not None and alive_counts is not None:
-        lines.append(
-            f"[bold cyan]Живые прокси (gstatic):[/] {alive_path} "
-            f"(всего: {alive_counts.total} — sing-box: {alive_counts.singbox}, xray: {alive_counts.xray})"
+    if split_export is not None and out_dir is not None:
+        from .models import (
+            ALIVE_CHAIN_FILENAME,
+            ALIVE_DIRECT_FILENAME,
+            OK_CHAIN_FILENAME,
+            OK_DIRECT_FILENAME,
         )
-    lines.append(
-        f"[bold green]Импорт в Throne:[/] {import_path} (рабочих в кэше: {nb + nx} — sing-box: {nb}, xray: {nx})"
-    )
+
+        lines.append(
+            f"[bold cyan]Живые (direct / chain):[/] "
+            f"{out_dir / ALIVE_DIRECT_FILENAME} ({split_export.alive_direct.total}) | "
+            f"{out_dir / ALIVE_CHAIN_FILENAME} ({split_export.alive_chain.total})"
+        )
+        lines.append(
+            f"[bold green]Импорт в Throne (AGY-OK direct / chain):[/] "
+            f"{out_dir / OK_DIRECT_FILENAME} ({split_export.ok_direct.total}) | "
+            f"{out_dir / OK_CHAIN_FILENAME} ({split_export.ok_chain.total})"
+        )
+    else:
+        if alive_path is not None and alive_counts is not None:
+            lines.append(
+                f"[bold cyan]Живые прокси (gstatic):[/] {alive_path} "
+                f"(всего: {alive_counts.total} — sing-box: {alive_counts.singbox}, xray: {alive_counts.xray})"
+            )
+        lines.append(
+            f"[bold green]Импорт в Throne:[/] {import_path} (рабочих в кэше: {nb + nx} — sing-box: {nb}, xray: {nx})"
+        )
     if gist_res:
         if gist_res.success:
-            lines.append(
-                f"[bold cyan]GitHub Gist (OK):[/] {gist_res.masked_raw_url} [bold green](обновлён)[/]"
-            )
-            if gist_res.masked_alive_raw_url:
+            for fname, masked_url in gist_res.masked_urls().items():
                 lines.append(
-                    f"[bold cyan]GitHub Gist (ALIVE):[/] {gist_res.masked_alive_raw_url} [bold green](обновлён)[/]"
+                    f"[bold cyan]GitHub Gist ({fname}):[/] {masked_url} [bold green](обновлён)[/]"
                 )
         else:
             lines.append(
@@ -386,6 +585,8 @@ def print_summary_panel(
     gist_res: GistSyncResult | None = None,
     alive_path: Path | None = None,
     alive_counts: ExportCounts | None = None,
+    split_export: SplitExportResult | None = None,
+    out_dir: Path | None = None,
 ) -> None:
     """Выводит итоговую аналитическую панель в консоль (Mutable Shell)."""
     panel = build_summary_panel(
@@ -401,5 +602,7 @@ def print_summary_panel(
         gist_res=gist_res,
         alive_path=alive_path,
         alive_counts=alive_counts,
+        split_export=split_export,
+        out_dir=out_dir,
     )
     console.print(panel)

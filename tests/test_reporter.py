@@ -2,11 +2,29 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 from proxy_probe.cache import ResultCache
-from proxy_probe.models import RESULT_BLOCK, RESULT_DEAD, RESULT_OK, Server
-from proxy_probe.reporter import deduplicate_by_endpoint, write_import_file, write_report
+
+if TYPE_CHECKING:
+    from pathlib import Path
+from proxy_probe.models import (
+    ALIVE_CHAIN_FILENAME,
+    ALIVE_DIRECT_FILENAME,
+    OK_CHAIN_FILENAME,
+    OK_DIRECT_FILENAME,
+    RESULT_ALIVE,
+    RESULT_BLOCK,
+    RESULT_DEAD,
+    RESULT_OK,
+    Server,
+)
+from proxy_probe.reporter import (
+    deduplicate_by_endpoint,
+    write_import_file,
+    write_report,
+    write_split_import_files,
+)
 
 
 def test_write_report(tmp_path: Path) -> None:
@@ -596,4 +614,53 @@ def test_write_import_file_fingerprint_deduplication(tmp_path: Path) -> None:
     assert len(data) == 1
     assert data[0]["tls"]["utls"]["fingerprint"] == "chrome"
     assert "fp: chrome" in data[0]["tag"]
+
+
+def test_write_split_import_files_separates_direct_and_chain(tmp_path: Path) -> None:
+    s_ok_direct = Server(
+        1, "G", "ok-d", "sing-box", "1.1.1.1", 443,
+        {"type": "vless", "server": "1.1.1.1", "server_port": 443, "uuid": "u1", "tls": {"enabled": True}},
+        "fresh", index=1, result=RESULT_OK, via_chain=False,
+    )
+    # Тот же эндпоинт через цепочку не должен дублироваться в -chain, если direct жив
+    s_ok_dup_chain = Server(
+        1, "G", "ok-dup", "sing-box", "1.1.1.1", 443,
+        {"type": "vless", "server": "1.1.1.1", "server_port": 443, "uuid": "u1", "tls": {"enabled": True}},
+        "fresh", index=2, result=RESULT_OK, via_chain=True,
+    )
+    s_ok_chain = Server(
+        1, "G", "ok-c", "sing-box", "2.2.2.2", 443,
+        {"type": "vless", "server": "2.2.2.2", "server_port": 443, "uuid": "u2", "tls": {"enabled": True}},
+        "fresh", index=3, result=RESULT_OK, via_chain=True,
+    )
+    s_alive_chain = Server(
+        1, "G", "al-c", "sing-box", "3.3.3.3", 443,
+        {"type": "vless", "server": "3.3.3.3", "server_port": 443, "uuid": "u3", "tls": {"enabled": True}},
+        "fresh", index=4, result=RESULT_ALIVE, via_chain=True,
+    )
+
+    res = write_split_import_files(
+        None,
+        tmp_path,
+        fallback_servers=[s_ok_direct, s_ok_dup_chain, s_ok_chain, s_alive_chain],
+    )
+    assert res.ok_direct.total == 1
+    assert res.ok_chain.total == 1
+    assert res.alive_direct.total == 1
+    assert res.alive_chain.total == 2
+
+    ok_d_data = json.loads((tmp_path / OK_DIRECT_FILENAME).read_text("utf-8"))
+    ok_c_data = json.loads((tmp_path / OK_CHAIN_FILENAME).read_text("utf-8"))
+    al_d_data = json.loads((tmp_path / ALIVE_DIRECT_FILENAME).read_text("utf-8"))
+    al_c_data = json.loads((tmp_path / ALIVE_CHAIN_FILENAME).read_text("utf-8"))
+    assert [x["server"] for x in ok_d_data] == ["1.1.1.1"]
+    assert [x["server"] for x in ok_c_data] == ["2.2.2.2"]
+    assert [x["server"] for x in al_d_data] == ["1.1.1.1"]
+    assert {x["server"] for x in al_c_data} == {"2.2.2.2", "3.3.3.3"}
+
+    # Проверка создания валидного [] при 0 узлах
+    empty_dir = tmp_path / "empty"
+    res_empty = write_split_import_files(None, empty_dir, fallback_servers=[])
+    assert res_empty.ok_total.total == 0
+    assert (empty_dir / OK_CHAIN_FILENAME).read_text("utf-8").strip() == "[]"
 

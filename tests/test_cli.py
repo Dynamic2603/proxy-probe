@@ -38,7 +38,7 @@ def test_execute_probe_pool_interrupted() -> None:
     ]
 
     def mock_as_completed(_futures: Any) -> Any:
-        raise KeyboardInterrupt()
+        raise KeyboardInterrupt
 
     with patch("proxy_probe.cli.concurrent.futures.as_completed", side_effect=mock_as_completed):
         summary = _execute_probe_pool(
@@ -89,8 +89,8 @@ def test_execute_probe_pool_success_with_cached_counts(tmp_path: Path) -> None:
     assert summary.interrupted is False
     assert summary.completed == 1
     assert s1.result == RESULT_OK
-    assert (tmp_path / "proxy-alive.txt").is_file()
-    assert (tmp_path / "proxy-ok.txt").is_file()
+    assert (tmp_path / "proxy-alive-direct.txt").is_file()
+    assert (tmp_path / "proxy-ok-direct.txt").is_file()
 
 
 def test_execute_probe_pool_stage0_dead_filtered() -> None:
@@ -472,7 +472,7 @@ def test_cli_geo_precheck_and_web_flags() -> None:
     parser = build_arg_parser()
     args = parser.parse_args([])
     assert args.no_geo_precheck is False
-    assert args.geo_precheck_timeout == 2.5
+    assert args.geo_precheck_timeout == 8.0
     assert args.check_web is False
 
     custom_args = parser.parse_args(["--no-geo-precheck", "--geo-precheck-timeout", "4.0", "--check-web"])
@@ -489,6 +489,7 @@ def test_setup_environment_geo_precheck_flags() -> None:
 
     with (
         patch("proxy_probe.cli._resolve_agy_bin", return_value="agy"),
+        patch("proxy_probe.cli.detect_best_agy_model", return_value="gemini-3-flash"),
         patch("proxy_probe.cli.detect_throne_versions", return_value=ThroneVersions("1.0", "1.0")),
         patch("proxy_probe.cli.ensure_binaries", return_value=EngineBinaries(Path("sb"), Path("xr"))),
     ):
@@ -553,7 +554,7 @@ def test_collect_and_select_servers_refresh_dead() -> None:
     ):
         args_default = build_arg_parser().parse_args(["--group", "1"])
         res1 = _collect_and_select_servers(
-            args=args_default, groups=[ThroneGroup(id=1, name="g")], cache=mock_cache, ttl_map={}
+            args=args_default, groups=[ThroneGroup(id=1, name="g")], cache=mock_cache
         )
         assert res1 is not None
         assert len(res1.to_probe) == 0
@@ -566,7 +567,7 @@ def test_collect_and_select_servers_refresh_dead() -> None:
         s_dead.result = ""
         args_refresh = build_arg_parser().parse_args(["--group", "1", "--refresh-dead"])
         res2 = _collect_and_select_servers(
-            args=args_refresh, groups=[ThroneGroup(id=1, name="g")], cache=mock_cache, ttl_map={}
+            args=args_refresh, groups=[ThroneGroup(id=1, name="g")], cache=mock_cache
         )
         assert res2 is not None
         assert len(res2.to_probe) == 1
@@ -658,3 +659,382 @@ def test_main_interactive_tui_loop(monkeypatch: Any) -> None:
     rc = main([])
     assert rc == 0
     assert called == ["clear_dead"]
+
+
+def test_default_timeouts_and_block_ttl() -> None:
+    from proxy_probe.models import DEFAULT_TTLS, RESULT_BLOCK, ProbeTimeouts
+
+    args = build_arg_parser().parse_args([])
+    assert args.timeout == 60.0
+    assert args.preflight_timeout == 5.0
+    assert args.print_timeout == "60s"
+    assert DEFAULT_TTLS[RESULT_BLOCK] == 3 * 86400
+    tm = ProbeTimeouts()
+    assert tm.preflight == 5.0
+    assert tm.probe == 60.0
+
+
+def test_collect_and_select_servers_refresh_alive_and_blocked() -> None:
+    from proxy_probe.cli import _collect_and_select_servers
+    from proxy_probe.models import RESULT_BLOCK
+
+    s_ok = Server(1, "g", "s_ok", "sing-box", "1.1.1.1", 443, {"server": "1.1.1.1", "server_port": 443}, "fresh")
+    s_alive = Server(1, "g", "s_alive", "sing-box", "2.2.2.2", 443, {"server": "2.2.2.2", "server_port": 443}, "fresh")
+    s_block = Server(1, "g", "s_block", "sing-box", "3.3.3.3", 443, {"server": "3.3.3.3", "server_port": 443}, "fresh")
+    s_dead = Server(1, "g", "s_dead", "sing-box", "4.4.4.4", 443, {"server": "4.4.4.4", "server_port": 443}, "fresh")
+
+    cache_entries = {
+        s_ok.cache_key: {"result": RESULT_OK, "country_code": "DE", "score": 70, "state": "ACTIVE"},
+        s_alive.cache_key: {"result": RESULT_ALIVE, "score": 70, "state": "ACTIVE"},
+        s_block.cache_key: {"result": RESULT_BLOCK, "score": 0, "state": "DEAD"},
+        s_dead.cache_key: {"result": RESULT_DEAD, "score": 0, "state": "DEAD"},
+    }
+
+    mock_cache = MagicMock()
+    mock_cache.get_valid_server.side_effect = lambda s: cache_entries.get(s.cache_key)
+
+    with patch(
+        "proxy_probe.cli.gather_sources",
+        return_value=GatheredSources([s_ok, s_alive, s_block, s_dead], []),
+    ):
+        args_refresh = build_arg_parser().parse_args(["--group", "1", "--refresh-alive", "--refresh-blocked"])
+        res = _collect_and_select_servers(
+            args=args_refresh, groups=[ThroneGroup(id=1, name="g")], cache=mock_cache
+        )
+        assert res is not None
+        assert {s.server for s in res.to_probe} == {"2.2.2.2", "3.3.3.3"}
+        assert res.cached_counts.get(RESULT_OK) == 1
+        assert res.cached_counts.get(RESULT_DEAD) == 1
+
+
+def test_collect_and_select_servers_interactive_persists_meta(tmp_path: Path, monkeypatch: Any) -> None:
+    from proxy_probe.cache import ResultCache
+    from proxy_probe.cli import _collect_and_select_servers
+    from proxy_probe.ui import ProbeRunOptions
+
+    cache = ResultCache(path=tmp_path / "results.json")
+    cache.set_meta("last_groups", [2])
+    cache.set_meta("last_chain_proxy", "100.64.0.10:1080")
+    cache.set_meta("last_refresh_mode", "dead")
+
+    s1 = Server(
+        2, "user", "local-socks", "sing-box", "100.64.0.10", 1080,
+        {"type": "socks", "server": "100.64.0.10", "server_port": 1080}, "db",
+    )
+
+    seen_defaults: dict[str, Any] = {}
+
+    def _fake_select(groups: Any, counts: Any, *, default_selected: set[int] | None = None) -> set[int]:
+        seen_defaults["groups"] = default_selected
+        return {2}
+
+    def _fake_opts(**kwargs: Any) -> ProbeRunOptions:
+        seen_defaults["opts_kwargs"] = kwargs
+        return ProbeRunOptions(refresh_mode="alive_blocked", chain_enabled=True, chain_proxy="100.64.0.10:1080")
+
+    monkeypatch.setattr("proxy_probe.cli.read_profiles_for_group", lambda gid, name: [s1] if gid == 2 else [])
+    monkeypatch.setattr("proxy_probe.cli.interactive_select", _fake_select)
+    monkeypatch.setattr("proxy_probe.cli.prompt_probe_options_interactive", _fake_opts)
+    monkeypatch.setattr("proxy_probe.cli._suggested_chain_proxies", lambda: [("100.64.0.10:1080", "local-socks")])
+    monkeypatch.setattr("proxy_probe.cli.gather_sources", lambda *a, **_kw: GatheredSources([s1], []))
+
+    args = build_arg_parser().parse_args([])
+    res = _collect_and_select_servers(
+        args=args,
+        groups=[ThroneGroup(id=1, name="g1"), ThroneGroup(id=2, name="user")],
+        cache=cache,
+        interactive_loop=True,
+    )
+    assert res is not None
+    assert seen_defaults["groups"] == {2}
+    assert seen_defaults["opts_kwargs"]["default_chain_proxy"] == "100.64.0.10:1080"
+    assert seen_defaults["opts_kwargs"]["default_refresh_mode"] == "dead"
+    assert args.refresh_alive is True
+    assert args.refresh_blocked is True
+    assert args.refresh_dead is False
+    assert args.chain_proxy == "100.64.0.10:1080"
+    assert cache.get_meta("last_groups") == [2]
+    assert cache.get_meta("last_refresh_mode") == "alive_blocked"
+    assert cache.get_meta("last_chain_proxy") == "100.64.0.10:1080"
+
+
+def test_resolve_chain_proxies_finds_external_db_proxy(monkeypatch: Any) -> None:
+    import threading
+
+    from proxy_probe.cli import _resolve_chain_proxies
+    from proxy_probe.prober import ProcessRegistry
+
+    pool_srv = Server(
+        1, "sub", "target", "sing-box", "1.1.1.1", 443,
+        {"type": "vless", "server": "1.1.1.1", "server_port": 443}, "fresh", result=RESULT_DEAD,
+    )
+    ext_srv = Server(
+        14,
+        "user",
+        "local-socks",
+        "sing-box",
+        "100.64.0.10",
+        1080,
+        {"type": "socks", "server": "100.64.0.10", "server_port": 1080},
+        "db",
+    )
+
+    monkeypatch.setattr("proxy_probe.cli.read_all_db_servers", lambda: [ext_srv])
+
+    def _fake_liveness(srvs: list[Server], **kwargs: Any) -> Any:
+        from proxy_probe.cli import _StageResult
+
+        for item in srvs:
+            item.result = RESULT_ALIVE
+        return _StageResult(servers=srvs, count=len(srvs), interrupted=False)
+
+    monkeypatch.setattr("proxy_probe.cli._run_liveness_stage", _fake_liveness)
+
+    ctx = make_runtime_context(chain=True, chain_proxy="100.64.0.10:1080")
+    resolved = _resolve_chain_proxies(
+        ctx,
+        [pool_srv],
+        timeouts={"start": 1.0, "preflight": 1.0},
+        stop_event=threading.Event(),
+        registry=ProcessRegistry(),
+    )
+    assert len(resolved) == 1
+    assert resolved[0].host_port == "100.64.0.10:1080"
+    assert resolved[0].result == RESULT_ALIVE
+
+
+def test_parse_group_formats_and_all_groups(monkeypatch: Any) -> None:
+    import pytest
+
+    from proxy_probe.cli import _collect_and_select_servers, _has_direct_cli_mode
+
+    parser = build_arg_parser()
+
+    assert parser.parse_args(["--group", "14,3,26"]).group == [14, 3, 26]
+    assert parser.parse_args(["--group", "14", "3", "26"]).group == [14, 3, 26]
+    assert parser.parse_args(["--group", "14,3", "--group", "26", "14"]).group == [14, 3, 26]
+    assert parser.parse_args(["--group", "-1", "14"]).group == [-1, 14]
+    assert parser.parse_args(["--group", "14,-1"]).group == [14, -1]
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--group", "14,abc"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--group", ","])
+
+    args_all = parser.parse_args(["--all-groups"])
+    assert args_all.all_groups is True
+    assert _has_direct_cli_mode(args_all, ["--all-groups"]) is True
+
+    captured_selected: set[int] = set()
+
+    def _fake_gather(groups: Any, selected: set[int], **_kw: Any) -> GatheredSources:
+        captured_selected.update(selected)
+        return GatheredSources([], [])
+
+    monkeypatch.setattr("proxy_probe.cli.gather_sources", _fake_gather)
+    res = _collect_and_select_servers(
+        args=args_all,
+        groups=[ThroneGroup(id=3, name="hanmew"), ThroneGroup(id=14, name="user"), ThroneGroup(id=-1, name="conf")],
+        cache=None,
+        interactive_loop=False,
+    )
+    assert res is not None
+    assert captured_selected == {3, 14, -1}
+
+
+def test_payload_and_chain_tcp_dead_flags_and_stage3_tcp_rescue(tmp_path: Path) -> None:
+    parser = build_arg_parser()
+    defaults = parser.parse_args([])
+    assert defaults.no_payload_check is False
+    assert defaults.payload_timeout == 8.0
+    assert defaults.chain_tcp_dead is False
+
+    custom = parser.parse_args(["--no-payload-check", "--payload-timeout", "12.5", "--chain-tcp-dead"])
+    assert custom.no_payload_check is True
+    assert custom.payload_timeout == 12.5
+    assert custom.chain_tcp_dead is True
+
+    s_direct = Server(
+        1, "T", "direct", "sing-box", "1.1.1.1", 443,
+        {"type": "vless", "server": "1.1.1.1", "server_port": 443, "uuid": "u1"}, "fresh", index=1,
+    )
+    s_ip_banned = Server(
+        1, "T", "ip_banned", "sing-box", "2.2.2.2", 443,
+        {"type": "vless", "server": "2.2.2.2", "server_port": 443, "uuid": "u2"}, "fresh", index=2,
+    )
+
+    def fake_batch_tcp(endpoints: set[tuple[str, int]], *, chain_port: int | None = None, **_kw: Any) -> dict:
+        out = {}
+        for ep in endpoints:
+            if ep == ("1.1.1.1", 443) and chain_port is None:
+                out[ep] = TcpProbeResult(True, 20, "")
+            elif ep == ("2.2.2.2", 443) and chain_port is not None:
+                out[ep] = TcpProbeResult(True, 45, "")
+            else:
+                out[ep] = TcpProbeResult(False, 0, "tcp: таймаут соединения")
+        return out
+
+    def fake_live(
+        _bin: str, _xr: bool, objs: list[dict[str, Any]], _tm: Any, chain_port: int | None = None, **_kw: Any
+    ) -> list[ProbeOutcome]:
+        return [
+            ProbeOutcome(
+                result=RESULT_ALIVE,
+                country_code="DE",
+                ip_out=str(o.get("server")),
+                latency_ms=50,
+                via_chain=chain_port is not None,
+            )
+            for o in objs
+        ]
+
+    def fake_agy(
+        _bin: str, _xr: bool, _obj: dict[str, Any], base_out: ProbeOutcome, *_a: Any, **_kw: Any
+    ) -> ProbeOutcome:
+        return ProbeOutcome(
+            result=RESULT_OK,
+            country_code=base_out.country_code,
+            ip_out=base_out.ip_out,
+            latency_ms=base_out.latency_ms,
+            via_chain=base_out.via_chain,
+        )
+
+    mock_bridge = MagicMock()
+    mock_bridge.__enter__.return_value.port = 20889
+    ctx = make_runtime_context(
+        use_tcp_prefilter=True,
+        use_rep_filter=False,
+        chain=True,
+        chain_tcp_dead=True,
+        alive_path=tmp_path / "alive.txt",
+        import_path=tmp_path / "ok.txt",
+    )
+    with (
+        patch("proxy_probe.cli.batch_probe_tcp", side_effect=fake_batch_tcp),
+        patch("proxy_probe.cli._liveness_batch_worker", side_effect=fake_live),
+        patch("proxy_probe.cli._agy_worker", side_effect=fake_agy),
+        patch("proxy_probe.cli.ChainBridge", return_value=mock_bridge),
+    ):
+        summary = _execute_probe_pool(
+            to_probe=[s_direct, s_ip_banned],
+            jobs=2,
+            timeouts={"start": 1.0, "probe": 1.0, "geo": 1.0},
+            ctx=ctx,
+            print_timeout="5s",
+            all_servers=[s_direct, s_ip_banned],
+        )
+
+    assert summary.interrupted is False
+    assert s_direct.result == RESULT_OK and s_direct.via_chain is False
+    assert s_ip_banned.result == RESULT_OK and s_ip_banned.via_chain is True
+
+
+def test_setup_environment_tokenless_skips_agy(tmp_path: Path) -> None:
+    from proxy_probe.cli import _setup_environment
+    from proxy_probe.models import Stage2Mode
+
+    parser = build_arg_parser()
+    args = parser.parse_args([
+        "--stage2-mode",
+        "tokenless",
+        "--batch-size",
+        "16",
+        "--auto-warp",
+        "--out",
+        str(tmp_path),
+        "--no-cache",
+    ])
+
+    with (
+        patch("proxy_probe.cli._resolve_agy_bin", side_effect=AssertionError("agy must not be resolved")),
+        patch("proxy_probe.cli.check_agy_health", side_effect=AssertionError("agy health must not run")),
+        patch("proxy_probe.cli.detect_throne_versions", return_value=ThroneVersions("1.14.7", "26.11.9")),
+        patch("proxy_probe.cli.ensure_binaries", return_value=EngineBinaries(Path("sb"), Path("xr"))),
+    ):
+        ctx = _setup_environment(args)
+
+    assert ctx.stage2_mode == Stage2Mode.TOKENLESS
+    assert ctx.agy_bin == ""
+    assert ctx.batch_size == 16
+    assert ctx.auto_warp is True
+    assert ctx.out_dir == tmp_path
+
+
+def test_wireguard_excluded_from_chain_retry_and_lock_file(tmp_path: Path) -> None:
+    import pytest
+
+    from proxy_probe.cli import _acquire_run_lock
+
+    wg_dead = Server(
+        -3,
+        "WARP",
+        "wg1",
+        "sing-box",
+        "162.159.192.1",
+        2408,
+        {"type": "wireguard"},
+        "fresh",
+        result=RESULT_DEAD,
+        note="preflight: обрыв payload",
+    )
+    assert _is_chain_retry_candidate(wg_dead) is False
+
+    lock_path = tmp_path / ".pxp.lock"
+    with (
+        _acquire_run_lock(lock_path),
+        pytest.raises(SystemExit, match="уже запущенный экземпляр"),
+        _acquire_run_lock(lock_path),
+    ):
+        pass
+
+
+def test_run_probe_pipeline_autonomous_without_throne_db(tmp_path: Path, monkeypatch: Any) -> None:
+    import json
+
+    from proxy_probe.cli import _run_probe_pipeline
+
+    subs_file = tmp_path / "subs.json"
+    subs_file.write_text(
+        json.dumps({"subscriptions": [{"id": 1001, "name": "TestSub", "url": "https://example.com/sub"}]}),
+        encoding="utf-8",
+    )
+    conf_dir = tmp_path / "conf"
+    conf_dir.mkdir()
+    cache_file = tmp_path / "results.json"
+
+    monkeypatch.setattr("proxy_probe.cli.read_groups", MagicMock(side_effect=SystemExit("no throne.db")))
+    monkeypatch.setattr("proxy_probe.cli.detect_throne_versions", lambda _d: ThroneVersions("1.14.7", "26.11.9"))
+    monkeypatch.setattr("proxy_probe.cli.ensure_binaries", lambda *_a, **_kw: EngineBinaries(Path("sb"), Path("xr")))
+
+    captured_groups: list[int] = []
+
+    def fake_gather(groups: list[ThroneGroup], selected: set[int], **_kw: Any) -> GatheredSources:
+        captured_groups.extend(g.id for g in groups if g.id in selected)
+        return GatheredSources([], [])
+
+    monkeypatch.setattr("proxy_probe.cli.gather_sources", fake_gather)
+    monkeypatch.setattr("proxy_probe.cli.write_report", lambda *_a, **_kw: None)
+    monkeypatch.setattr("proxy_probe.cli.print_results_table", lambda *_a, **_kw: None)
+    monkeypatch.setattr("proxy_probe.cli.print_summary_panel", lambda *_a, **_kw: None)
+
+    args = build_arg_parser().parse_args([
+        "--stage2-mode",
+        "tokenless",
+        "--subs-file",
+        str(subs_file),
+        "--conf-dir",
+        str(conf_dir),
+        "--out",
+        str(tmp_path),
+        "--cache",
+        str(cache_file),
+        "--all-groups",
+        "--no-pause",
+    ])
+    _run_probe_pipeline(args, interactive_loop=False)
+
+    assert 1001 in captured_groups
+    assert (tmp_path / "proxy-ok-direct.txt").is_file()
+    assert (tmp_path / "proxy-ok-chain.txt").is_file()
+    assert (tmp_path / "proxy-alive-direct.txt").is_file()
+    assert (tmp_path / "proxy-alive-chain.txt").is_file()

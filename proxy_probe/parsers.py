@@ -233,7 +233,8 @@ def parse_hysteria2(link: str) -> OutboundEntry:
 def parse_shadowsocks(link: str) -> OutboundEntry:
     uri = _parse_uri(link)
     cred, host, port, name = uri.user, uri.host, uri.port, uri.tag
-    method, password = "aes-128-gcm", ""
+    method = "aes-128-gcm"
+    password = ""
     if not port and host and not cred:
         pad = "=" * ((-len(host)) % 4)
         for fn in (base64.b64decode, base64.urlsafe_b64decode):
@@ -273,7 +274,8 @@ def parse_shadowsocks(link: str) -> OutboundEntry:
             dec_parts = dec.split(":", 1)
             method, password = dec_parts
         else:
-            method, password = "aes-128-gcm", dec
+            method = "aes-128-gcm"
+            password = dec
 
     return OutboundEntry(
         EngineType.SINGBOX,

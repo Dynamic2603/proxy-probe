@@ -1,15 +1,19 @@
 from __future__ import annotations
 
-import proxy_probe.prober as prober
+from proxy_probe import prober
 from proxy_probe.models import (
+    RESULT_ALIVE,
     RESULT_BLOCK,
     RESULT_DEAD,
     RESULT_OK,
     RESULT_UNKNOWN,
     AgyCliResult,
+    GeminiGeoStatus,
     GeoCheckResult,
     GeoLocation,
     HttpTunnelResponse,
+    PayloadCheckResult,
+    Stage2Mode,
     WebProbeResult,
 )
 
@@ -296,11 +300,16 @@ def test_geo_precheck_blocked_403() -> None:
     from unittest.mock import patch
 
     with patch(
-        "proxy_probe.prober.tunnel_http_request",
-        return_value=HttpTunnelResponse(status_code=403, body="Forbidden"),
+        "proxy_probe.prober.fetch_gemini_chrome_utls",
+        return_value=HttpTunnelResponse(
+            status_code=403,
+            body="Forbidden",
+            final_url="https://gemini.google.com/app?hl=en",
+        ),
     ):
         res = prober.geo_precheck(1234)
         assert res.blocked is True
+        assert res.status == GeminiGeoStatus.BLOCKED
         assert res.reason == "403 Forbidden"
 
 
@@ -308,24 +317,34 @@ def test_geo_precheck_blocked_body() -> None:
     from unittest.mock import patch
 
     with patch(
-        "proxy_probe.prober.tunnel_http_request",
-        return_value=HttpTunnelResponse(status_code=200, body="Error: User location is not supported"),
+        "proxy_probe.prober.fetch_gemini_chrome_utls",
+        return_value=HttpTunnelResponse(
+            status_code=200,
+            body='window.WIZ = [null,null,2,1,200,"RUS",1];',
+            final_url="https://gemini.google.com/app?hl=en",
+        ),
     ):
         res = prober.geo_precheck(1234)
         assert res.blocked is True
-        assert res.reason == "unsupported location"
+        assert res.status == GeminiGeoStatus.BLOCKED
+        assert res.region == "RUS"
 
 
 def test_geo_precheck_ok() -> None:
     from unittest.mock import patch
 
     with patch(
-        "proxy_probe.prober.tunnel_http_request",
-        return_value=HttpTunnelResponse(status_code=200, body="OK"),
+        "proxy_probe.prober.fetch_gemini_chrome_utls",
+        return_value=HttpTunnelResponse(
+            status_code=200,
+            body='window.WIZ = [null,null,2,1,200,"DEU",1];',
+            final_url="https://gemini.google.com/app?hl=en",
+        ),
     ):
         res = prober.geo_precheck(1234)
         assert res.blocked is False
-        assert res.reason == ""
+        assert res.status == GeminiGeoStatus.ALLOWED
+        assert res.region == "DEU"
 
 
 def test_web_probe_ok() -> None:
@@ -380,6 +399,7 @@ def test_run_probe_geo_precheck_early_block() -> None:
 
     with patch("proxy_probe.prober.wait_port", return_value=True), \
          patch("proxy_probe.prober.preflight_check", return_value=True), \
+         patch("proxy_probe.prober.payload_check", return_value=PayloadCheckResult(ok=True, bytes_read=65536)), \
          patch("proxy_probe.prober.fetch_geo", return_value=GeoLocation("US", "1.2.3.4", "US", "Ashburn", "ISP")), \
          patch("proxy_probe.prober.geo_precheck", return_value=GeoCheckResult(blocked=True, reason="403 Forbidden")), \
          patch("proxy_probe.prober.agy_probe") as mock_agy:
@@ -405,6 +425,7 @@ def test_run_probe_web_probe_integrated() -> None:
 
     with patch("proxy_probe.prober.wait_port", return_value=True), \
          patch("proxy_probe.prober.preflight_check", return_value=True), \
+         patch("proxy_probe.prober.payload_check", return_value=PayloadCheckResult(ok=True, bytes_read=65536)), \
          patch(
              "proxy_probe.prober.fetch_geo",
              return_value=GeoLocation("DE", "1.2.3.4", "DE", "Frankfurt", "Hetzner"),
@@ -445,6 +466,7 @@ def test_run_liveness_batch_and_bisection() -> None:
     with (
         patch("proxy_probe.prober.wait_port", return_value=True),
         patch("proxy_probe.prober.preflight_check", side_effect=[True, False]),
+        patch("proxy_probe.prober.payload_check", return_value=PayloadCheckResult(ok=True, bytes_read=65536)),
         patch("proxy_probe.prober.fetch_geo", return_value=GeoLocation("🇩🇪 DE", "1.1.1.1", "DE", "Berlin", "ISP")),
     ):
         outcomes = prober.run_liveness_batch(sys.executable, False, objs, timeouts={"start": 0.2})
@@ -458,6 +480,7 @@ def test_run_liveness_batch_and_bisection() -> None:
     with (
         patch("proxy_probe.prober.wait_port", side_effect=lambda *_a, **_kw: next(wait_calls)),
         patch("proxy_probe.prober.preflight_check", return_value=True),
+        patch("proxy_probe.prober.payload_check", return_value=PayloadCheckResult(ok=True, bytes_read=65536)),
         patch("proxy_probe.prober.fetch_geo", return_value=GeoLocation("🇩🇪 DE", "1.1.1.1", "DE", "Berlin", "ISP")),
     ):
         outcomes_bisect = prober.run_liveness_batch(sys.executable, False, objs, timeouts={"start": 0.1})
@@ -465,3 +488,193 @@ def test_run_liveness_batch_and_bisection() -> None:
         first_b, second_b = outcomes_bisect
         assert first_b.result == RESULT_ALIVE
         assert second_b.result == RESULT_DEAD
+
+
+def test_payload_check_success_stall_and_fallback() -> None:
+    import urllib.error
+    from unittest.mock import MagicMock, patch
+
+    # 1. Успешное чтение >= 64 КБ
+    chunks = iter([b"a" * 32768, b"b" * 32768, b""])
+    ok_resp = MagicMock(status=200)
+    ok_resp.__enter__.return_value = ok_resp
+    ok_resp.read.side_effect = lambda _n: next(chunks)
+    with patch("urllib.request.build_opener") as mock_opener:
+        mock_opener.return_value.open.return_value = ok_resp
+        res_ok = prober.payload_check(1234, min_bytes=65536, urls=("https://u1.test/a.js",))
+        assert res_ok.ok is True
+        assert res_ok.bytes_read == 65536
+
+    # 2. Обрыв на 16 КБ (симуляция ТСПУ) -> ok=False с учётом bytes_read
+    stall_chunks = iter([b"x" * 16384, b""])
+    stall_resp = MagicMock(status=200)
+    stall_resp.__enter__.return_value = stall_resp
+    stall_resp.read.side_effect = lambda _n: next(stall_chunks)
+    with patch("urllib.request.build_opener") as mock_opener:
+        mock_opener.return_value.open.return_value = stall_resp
+        res_stall = prober.payload_check(1234, min_bytes=65536, urls=("https://u1.test/a.js",))
+        assert res_stall.ok is False
+        assert res_stall.bytes_read == 16384
+
+    # 3. Фоллбэк на второй URL при HTTP 403 на первом
+    err_403 = urllib.error.HTTPError("https://u1.test/a.js", 403, "Forbidden", MagicMock(), None)
+    fb_chunks = iter([b"z" * 65536, b""])
+    fb_resp = MagicMock(status=200)
+    fb_resp.__enter__.return_value = fb_resp
+    fb_resp.read.side_effect = lambda _n: next(fb_chunks)
+    with patch("urllib.request.build_opener") as mock_opener:
+        mock_opener.return_value.open.side_effect = [err_403, fb_resp]
+        res_fb = prober.payload_check(1234, min_bytes=65536, urls=("https://u1.test/a.js", "https://u2.test/b.js"))
+        assert res_fb.ok is True
+        assert res_fb.bytes_read == 65536
+
+
+def test_liveness_marks_payload_stall_as_preflight_dead() -> None:
+    import sys
+    from unittest.mock import patch
+
+    with (
+        patch("proxy_probe.prober.wait_port", return_value=True),
+        patch("proxy_probe.prober.preflight_check", return_value=True),
+        patch("proxy_probe.prober.payload_check", return_value=PayloadCheckResult(False, 16384, "timed out")),
+    ):
+        out = prober.run_liveness_probe(sys.executable, False, {"type": "direct"}, 21993)
+        assert out.result == RESULT_DEAD
+        assert out.note.startswith("preflight: обрыв payload")
+        assert "16/64 КБ" in out.note
+
+
+def test_parse_gemini_app_response_matrix() -> None:
+    allowed = prober.parse_gemini_app_response(
+        200, "https://gemini.google.com/app?hl=en", '...,2,1,200,"GBR",...'
+    )
+    assert allowed.status == GeminiGeoStatus.ALLOWED
+    assert allowed.blocked is False
+    assert allowed.region == "GBR"
+
+    for banned in ("RUS", "BLR", "CHN"):
+        blk = prober.parse_gemini_app_response(
+            200, "https://gemini.google.com/app?hl=en", f'...,2,1,200,"{banned}",...'
+        )
+        assert blk.status == GeminiGeoStatus.BLOCKED
+        assert blk.blocked is True
+        assert blk.region == banned
+
+    unsup = prober.parse_gemini_app_response(
+        200, "https://gemini.google.com/app?hl=en", "Error: User location is not supported"
+    )
+    assert unsup.status == GeminiGeoStatus.BLOCKED
+    assert unsup.blocked is True
+
+    cap_429 = prober.parse_gemini_app_response(
+        429, "https://www.google.com/sorry/index?continue=...", ""
+    )
+    assert cap_429.status == GeminiGeoStatus.CAPTCHA
+    assert cap_429.blocked is False
+
+    cap_302 = prober.parse_gemini_app_response(
+        200, "https://www.google.com/sorry/index?q=abc", "unusual traffic from your computer network"
+    )
+    assert cap_302.status == GeminiGeoStatus.CAPTCHA
+    assert cap_302.blocked is False
+
+    consent = prober.parse_gemini_app_response(200, "https://consent.google.com/m?continue=...", "")
+    assert consent.status == GeminiGeoStatus.INDETERMINATE
+    assert consent.blocked is False
+
+    ssl_err = prober.parse_gemini_app_response(0, "", "", error="SSLV3_ALERT_HANDSHAKE_FAILURE")
+    assert ssl_err.status == GeminiGeoStatus.INDETERMINATE
+    assert "SSLV3_ALERT_HANDSHAKE_FAILURE" in ssl_err.reason
+
+    no_marker = prober.parse_gemini_app_response(200, "https://gemini.google.com/app?hl=en", "<html>no flag</html>")
+    assert no_marker.status == GeminiGeoStatus.INDETERMINATE
+    assert no_marker.blocked is False
+
+
+def test_ip_geo_check_cache_caches_determined_skips_indeterminate() -> None:
+    cache = prober.IpGeoCheckCache()
+    calls: list[str] = []
+
+    def probe_ok() -> GeoCheckResult:
+        calls.append("ok")
+        return GeoCheckResult(blocked=False, reason="регион DEU", status=GeminiGeoStatus.ALLOWED, region="DEU")
+
+    res1 = cache.get_or_probe("1.1.1.1", probe_ok)
+    res2 = cache.get_or_probe("1.1.1.1", probe_ok)
+    assert res1 == res2
+    assert len(calls) == 1
+
+    indet_calls: list[str] = []
+
+    def probe_indet() -> GeoCheckResult:
+        indet_calls.append("indet")
+        return GeoCheckResult(blocked=False, reason="timeout", status=GeminiGeoStatus.INDETERMINATE)
+
+    cache.get_or_probe("2.2.2.2", probe_indet)
+    cache.get_or_probe("2.2.2.2", probe_indet)
+    assert len(indet_calls) == 2
+
+
+def test_run_liveness_batch_tokenless_mode() -> None:
+    import sys
+    from unittest.mock import patch
+
+    from proxy_probe.models import WEB_STATUS_CAPTCHA
+
+    objs = [
+        {"type": "vless", "server": "1.1.1.1", "server_port": 443},
+        {"type": "vless", "server": "1.1.1.1", "server_port": 8443},
+        {"type": "vless", "server": "2.2.2.2", "server_port": 443},
+        {"type": "vless", "server": "3.3.3.3", "server_port": 443},
+        {"type": "vless", "server": "4.4.4.4", "server_port": 443},
+    ]
+    ports_seq = [30001, 30002, 30003, 30004, 30005]
+    geos_by_port = {
+        30001: GeoLocation("🇵🇱 Poland", "10.0.0.1", "PL", "Warsaw", "ISP1"),
+        30002: GeoLocation("🇵🇱 Poland", "10.0.0.1", "PL", "Warsaw", "ISP1"),
+        30003: GeoLocation("🇨🇭 Switzerland", "10.0.0.2", "CH", "Zurich", "ISP2"),
+        30004: GeoLocation("🇳🇱 Netherlands", "10.0.0.3", "NL", "Amsterdam", "ISP3"),
+        30005: GeoLocation("🇺🇸 USA", "10.0.0.4", "US", "Ashburn", "ISP4"),
+    }
+    prechecks_by_port = {
+        30001: GeoCheckResult(blocked=False, reason="регион POL", status=GeminiGeoStatus.ALLOWED, region="POL"),
+        30002: GeoCheckResult(blocked=False, reason="регион POL", status=GeminiGeoStatus.ALLOWED, region="POL"),
+        30003: GeoCheckResult(blocked=True, reason="регион RUS", status=GeminiGeoStatus.BLOCKED, region="RUS"),
+        30004: GeoCheckResult(blocked=False, reason="captcha (google.com/sorry)", status=GeminiGeoStatus.CAPTCHA),
+        30005: GeoCheckResult(blocked=False, reason="SSL error", status=GeminiGeoStatus.INDETERMINATE),
+    }
+    precheck_calls: list[int] = []
+
+    def fake_geo_precheck(port: int, _timeout: float = 8.0) -> GeoCheckResult:
+        precheck_calls.append(port)
+        return prechecks_by_port[port]
+
+    geo_cache = prober.IpGeoCheckCache()
+    with (
+        patch("proxy_probe.prober.alloc_port", side_effect=ports_seq),
+        patch("proxy_probe.prober.wait_port", return_value=True),
+        patch("proxy_probe.prober.preflight_check", return_value=True),
+        patch("proxy_probe.prober.payload_check", return_value=PayloadCheckResult(ok=True, bytes_read=65536)),
+        patch("proxy_probe.prober.fetch_geo", side_effect=lambda p, *_a: geos_by_port[p]),
+        patch("proxy_probe.prober.geo_precheck", side_effect=fake_geo_precheck),
+        patch("proxy_probe.prober.agy_probe") as mock_agy,
+    ):
+        outcomes = prober.run_liveness_batch(
+            sys.executable,
+            False,
+            objs,
+            timeouts={"start": 0.2, "geo_precheck": 8.0},
+            use_geo_precheck=True,
+            stage2_mode=Stage2Mode.TOKENLESS,
+            geo_cache=geo_cache,
+        )
+
+    assert len(outcomes) == 5
+    o1, o2, o3, o4, o5 = outcomes
+    assert o1.result == RESULT_OK and "POL" in o1.note
+    assert o2.result == RESULT_OK and "POL" in o2.note
+    assert o3.result == RESULT_BLOCK
+    assert o4.result == RESULT_ALIVE and o4.web_status == WEB_STATUS_CAPTCHA
+    assert o5.result == RESULT_ALIVE and "SSL error" in o5.note
+    assert len(precheck_calls) == 4
+    mock_agy.assert_not_called()

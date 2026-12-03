@@ -107,6 +107,8 @@ _REAL_OUTBOUND_KEYS: frozenset[str] = frozenset({
     "password",
     "tls",
     "streamSettings",
+    "private_key",
+    "peers",
 })
 
 
@@ -403,6 +405,32 @@ class ResultCache:
             if rec_changed:
                 changed_count += 1
         return changed_count
+
+    def prune_expired_dead(self, now: _dt.datetime | None = None) -> int:
+        """Удаляет из кэша истёкшие по TTL записи DEAD в финальном состоянии STATE_DEAD."""
+        ttl = self.ttl_map.get(RESULT_DEAD, 0)
+        if ttl <= 0:
+            return 0
+        now_dt = now or utcnow()
+        expired_keys: list[str] = []
+        for key, rec in self.entries.items():
+            if rec.get("result") != RESULT_DEAD or rec.get("state") != STATE_DEAD:
+                continue
+            checked_s = rec.get("checked")
+            if not isinstance(checked_s, str):
+                expired_keys.append(key)
+                continue
+            try:
+                checked = _dt.datetime.fromisoformat(checked_s)
+            except ValueError:
+                expired_keys.append(key)
+                continue
+            if (now_dt - checked).total_seconds() > ttl:
+                expired_keys.append(key)
+
+        for key in expired_keys:
+            del self.entries[key]
+        return len(expired_keys)
 
     def clear_dead(self) -> int:
         """Удаляет из кэша все записи со статусом DEAD и сохраняет файл."""

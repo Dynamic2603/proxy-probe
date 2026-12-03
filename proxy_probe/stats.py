@@ -191,7 +191,7 @@ def compute_summary_stats(servers: list[Server]) -> SummaryStats:
         avg_l = int(sum(lats) / len(lats)) if lats else 0
         scores = [s.score for s in ok_servers if s.score > 0]
         avg_s = int(sum(scores) / len(scores)) if scores else 0
-        countries = sorted(list({s.country_code.upper() for s in ok_servers if s.country_code}))
+        countries = sorted({s.country_code.upper() for s in ok_servers if s.country_code})
         org_stats.append(
             OrgStat(
                 org_name=org_name,

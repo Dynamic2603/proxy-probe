@@ -6,21 +6,134 @@ import copy
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import socket
-import subprocess
+import sys
+import tarfile
 import threading
 import time
 import urllib.request
 import zipfile
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import subprocess
 
 from .models import BatchSandboxItem, EngineBinaries
 from .parsers import USER_AGENT
 from .ui import console
+
+
+class HostOS(StrEnum):
+    WINDOWS = "windows"
+    LINUX = "linux"
+    DARWIN = "darwin"
+
+
+class HostArch(StrEnum):
+    AMD64 = "amd64"
+    ARM64 = "arm64"
+
+
+@dataclass(frozen=True, slots=True)
+class PlatformEngineSpec:
+    os_kind: HostOS
+    arch: HostArch
+    singbox_bin_name: str
+    xray_bin_name: str
+    singbox_asset_template: str
+    xray_asset_name: str
+    is_posix: bool
+
+
+_PLATFORM_SPECS: dict[tuple[HostOS, HostArch], PlatformEngineSpec] = {
+    (HostOS.WINDOWS, HostArch.AMD64): PlatformEngineSpec(
+        os_kind=HostOS.WINDOWS,
+        arch=HostArch.AMD64,
+        singbox_bin_name="sing-box.exe",
+        xray_bin_name="xray.exe",
+        singbox_asset_template="sing-box-{ver}-windows-amd64.zip",
+        xray_asset_name="Xray-windows-64.zip",
+        is_posix=False,
+    ),
+    (HostOS.WINDOWS, HostArch.ARM64): PlatformEngineSpec(
+        os_kind=HostOS.WINDOWS,
+        arch=HostArch.ARM64,
+        singbox_bin_name="sing-box.exe",
+        xray_bin_name="xray.exe",
+        singbox_asset_template="sing-box-{ver}-windows-arm64.zip",
+        xray_asset_name="Xray-windows-arm64-v8a.zip",
+        is_posix=False,
+    ),
+    (HostOS.LINUX, HostArch.ARM64): PlatformEngineSpec(
+        os_kind=HostOS.LINUX,
+        arch=HostArch.ARM64,
+        singbox_bin_name="sing-box",
+        xray_bin_name="xray",
+        singbox_asset_template="sing-box-{ver}-linux-arm64.tar.gz",
+        xray_asset_name="Xray-linux-arm64-v8a.zip",
+        is_posix=True,
+    ),
+    (HostOS.LINUX, HostArch.AMD64): PlatformEngineSpec(
+        os_kind=HostOS.LINUX,
+        arch=HostArch.AMD64,
+        singbox_bin_name="sing-box",
+        xray_bin_name="xray",
+        singbox_asset_template="sing-box-{ver}-linux-amd64.tar.gz",
+        xray_asset_name="Xray-linux-64.zip",
+        is_posix=True,
+    ),
+    (HostOS.DARWIN, HostArch.ARM64): PlatformEngineSpec(
+        os_kind=HostOS.DARWIN,
+        arch=HostArch.ARM64,
+        singbox_bin_name="sing-box",
+        xray_bin_name="xray",
+        singbox_asset_template="sing-box-{ver}-darwin-arm64.tar.gz",
+        xray_asset_name="Xray-macos-arm64-v8a.zip",
+        is_posix=True,
+    ),
+    (HostOS.DARWIN, HostArch.AMD64): PlatformEngineSpec(
+        os_kind=HostOS.DARWIN,
+        arch=HostArch.AMD64,
+        singbox_bin_name="sing-box",
+        xray_bin_name="xray",
+        singbox_asset_template="sing-box-{ver}-darwin-amd64.tar.gz",
+        xray_asset_name="Xray-macos-64.zip",
+        is_posix=True,
+    ),
+}
+
+
+def detect_platform_engine_spec(
+    system_name: str | None = None,
+    machine: str | None = None,
+) -> PlatformEngineSpec:
+    """Определяет платформенную спецификацию бинарников и релизов sing-box и Xray."""
+    raw_sys = (system_name if system_name is not None else sys.platform).strip().lower()
+    raw_mach = (machine if machine is not None else platform.machine()).strip().lower()
+
+    if raw_sys.startswith("win"):
+        os_kind = HostOS.WINDOWS
+    elif raw_sys.startswith("linux"):
+        os_kind = HostOS.LINUX
+    elif raw_sys == "darwin":
+        os_kind = HostOS.DARWIN
+    else:
+        raise RuntimeError(f"Неподдерживаемая ОС для загрузки движков: {raw_sys}")
+
+    if raw_mach in {"x86_64", "amd64", "x64"}:
+        arch = HostArch.AMD64
+    elif raw_mach in {"arm64", "aarch64"}:
+        arch = HostArch.ARM64
+    else:
+        raise RuntimeError(f"Неподдерживаемая архитектура CPU для загрузки движков: {raw_mach}")
+
+    return _PLATFORM_SPECS[os_kind, arch]
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,10 +141,11 @@ class DownloadedEngine:
     zip_path: Path
     version: str
 
+
 SINGBOX_REPO = "SagerNet/sing-box"
 XRAY_REPO = "XTLS/Xray-core"
-DEFAULT_SINGBOX_VERSION = "1.14.1"
-DEFAULT_XRAY_VERSION = "26.9.9"
+DEFAULT_SINGBOX_VERSION = "1.14.7"
+DEFAULT_XRAY_VERSION = "26.11.9"
 
 SUPPORTED_SINGBOX_SS_METHODS: frozenset[str] = frozenset({
     "aes-128-gcm",
@@ -94,6 +208,28 @@ def validate_outbound_config(outbound: dict[str, Any], is_xray: bool = False) ->
         method = str(outbound.get("method") or "").strip().lower()
         if method and method not in SUPPORTED_SINGBOX_SS_METHODS:
             return f"неподдерживаемый шифр Shadowsocks ({method})"
+    elif ptype == "wireguard":
+        if not str(outbound.get("private_key") or "").strip():
+            return "пустой private_key WireGuard"
+        addr = outbound.get("address")
+        if not isinstance(addr, list) or not any(str(x or "").strip() for x in addr):
+            return "отсутствует локальный address WireGuard"
+        peers = outbound.get("peers")
+        if not isinstance(peers, list) or not peers:
+            return "отсутствуют peers WireGuard"
+        for idx, peer in enumerate(peers):
+            if not isinstance(peer, dict):
+                return f"некорректный peer[{idx}] WireGuard"
+            if not str(peer.get("address") or "").strip():
+                return f"отсутствует address у peer[{idx}] WireGuard"
+            if not str(peer.get("public_key") or "").strip():
+                return f"отсутствует public_key у peer[{idx}] WireGuard"
+            try:
+                pport = int(peer.get("port") or 0)
+            except (TypeError, ValueError):
+                return f"некорректный порт у peer[{idx}] WireGuard"
+            if not (0 < pport <= 65535):
+                return f"порт peer[{idx}] WireGuard вне диапазона ({pport})"
 
     if isinstance(tls := outbound.get("tls"), dict):
         reality = tls.get("reality")
@@ -114,7 +250,7 @@ def clean_proxy_env() -> dict[str, str]:
 
 def compute_file_sha256(path: Path) -> str:
     h = hashlib.sha256()
-    with open(path, "rb") as f:
+    with path.open("rb") as f:
         while chunk := f.read(1 << 16):
             h.update(chunk)
     return h.hexdigest().lower()
@@ -194,9 +330,10 @@ def _is_port_free(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         try:
             s.bind(("127.0.0.1", port))
-            return True
         except OSError:
             return False
+        else:
+            return True
 
 
 def alloc_port(max_attempts: int = 1000) -> int:
@@ -234,7 +371,7 @@ def app_bin_dir(custom_dir: Path | str | None = None) -> Path:
 def download_file(url: str, dest: Path, timeout: float = 120.0) -> None:
     tmp = dest.with_suffix(dest.suffix + ".part")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as r, open(tmp, "wb") as f:
+    with urllib.request.urlopen(req, timeout=timeout) as r, tmp.open("wb") as f:
         while True:
             chunk = r.read(1 << 16)
             if not chunk:
@@ -264,12 +401,33 @@ def _resolve_asset_url(repo: str, tag: str, want: str) -> str:
 
 def _extract_binary(exe_dst: Path, zip_path: Path) -> None:
     exe_name = exe_dst.name.lower()
+    if zip_path.name.lower().endswith((".tar.gz", ".tgz")):
+        with tarfile.open(zip_path, mode="r:gz") as tf:
+            members = [
+                m
+                for m in tf.getmembers()
+                if m.isfile() and Path(m.name.replace("\\", "/")).name.lower() == exe_name
+            ]
+            if not members:
+                raise SystemExit(f"В {zip_path.name} нет {exe_name}")
+            best = min(members, key=lambda m: (m.name.replace("\\", "/").count("/"), len(m.name)))
+            src_stream = tf.extractfile(best)
+            if src_stream is None:
+                raise SystemExit(f"Не удалось прочитать {best.name} из {zip_path.name}")
+            with src_stream, exe_dst.open("wb") as o:
+                shutil.copyfileobj(src_stream, o)
+        return
+
     with zipfile.ZipFile(zip_path) as z:
-        hits = [n for n in z.namelist() if n.replace("\\", "/").lower().endswith(exe_name)]
+        hits = [
+            n
+            for n in z.namelist()
+            if Path(n.replace("\\", "/")).name.lower() == exe_name
+        ]
         if not hits:
             raise SystemExit(f"В {zip_path.name} нет {exe_name}")
         src = min(hits, key=lambda n: (n.replace("\\", "/").count("/"), len(n)))
-        with z.open(src) as f, open(exe_dst, "wb") as o:
+        with z.open(src) as f, exe_dst.open("wb") as o:
             shutil.copyfileobj(f, o)
 
 
@@ -332,46 +490,152 @@ def _download_engine(
         raise
 
 
+SINGBOX_FORK_TAG = "throneproj"
+
+
+def _download_single_engine(
+    repo: str,
+    version: str,
+    asset_pattern: str,
+    exe_path: Path,
+    target_bin_dir: Path,
+    fallback_version: str,
+    *,
+    executable: bool = False,
+) -> str:
+    dl = _download_engine(
+        repo,
+        version,
+        asset_pattern,
+        target_bin_dir,
+        fallback_version=fallback_version,
+    )
+    _extract_binary(exe_path, dl.zip_path)
+    if executable:
+        exe_path.chmod(0o755)
+    return dl.version
+
+
 def ensure_binaries(
     ver_sb: str,
     ver_xr: str,
     force: bool = False,
     bin_dir: Path | None = None,
+    platform_spec: PlatformEngineSpec | None = None,
 ) -> EngineBinaries:
+    spec = platform_spec or detect_platform_engine_spec()
     target_bin_dir = bin_dir or app_bin_dir()
-    sb_exe = target_bin_dir / "sing-box.exe"
-    xr_exe = target_bin_dir / "xray.exe"
+    sb_exe = target_bin_dir / spec.singbox_bin_name
+    xr_exe = target_bin_dir / spec.xray_bin_name
     manifest = target_bin_dir / "current.json"
-    want = {"singbox": ver_sb, "xray": ver_xr}
-    if not force and sb_exe.exists() and xr_exe.exists() and manifest.exists():
+    prev: dict[str, Any] = {}
+    if manifest.exists():
         try:
-            if json.loads(manifest.read_text("utf-8")) == want:
-                return EngineBinaries(singbox=sb_exe, xray=xr_exe)
+            loaded = json.loads(manifest.read_text("utf-8"))
+            if isinstance(loaded, dict):
+                prev = loaded
         except (OSError, json.JSONDecodeError):
-            pass
+            prev = {}
 
-    console.print(f"Скачиваю движки: sing-box v{ver_sb}, Xray v{ver_xr} ...")
-    sb_dl = _download_engine(
-        SINGBOX_REPO,
-        ver_sb,
-        "sing-box-{ver}-windows-amd64.zip",
-        target_bin_dir,
-        fallback_version=DEFAULT_SINGBOX_VERSION,
-    )
-    _extract_binary(sb_exe, sb_dl.zip_path)
+    is_fork = prev.get("singbox_fork") == SINGBOX_FORK_TAG and sb_exe.exists() and not force
+    if (
+        not force
+        and sb_exe.exists()
+        and xr_exe.exists()
+        and prev.get("xray") == ver_xr
+        and (is_fork or prev.get("singbox") == ver_sb)
+    ):
+        return EngineBinaries(singbox=sb_exe, xray=xr_exe)
 
-    xr_dl = _download_engine(
-        XRAY_REPO,
-        ver_xr,
-        "Xray-windows-64.zip",
-        target_bin_dir,
-        fallback_version=DEFAULT_XRAY_VERSION,
-    )
-    _extract_binary(xr_exe, xr_dl.zip_path)
+    if is_fork:
+        actual_sb = str(prev.get("singbox") or ver_sb)
+        console.print(f"Обновляю Xray v{ver_xr} (кастомный sing-box [{SINGBOX_FORK_TAG}] сохранён) ...")
+        actual_xr = _download_single_engine(
+            XRAY_REPO,
+            ver_xr,
+            spec.xray_asset_name,
+            xr_exe,
+            target_bin_dir,
+            DEFAULT_XRAY_VERSION,
+            executable=spec.is_posix,
+        )
+        actual_want: dict[str, str] = {
+            "singbox": actual_sb,
+            "singbox_fork": SINGBOX_FORK_TAG,
+            "xray": actual_xr,
+        }
+    else:
+        console.print(f"Скачиваю движки: sing-box v{ver_sb}, Xray v{ver_xr} ...")
+        actual_sb = _download_single_engine(
+            SINGBOX_REPO,
+            ver_sb,
+            spec.singbox_asset_template,
+            sb_exe,
+            target_bin_dir,
+            DEFAULT_SINGBOX_VERSION,
+            executable=spec.is_posix,
+        )
+        actual_xr = _download_single_engine(
+            XRAY_REPO,
+            ver_xr,
+            spec.xray_asset_name,
+            xr_exe,
+            target_bin_dir,
+            DEFAULT_XRAY_VERSION,
+            executable=spec.is_posix,
+        )
+        actual_want = {"singbox": actual_sb, "xray": actual_xr}
 
-    actual_want = {"singbox": sb_dl.version, "xray": xr_dl.version}
     manifest.write_text(json.dumps(actual_want), encoding="utf-8")
     return EngineBinaries(singbox=sb_exe, xray=xr_exe)
+
+
+_DEFAULT_WG_ALLOWED_IPS: list[str] = ["0.0.0.0/0", "::/0"]
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedSingboxEntry:
+    is_endpoint: bool
+    entry: dict[str, Any]
+
+
+def _prepare_singbox_entry(outbound: dict[str, Any], tag: str) -> PreparedSingboxEntry:
+    """Нормализует запись sing-box: WireGuard/AWG -> endpoints с allowed_ips, остальные -> outbounds."""
+    entry = copy.deepcopy(outbound)
+    entry["tag"] = tag
+    if str(entry.get("type") or "").strip().lower() == "wireguard":
+        raw_peers = entry.get("peers")
+        if isinstance(raw_peers, list):
+            for peer in raw_peers:
+                if isinstance(peer, dict) and not peer.get("allowed_ips"):
+                    peer["allowed_ips"] = list(_DEFAULT_WG_ALLOWED_IPS)
+        return PreparedSingboxEntry(is_endpoint=True, entry=entry)
+    return PreparedSingboxEntry(is_endpoint=False, entry=entry)
+
+
+def _assemble_singbox_config(
+    inbounds: list[dict[str, Any]],
+    outbounds: list[dict[str, Any]],
+    endpoints: list[dict[str, Any]],
+    route: dict[str, Any],
+    log_path: str = "",
+    extra_outbounds: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Собирает итоговый JSON-конфиг sing-box (SSOT для одиночного и пакетного режимов)."""
+    all_outbounds = list(outbounds)
+    all_endpoints = list(endpoints)
+    if extra_outbounds:
+        all_outbounds.extend(copy.deepcopy(extra) for extra in extra_outbounds)
+    all_outbounds.append({"type": "direct", "tag": "direct"})
+    cfg: dict[str, Any] = {
+        "log": {"level": "error", "output": log_path} if log_path else {"level": "error"},
+        "inbounds": inbounds,
+        "outbounds": all_outbounds,
+        "route": route,
+    }
+    if all_endpoints:
+        cfg["endpoints"] = all_endpoints
+    return cfg
 
 
 def build_singbox_config(
@@ -380,18 +644,17 @@ def build_singbox_config(
     log_path: str = "",
     extra_outbounds: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    ob = dict(outbound)
-    ob["tag"] = "probe"
-    outbounds = [ob]
-    if extra_outbounds:
-        outbounds.extend(extra_outbounds)
-    outbounds.append({"type": "direct", "tag": "direct"})
-    return {
-        "log": {"level": "error", "output": log_path} if log_path else {"level": "error"},
-        "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": port}],
-        "outbounds": outbounds,
-        "route": {"final": "probe"},
-    }
+    prepared = _prepare_singbox_entry(outbound, "probe")
+    endpoints = [prepared.entry] if prepared.is_endpoint else []
+    outbounds = [] if prepared.is_endpoint else [prepared.entry]
+    return _assemble_singbox_config(
+        inbounds=[{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": port}],
+        outbounds=outbounds,
+        endpoints=endpoints,
+        route={"final": "probe"},
+        log_path=log_path,
+        extra_outbounds=extra_outbounds,
+    )
 
 
 def build_xray_config(
@@ -422,6 +685,7 @@ def build_singbox_batch_config(
     """Формирует мультипортовую конфигурацию sing-box для пакетной проверки пачки серверов."""
     inbounds: list[dict[str, Any]] = []
     outbounds: list[dict[str, Any]] = []
+    endpoints: list[dict[str, Any]] = []
     rules: list[dict[str, Any]] = []
     for idx, item in enumerate(items):
         in_tag = f"in-{idx}"
@@ -434,20 +698,20 @@ def build_singbox_batch_config(
                 "listen_port": item.port,
             }
         )
-        ob = copy.deepcopy(item.outbound)
-        ob["tag"] = out_tag
-        outbounds.append(ob)
+        prepared = _prepare_singbox_entry(item.outbound, out_tag)
+        if prepared.is_endpoint:
+            endpoints.append(prepared.entry)
+        else:
+            outbounds.append(prepared.entry)
         rules.append({"inbound": [in_tag], "outbound": out_tag})
 
-    if extra_outbounds:
-        outbounds.extend(extra_outbounds)
-    outbounds.append({"type": "direct", "tag": "direct"})
-    return {
-        "log": {"level": "error"},
-        "inbounds": inbounds,
-        "outbounds": outbounds,
-        "route": {"rules": rules, "final": "direct"},
-    }
+    return _assemble_singbox_config(
+        inbounds=inbounds,
+        outbounds=outbounds,
+        endpoints=endpoints,
+        route={"rules": rules, "final": "direct"},
+        extra_outbounds=extra_outbounds,
+    )
 
 
 def build_xray_batch_config(

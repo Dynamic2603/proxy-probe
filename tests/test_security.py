@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-import pytest
+from typing import TYPE_CHECKING
 
 from proxy_probe.models import Server, ThroneGroup
+
+if TYPE_CHECKING:
+    import pytest
 from proxy_probe.orchestrator import filter_insecure_servers, gather_sources
 from proxy_probe.security import (
     STREAM_CIPHERS,
@@ -94,7 +97,7 @@ def test_singbox_vless_tls_pinned_is_secure() -> None:
         "tls": {
             "enabled": True,
             "insecure": True,
-            "certificate_sha256": "abcdef123456",
+            "certificate_sha256": "abcdef123456",  # pragma: allowlist secret
         },
     }
     info = evaluate_security(obj, engine="sing-box")

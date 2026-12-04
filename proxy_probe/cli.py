@@ -1322,7 +1322,7 @@ def _execute_probe_pool(
     if cache_line:
         console.print(f"[dim]{cache_line}[/dim]")
 
-    if not to_probe:
+    if not to_probe and not getattr(ctx, "auto_warp", False):
         return PoolProbeSummary(completed=0, interrupted=False)
 
     registry = ProcessRegistry()
@@ -1367,6 +1367,7 @@ def _execute_probe_pool(
         return PoolProbeSummary(completed=completed_count, interrupted=True)
 
     pool_for_export = all_servers if all_servers is not None else to_probe
+    added_warp_exportable = False
     if getattr(ctx, "auto_warp", False) and not stop_event.is_set():
         alive_warp_cnt = sum(
             1 for s in pool_for_export if s.group_id == WARP_GROUP_ID and s.is_alive_exportable
@@ -1420,6 +1421,7 @@ def _execute_probe_pool(
                         to_probe.append(srv)
                     if srv.result == RESULT_ALIVE:
                         alive_direct.append(srv)
+                    added_warp_exportable = True
                     completed_count += 1
 
         if (warp_path := getattr(ctx, "warp_awg_file", None)) is not None:
@@ -1427,7 +1429,7 @@ def _execute_probe_pool(
             with contextlib.suppress(OSError):
                 write_warp_import_file(all_warp_srvs, warp_path, accumulate=False, agy_only=False)
 
-    if alive_direct:
+    if alive_direct or added_warp_exportable:
         with contextlib.suppress(OSError):
             write_split_import_files(ctx.cache, ctx.out_dir, fallback_servers=pool_for_export)
 
@@ -1964,9 +1966,10 @@ def _acquire_run_lock(lock_path: Path | None) -> Any:
 
 
 def main(argv: list[str] | None = None) -> int:
-    load_dotenv()
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
     args = build_arg_parser().parse_args(raw_argv)
+    with contextlib.suppress(OSError):
+        load_dotenv()
 
     for stream in (sys.stdout, sys.stderr):
         recfg = getattr(stream, "reconfigure", None)

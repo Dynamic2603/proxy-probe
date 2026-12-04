@@ -453,19 +453,27 @@ def test_execute_probe_pool_representative_filter_alive(tmp_path: Path) -> None:
     assert s2.result == RESULT_OK
 
 
-def test_main_calls_load_dotenv() -> None:
-    with (
-        patch("proxy_probe.cli.load_dotenv") as mock_load_dotenv,
-        patch("proxy_probe.cli.build_arg_parser") as mock_parser,
-    ):
-        mock_parser.return_value.parse_args.side_effect = SystemExit(0)
-        try:
-            from proxy_probe.cli import main
+def test_main_calls_load_dotenv_safely() -> None:
+    import pytest
 
-            main()
-        except SystemExit:
-            pass
+    from proxy_probe.cli import main
+
+    with (
+        patch("proxy_probe.cli.load_dotenv", side_effect=PermissionError("denied")) as mock_load_dotenv,
+        patch("proxy_probe.cli._run_clear_dead") as mock_clear,
+    ):
+        rc = main(["--clear-dead"])
+        assert rc == 0
         mock_load_dotenv.assert_called_once()
+        mock_clear.assert_called_once()
+
+    with (
+        patch("proxy_probe.cli.load_dotenv") as mock_help_dotenv,
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        main(["--help"])
+    assert exc_info.value.code == 0
+    mock_help_dotenv.assert_not_called()
 
 
 def test_cli_geo_precheck_and_web_flags() -> None:
@@ -1038,3 +1046,50 @@ def test_run_probe_pipeline_autonomous_without_throne_db(tmp_path: Path, monkeyp
     assert (tmp_path / "proxy-ok-chain.txt").is_file()
     assert (tmp_path / "proxy-alive-direct.txt").is_file()
     assert (tmp_path / "proxy-alive-chain.txt").is_file()
+
+
+def test_execute_probe_pool_runs_auto_warp_when_to_probe_empty(tmp_path: Path) -> None:
+    from proxy_probe.models import Stage2Mode
+    from proxy_probe.sources import WARP_GROUP_ID
+
+    warp_srv = Server(
+        WARP_GROUP_ID,
+        "WARP (локальный)",
+        "warp1",
+        "sing-box",
+        "162.159.192.1",
+        2408,
+        {
+            "type": "wireguard",
+            "address": ["172.16.0.2/32"],
+            "private_key": "SYNTHETIC_PRIV_KEY_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",  # pragma: allowlist secret
+            "peers": [{"address": "162.159.192.1", "port": 2408, "public_key": "pub="}],
+        },
+        "fresh",
+        result=RESULT_OK,
+    )
+    warp_file = tmp_path / "warp-awg.txt"
+    ctx = make_runtime_context(
+        out_dir=tmp_path,
+        stage2_mode=Stage2Mode.TOKENLESS,
+        auto_warp=True,
+        warp_min=5,
+        warp_batch=2,
+        warp_workers=1,
+        warp_awg_file=warp_file,
+    )
+    with patch("proxy_probe.cli.generate_and_probe_warp_candidates", return_value=[warp_srv]) as mock_warp:
+        summary = _execute_probe_pool(
+            to_probe=[],
+            jobs=1,
+            timeouts={"start": 1.0, "probe": 1.0, "geo": 1.0},
+            ctx=ctx,
+            print_timeout="5s",
+            all_servers=[],
+        )
+
+    assert summary.interrupted is False
+    assert summary.completed == 1
+    mock_warp.assert_called_once()
+    assert warp_file.is_file()
+    assert (tmp_path / "proxy-ok-direct.txt").is_file()

@@ -76,6 +76,30 @@ def get_github_token() -> str | None:
     return None
 
 
+def _fetch_existing_gist_filenames(
+    gist_id: str,
+    token: str,
+    *,
+    timeout: float = 15.0,
+) -> set[str]:
+    """Возвращает множество имён файлов, реально присутствующих сейчас в Gist."""
+    req = urllib.request.Request(
+        f"{GITHUB_API_BASE}/gists/{gist_id}",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "proxy-probe",
+        },
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        files = data.get("files") if isinstance(data, dict) else None
+        if isinstance(files, dict):
+            return {str(k) for k in files}
+    return set()
+
+
 def sync_files_to_gist(
     file_paths: Sequence[Path | str],
     gist_id: str,
@@ -125,10 +149,36 @@ def sync_files_to_gist(
         files_dict[path.name] = {"content": normalized}
         uploaded_names.append(path.name)
 
-    for legacy_name in remove_filenames:
-        clean_legacy = legacy_name.strip()
-        if clean_legacy and clean_legacy not in files_dict:
-            files_dict[clean_legacy] = None
+    clean_legacy_names = [
+        clean_name
+        for legacy_name in remove_filenames
+        if (clean_name := legacy_name.strip()) and clean_name not in files_dict
+    ]
+    if clean_legacy_names:
+        try:
+            existing_names = _fetch_existing_gist_filenames(
+                clean_id,
+                auth_token,
+                timeout=timeout,
+            )
+        except urllib.error.HTTPError as exc:
+            body = (exc.read() or b"").decode("utf-8", "replace")
+            safe_body = body[:150].strip().replace(clean_id, masked) if clean_id else body[:150].strip()
+            return GistSyncResult(
+                success=False,
+                gist_id=clean_id,
+                error_message=f"HTTP {exc.code}: {safe_body}",
+            )
+        except Exception as exc:
+            err_text = str(exc).replace(clean_id, masked) if clean_id else str(exc)
+            return GistSyncResult(
+                success=False,
+                gist_id=clean_id,
+                error_message=err_text,
+            )
+        for legacy_name in clean_legacy_names:
+            if legacy_name in existing_names:
+                files_dict[legacy_name] = None
 
     payload: dict[str, Any] = {"files": files_dict}
     if description:

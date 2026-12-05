@@ -1,137 +1,66 @@
-# Рекомендации и контекст для агентов (AGENTS.md)
+# Проектное дополнение: proxy-probe (`pxp`)
 
-Код — документация: механика проверки описана в пакете `proxy_probe` (константы, классификатор, схемы конфигов движков, кэш).
+Кроссплатформенный (`Windows` / `Linux`, Python 3.11+, `uv`, `curl-cffi`,
+`Rich`, `InquirerPy`, `loguru`, `tqdm`) многоступенчатый пробер и селектор
+прокси-пулов на базе `sing-box` и `Xray` с поддержкой Proxy Chaining, генерации
+Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в GitHub Secret Gist.
 
-## Команды запуска и верификации
+## Команды запуска, сборки и проверок
 
-- Единая интерактивная точка входа TUI: `run.cmd` (или `uv run pxp` без аргументов — открывает цикл главного меню `InquirerPy` + `Rich`; `run.cmd` задаёт заголовок `proxy-probe (pxp)` и при штатном интерактивном выходе `ERRORLEVEL == 0` не ждёт `pause`).
-- Прямые CLI-режимы `pxp` (`proxy_probe.cli:main`):
-  - Проверка пула (Stage 0 TCP -> Stage 1 URL Liveness -> Stage 2 AGY/Tokenless -> Stage 3 Chain Retry): `uv run pxp --group <id[,id...]> / --all-groups` (плюс флаги `--subset <N>`, `--refresh-dead`, `--refresh-alive`, `--refresh-blocked`, `--refresh-cache`, `--no-payload-check`, `--payload-timeout <sec>`, `--no-chain`, `--chain-proxy <query>`, `--chain-top <N>`, `--chain-tcp-dead`).
-  - Автономный безтокенный/серверный запуск без `throne.db` и `agy`: `--stage2-mode tokenless --subs-file <path> --sub-url <url> --include-pool --auto-warp --warp-min <N> --warp-batch <N> --warp-workers <N> --batch-size <N> --lock-file <path> --gist-prune-legacy` (эталонные юниты — `deploy/systemd/proxy-probe.service` и `deploy/systemd/proxy-probe.timer`).
-  - Рабочий каталог и логирование: `--out <dir>` (по умолчанию `data/`, переопределение `PROXY_PROBE_DATA_DIR`), `--cache <path>` (по умолчанию `data/results.json`), `--log-level <TRACE|DEBUG|INFO|WARNING|ERROR|CRITICAL>` (`PROXY_PROBE_LOG_LEVEL`), `--log-file <path>` (`PROXY_PROBE_LOG_FILE`, по умолчанию `<out>/proxy-probe.jsonl`), `--no-log-file`.
-  - Очистка кэша от `DEAD`: `uv run pxp --clear-dead`.
-- Контроль качества перед завершением правок:
-  - Единый прогон линтеров (`ruff`, `mypy`, `vulture`): `uv run --with pre-commit pre-commit run --all-files`
-  - Проверка потенциальных секретов из корня управляющего репозитория: `uv run --no-sync detect-secrets-hook <изменённые_файлы>`
-  - Модульные тесты: `uv run pytest -q`
+- Интерактивный TUI-режим: `run.cmd` или `uv run pxp` (без аргументов).
+- Прямой CLI-прогон пула: `uv run pxp --group <id[,id...]> / --all-groups`
+  (автономный headless-режим без `throne.db` и `agy`:
+  `--stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --lock-file data/.pxp.lock --table none --no-pause`).
+- Генерация WARP (AWG 3.1):
+  `uv run pxp --gen-warp [--warp-count N] [--warp-agy]`; очистка `DEAD` из кэша:
+  `uv run pxp --clear-dead`.
+- Контроль качества (обязателен перед завершением правок):
+  - Линтеры и типы (`ruff`, `mypy`, `vulture`):
+    `uv run --directory projects/proxy-probe --with pre-commit pre-commit run --all-files`
+  - Модульные тесты: `uv run --directory projects/proxy-probe pytest -q`
+  - Проверка на секреты (из корня Control Plane):
+    `uv run --no-sync detect-secrets-hook <изменённые_файлы>`
 
----
+## Архитектурные границы и инварианты (SSOT)
 
-## Внешние источники информации и движки
+- Пользовательское описание режимов, флагов и схемы кэша ---
+  [`README.ru.md`](README.ru.md) и [`README.md`](README.md); архитектурный
+  бэклог --- [`TODO.md`](TODO.md).
+- Конвейер проверки (`cli.py`, `prober.py`, `chain.py`): `Stage 0` (L4 TCP
+  предфильтр, UDP-протоколы `hysteria2`/`tuic`/`wireguard` проходят напрямую) ->
+  `Stage 1` (пакетные in-memory песочницы `run_liveness_batch` по
+  `gstatic.com/generate_204` + скачивание `>= 64 КБ` несжатого payload против
+  обрыва ТСПУ + гео и `geo_precheck` через `curl_cffi` Chrome uTLS) -> `Stage 2`
+  (`agy` с дедупликацией по `ip_out` и защитой `QuotaCircuitBreaker` либо
+  безтокенный `tokenless`) -> `Stage 3` (`ChainBridge` `urltest` для узлов,
+  сброшенных DPI на Stage 1, и опционально `--chain-tcp-dead`).
+- Идентичность и 4-файловый экспорт (`models.py`, `cache.py`, `reporter.py`):
+  кэш `data/results.json` индексируется по `Server.cache_key` (`config_identity`
+  с учётом `fp`), а экспорт дедуплицируется по `endpoint_identity`
+  (`Server.export_rank`) в 4 файла (`proxy-ok-direct.txt`, `proxy-ok-chain.txt`,
+  `proxy-alive-direct.txt`, `proxy-alive-chain.txt`; пустые списки записываются
+  как `[]\n`).
+- Безопасность (`security.py`): небезопасные конфигурации (открытый трафик без
+  TLS, `allowInsecure` без пиннинга, потоковые шифры Shadowsocks
+  `STREAM_CIPHERS`) безусловно отсеиваются на входе, при загрузке кэша и перед
+  экспортом.
 
-1. **Репозиторий Throne**: `https://github.com/throneproj/Throne` (C++/Qt, движки sing-box и Xray).
-   - Каталог данных: `%LOCALAPPDATA%\Throne` или `%APPDATA%\Throne`.
-   - `config\throne.db` — SQLite: активные группы, URL подписок, схемы `outbound_json`. Скрипт использует безопасный снимок БД с WAL в `%TEMP%\proxy-probe\snapshot\`.
-   - `ThroneCore.exe` — определяет версии движков при запуске.
-2. **Официальные релизы движков (GitHub Releases) и кроссплатформенность (`linux/arm64`)**:
-   - Актуальные версии определяются из `ThroneCore.exe` (при наличии локальной установки Throne) либо берутся из констант `DEFAULT_SINGBOX_VERSION = "1.14.7"` и `DEFAULT_XRAY_VERSION = "26.11.9"`.
-   - Выбор имён бинарников (`sing-box`/`sing-box.exe`, `xray`/`xray.exe`) и форматов архивов (`.zip` / `.tar.gz` с `chmod 0o755` на POSIX) определяется чистой функцией `detect_platform_engine_spec()` (`PlatformEngineSpec`, `HostOS`, `HostArch` в `proxy_probe/engines.py`).
-   - Бинарники кэшируются в папке `bin/` в корне проекта (или переопределяются через `PROXY_PROBE_BIN_DIR`) и валидируются по SHA-256 из релизов upstream (`.dgst` / `.sha256`).
-3. **Целевой API и гео**:
-   - `https://generativelanguage.googleapis.com/v1beta/...` — Gemini API (маркер гео-блока: `User location is not supported`).
-   - `proxy_probe/ip_lookup.py` — каскад гео- и ISP-определения (`ipwho.is` -> `ipapi.co` -> `https://whois.ru/`, включая XHR `get-my-ip` и парсинг WHOIS HTML) для отчётов и детекта входящей сети.
-4. **Защита от исчерпания квот agy / Gemini**:
-   - Автоматический выбор легковесной модели через `detect_best_agy_model` и `resolve_lightest_flash_model` (приоритет: `flash.*low` -> `flash.*medium` -> `flash` -> `hydrogen.*low` -> `hydrogen.*medium` -> `hydrogen`; переопределение через `--agy-model` / `AGY_MODEL`).
-   - Кэширование выбранной модели в метаданных `results.json` (`meta.best_model`, TTL 24ч) устраняет повторные вызовы `agy models` (9с) при регулярных запусках.
-   - Семафор ограничения параллелизма к `agy` (`--agy-concurrency`, по умолчанию 4 процесса) и дедупликация вызовов `agy.exe` в `_run_agy_stage` по уникальному выходному IP (`ip_out`): для всех живых туннелей с одинаковым `ip_out` проверка `agy.exe` выполняется ровно один раз (на самом быстром сервере), а вердикт `AGY-OK` / `AGY-BLOCK` проецируется на сиблингов.
-   - Автомат аварийного отключения `QuotaCircuitBreaker`: при ошибке `individual quota reached` вызовы `agy` мгновенно отключаются для последующих серверов; туннели, прошедшие Stage 1 (`gstatic.com/generate_204`), сохраняют статус `ALIVE` и попадают в `proxy-alive-direct.txt` / `proxy-alive-chain.txt`.
-   - В режиме `--stage2-mode tokenless` поиск бинарника `agy`, `check_agy_health` и `detect_best_agy_model` пропускаются, а вердикт выносится на Stage 1 по результатам `gemini.google.com/app?hl=en` через `curl_cffi`.
-   - Предстартовая проверка `check_agy_health` в режиме `agy` предупреждает об исчерпании квоты до запуска тестирования пула.
-5. **Дедупликация и кэширование по конфигурации (SSOT)**:
-   - Канонический ключ `Server.config_identity` нормализует параметры между диалектами Xray и sing-box (`protocol:host:port:cred:sni:reality_pk:fingerprint:flow:alpn:path`).
-   - Ленивая мемоизация SSOT-свойств (`config_identity`, `cache_key`, `sni`, `fingerprint`, `is_tcp_protocol`) на экземпляре `Server` устраняет десятки тысяч избыточных вычислений и ускоряет дедупликацию в 20 раз (0.02с на 14k серверов).
-   - Идентичность устраняет зависимость от диалекта и исключает артефакты БД (например `packet_encoding: xudp`), позволяя свежим записям из онлайна (`fresh`) вытеснять устаревшие копии из локальной БД Throne (`db`).
-   - Профили с различными uTLS фингерпринтами (`chrome`, `firefox`, ...) сохраняют независимость в кэше и пуле проверки.
-6. **L4 TCP предфильтр (Stage 0)**:
-   - Быстрый отсев недоступных хостов по сокетному 3-way handshake (`socket.create_connection`) перед запуском локальных движков `sing-box` / `Xray`.
-   - SSOT дедупликация эндпоинтов `(server, server_port)`: уникальный хост проверяется строго один раз параллельно (`batch_probe_tcp`), результат проецируется на все профили этого эндпоинта.
-   - Изоляция UDP-протоколов: `hysteria2`, `tuic`, `wireguard` прозрачно минуют предфильтр (`Server.is_tcp_protocol`).
-   - CLI-флаги управления: `--no-tcp-prefilter`, `--tcp-timeout` (по умолчанию 1.5с), `--tcp-concurrency` (по умолчанию 200 воркеров).
-7. **Пакетная мультипортовая проверка движками (Stage 1 Batch Liveness & Stage 2 AGY)**:
-   - Предвалидация совместимости с движком (`validate_outbound_config` в `proxy_probe/engines.py`): до запуска пачки отбраковываются профили с некорректным портом, неподдерживаемыми в `sing-box` потоковыми шифрами Shadowsocks и невалидными ключами Reality (`public_key` / `short_id`), что предотвращает аварийное падение пачек при старте.
-   - Пакетный In-Memory запуск (`run_liveness_batch`, `build_singbox_batch_config`, `build_xray_batch_config` в `proxy_probe/prober.py` и `proxy_probe/engines.py`): профили группируются по типу движка в пачки до `--batch-size` (`LIVENESS_BATCH_SIZE = 64` по умолчанию) серверов и запускаются в **одном** процессе `sing-box` / `Xray` (с индивидуальным входным портом `in-0..in-k -> probe-0..probe-k` и одноволновым параллельным опросом всех портов пачки). При сбое старта пачки автоматически применяется рекурсивная бисекция (`mid = len // 2`).
-   - Декомпозиция по SRP и учёт механики ТСПУ (по материалам `https://github.com/DanielLavrushin/tspu-docs`, коммит `964e6c4ad99dae10b7696e0c2a76fe94429d44e0`, обзор от `2026-11-18`; при изменении поведения ТСПУ в будущем сверяться с этим базовым срезом):
-     - **Stage 1 (`run_liveness_batch`)**: проверяет прохождение трафика по `LIVENESS_URL = "http://www.gstatic.com/generate_204"`, затем верифицирует передачу `>= 64 КБ` несжатых данных (`payload_check` по `PAYLOAD_CHECK_URLS` с `Accept-Encoding: identity`, отключение `--no-payload-check`, таймаут `--payload-timeout 8.0`) для отсева соединений, обрываемых ТСПУ на зарубежных хостингах после `~16–33 КБ` (`~25` пакетов) без TCP RST; далее определяет гео (`fetch_geo`, `resolve_ingress_country`) и выполняет `geo_precheck` (`https://gemini.google.com/app?hl=en` с Chrome TLS через `curl_cffi` и кэшем `IpGeoCheckCache` по `ip_out`). Туннели, оборвавшиеся на `payload_check`, получают `DEAD` с префиксом `preflight: обрыв payload ...` и автоматически уходят в Stage 3, не засоряя списки `proxy-alive-*` и не зависая на 60 с в Stage 2.
-     - **Stage 2 (`Stage2Mode.AGY` / `Stage2Mode.TOKENLESS`) и семантика `AGY-OK`**: в режиме `agy` запускается исключительно для серверов со статусом `ALIVE` (дедуплицированных по уникальному `ip_out`); в безтокенном режиме `tokenless` вердикт выставляется сразу по внутреннему 3-буквенному региону Google из ответа `gemini.google.com/app?hl=en` (`ALLOWED` -> `AGY-OK`, `BLOCKED` -> `AGY-BLOCK`, `CAPTCHA`/`INDETERMINATE` -> `ALIVE`). Статусы `AGY-OK` и `AGY-BLOCK` характеризуют именно **внутреннюю геолокацию/репутацию egress IP у Google и отсутствие региональных ограничений для доступа к Gemini**, а не проходимость локального канала через ТСПУ (поэтому `DEFAULT_TTLS[RESULT_OK] = 72ч` сохраняется без занижения).
-   - Сквозная фильтрация по представителям эндпоинтов (Host-Representative First, отключение: `--no-rep-filter`): применяется как в Stage 1, так и в Stage 3 — для каждого уникального `(server, server_port)` сначала проверяется один представитель, и только при его выживаемости проверяются остальные профили на этом хосте.
-   - Настройка сетевого конвейера и кэша: `--preflight-timeout` (по умолчанию 5.0с), `--payload-timeout` (по умолчанию 8.0с), `--timeout` (по умолчанию 60.0с / `AGY_PRINT_TIMEOUT_DEFAULT = "60s"`), TTL кэша `AGY-BLOCK` снижен до 72ч (`DEFAULT_TTLS[RESULT_BLOCK] = 3 * 86400`), принудительная перепроверка через `--refresh-dead`, `--refresh-alive`, `--refresh-blocked`, `--refresh-cache`; адаптивный дефолт параллелизма `--jobs` (`min(32, max(8, cpu*2))`).
-8. **Интеллектуальное именование и метаданные egress (SSOT)**:
-   - 100% генерация собственного канонического имени (`Server.formatted_tag`): полный отказ от эвристик, разбора или угадывания паттернов в исходных названиях подписок. Имя формируется строго из объективных фактов.
-   - Извлечение расширенных данных egress-геолокации (`ipwho.is`): `country_code`, `city`, `org`/`isp`, `flag`.
-   - Автоматическое обогащение накопленного кэша `results.json` недостающими гео-полями по `ip_out` (`enrich_cached_ok_geo`).
-   - Формирование канонического имени: `{flag} {code}, {city} | {org} (sni: {sni}, fp: {fp})`. При отсутствии гео детерминированный фоллбэк на `{server}:{server_port} (sni: {sni}, fp: {fp})`.
-   - Раздельный экспорт с каноническим тегом в 4 файла: `proxy-ok-direct.txt`, `proxy-ok-chain.txt`, `proxy-alive-direct.txt`, `proxy-alive-chain.txt`.
-9. **Сквозной порядок серверов и автономные источники (`proxy_probe/sources.py`, SSOT)**:
-   - Порядок вкладок подписок/групп: строго `groups_order.display_order` из `throne.db`; при отсутствии `throne.db` используются автономные источники: `subscriptions.json` (шаблон `subscriptions.example.json`, переопределяется `--subs-file` или `PROXY_PROBE_SUBS_FILE`), CLI-флаг `--sub-url`, локальный `warp-awg.txt` (`WARP_GROUP_ID = -3`), накопительный пул из `results.json` (`--include-pool`, `POOL_GROUP_ID = -2`) и `conf/` (`LOCAL_CONF_GROUP_ID = -1`). Приоритет источников в `dedupe_servers`: `fresh > db > cache`.
-   - Порядок профилей внутри каждой группы: строго `groups.profiles_json` из `throne.db` или исходная последовательность ссылок в потоке подписки; сквозная нумерация `s.index = 1..N` сохраняется через Stage 0/1 и итоговую таблицу консоли.
-10. **Скоринг надежности, раздельный 4-файловый экспорт, безопасность и накопительный пул (Lifecycle & Accumulating Pool)**:
-    - Безусловная принудительная фильтрация небезопасных профилей (`is_insecure_server` из `proxy_probe/security.py`: открытый трафик без TLS, `allowInsecure` без пиннинга, устаревшие потоковые шифры Shadowsocks `STREAM_CIPHERS`) применяется сквозным образом на всех границах: при сборе подписок, БД и автономных источников (`gather_sources`, `sources.py`), при загрузке кэша `results.json` (`_is_legacy_or_insecure_entry`) и перед экспортом (`deduplicate_by_endpoint`).
-    - Разделение факта проверки (`ProbeResult`: `AGY-OK`, `ALIVE`, `AGY-BLOCK`, `DEAD`) и внутренней истории в кэше (`LifecycleState`: `ACTIVE`, `DEGRADED`, `DEAD`).
-    - Раздельный 4-файловый экспорт (`write_split_import_files` в `proxy_probe/reporter.py`, `SplitExportResult`): `proxy-ok-direct.txt` / `proxy-ok-chain.txt` (строго `AGY-OK`) и `proxy-alive-direct.txt` / `proxy-alive-chain.txt` (`AGY-OK`, `ALIVE`, `AGY-BLOCK`). После дедупликации по `endpoint_identity` прямые узлы (`via_chain=False`) не дублируются в `-chain` файлы, а пустые списки записываются как валидный JSON `[]\n`. Упавшие в текущем прогоне (`DEAD`) серверы никогда не попадают в выходные файлы подписок, а их история `ok_count` сохраняется в `results.json` (до 3 сбоев подряд) до восстановления или истечения TTL.
-    - Накопительный пул рабочих конфигураций (`extract_pool_servers`, `--include-pool`): перепроверка ранее успешных (`STATE_ACTIVE`/`STATE_DEGRADED`) записей из `results.json` по истечении TTL даже после исчезновения из внешних подписок, с автоматической очисткой истёкших финальных `STATE_DEAD` записей (`prune_expired_dead()`) при штатном сохранении кэша.
-    - Автоматическая санация legacy-записей (`_is_legacy_zapret_entry`): при загрузке `results.json` устаревшие записи от удалённого релея Zapret отбрасываются автоматически.
-    - Рейтинг надежности `score` (0..100): базовые 70 баллов при первом успехе, бонус до +20 за повторные успешные проверки и штраф за высокую задержку (>150мс).
-    - Индикация в `formatted_tag`: `[95⭐]` для стабильных (`score >= 90`), `[70]` для активных (`score < 90`), `[chain]` для серверов, доступных через цепочку прокси.
-    - Реабилитация прямого доступа: если узел, ранее спасённый через цепочку (`via_chain=True`), в новом прогоне проходит Stage 1 напрямую, `via_chain` в кэше автоматически сбрасывается в `False`.
-    - Предохранитель от локального обрыва сети (`_is_mass_network_outage`): если проверено `>= 5` серверов и 100% из них вернули `DEAD`, штрафные баллы (`consecutive_fails`) для ранее рабочих узлов в `results.json` не начисляются, а `prune_expired_dead()` пропускается.
-    - Быстрый сброс неактивных записей (`--clear-dead`): мгновенно очищает из `results.json` все записи со статусом `DEAD`, сохраняя `AGY-OK`, `ALIVE` и `AGY-BLOCK`; межинстансная файловая блокировка `--lock-file` (`msvcrt.locking` / `fcntl.flock`) предотвращает одновременный запуск двух процессов.
-11. **Оптимизация сетевого конвейера и I/O (High-Throughput Ingestion)**:
-    - Мгновенный показ интерактивного меню (0.05с) за счёт подсчёта групп по локальной БД Throne без упреждающего скачивания невыбранных подписок.
-    - Параллельная загрузка онлайн-подписок (`fetch_subscriptions_batch`, пул из 8 воркеров) ускоряет сетевой сбор в 3–4 раза (~8.7с вместо 28.8с).
-    - Компактная сериализация базы кэша `results.json` (`separators=(',', ':')`): сохранение ускорено в 10 раз (0.5с вместо 4.5с), размер файла уменьшен на 27% (с 19.1 МБ до 13.9 МБ).
-12. **Компактный консольный вывод и агрегированная аналитика (Clean Terminal UX)**:
-    - Защита консоли от переполнения: по умолчанию выводятся только рабочие серверы (`--table ok`, `AGY-OK` и `DEGRADED`) с ограничением до 20 строк (`--table-limit 20`).
-    - Изоляция emoji-флагов: в консоли не используются региональные индикаторы эмодзи, ломающие рендеринг в Windows (CMD/PowerShell). Страны отображаются текстовыми кодами и названиями (`DE (Германия)`).
-    - Выделенный модуль расчёта статистики `proxy_probe/stats.py` (`SummaryStats`, SRP/SSOT): агрегирует гео-распределение, задержки (min/median/avg), эффективность подписок (% OK / % ALIVE) и категоризацию причин сбоев (L4 TCP, отсев по узлу, обрыв payload ТСПУ, сброс preflight, геоблок Gemini, таймауты); при отсутствии `AGY-OK` аналитика панели переключается в режим `ALIVE` (`analytics_scope = "ALIVE"`).
-    - Таблица `build_results_table` и итоговая панель `print_summary_panel` (`proxy_probe/ui.py`) выводят отдельные столбцы `Скор`/`Режим`, полностью очищают emoji-флаги на выводе в консоль и отображают путь к `JSONL`-журналу (`report.md` удалён).
-    - В интерактивном мастере (`prompt_probe_options_interactive`) поддерживается выбор режима Stage 2 (`agy` / `tokenless` с сохранением в `results.json["meta"]`), а `read_profiles_for_group` и `check_agy_health` не выполняются до подтверждения выбора (TUI работает без `throne.db`).
-13. **Рейтинг хостинг-провайдеров и автономных систем (ISP/Hosting Analytics)**:
-    - Вычисление рейтинга дата-центров и хостинг-провайдеров (`OrgStat`) в `proxy_probe/stats.py` на основе нормализованного `normalize_org_name(s.org)`.
-    - Метрики каждого провайдера: число рабочих и всего узлов, средняя задержка (`avg_latency_ms` / `alive_latency_ms`), средний скор надежности (`avg_score`), список стран присутствия (`countries` / `alive_countries`).
-    - Ранжирование: по числу `AGY-OK`, затем `ALIVE`, меньшей задержке и большему скору.
-    - Компактный блок в консоли `print_summary_panel` (топ-5).
-14. **Автоматическая синхронизация подписок с GitHub Secret Gist (Zero-Server Remote Sync)**:
-    - Приватная доставка всех четырёх списков (`proxy-ok-direct.txt`, `proxy-ok-chain.txt`, `proxy-alive-direct.txt`, `proxy-alive-chain.txt`) на удалённые устройства (ПК, ноутбук, телефон с Throne) в единый Secret Gist одним `PATCH`-запросом через `sync_files_to_gist` (пустые списки нормализуются в `[]\n`, чтобы Gist не удалял файл; опция `--gist-prune-legacy` удаляет устаревшие `proxy-ok.txt` и `proxy-alive.txt`).
-    - Автоматическая публикация при наличии переменной `PROXY_PROBE_GIST_ID` (или CLI-флага `--gist <ID>`). В консольном выводе и итоговой панели секретный ID гиста всегда маскируется (`GistSyncResult.masked_urls()`).
-    - Бесшовная аутентификация через `gh auth token` (или `GITHUB_TOKEN` / `GH_TOKEN`), не требующая явного ввода секретов.
-    - Выделенный модуль `proxy_probe/gist.py` (SRP, OCP, Anti-brittleness): сетевые сбои изолированы и не блокируют работу основного пайплайна.
-    - Динамические пермалинки `.../raw/proxy-ok-direct.txt`, `.../raw/proxy-ok-chain.txt`, `.../raw/proxy-alive-direct.txt`, `.../raw/proxy-alive-chain.txt` с TTL кэша 5 минут для регулярного автообновления в Throne.
-15. **Geo Precheck через `gemini.google.com` (Chrome uTLS) и безтокенный режим (`--stage2-mode tokenless`)**:
-    - Перед запуском `agy` (а в режиме `--stage2-mode tokenless` — вместо него внутри Stage 1) выполняется неаутентифицированный запрос `fetch_gemini_chrome_utls` к `GEMINI_APP_URL` (`https://gemini.google.com/app?hl=en`) с Chrome TLS-отпечатком (`curl_cffi` `impersonate="chrome"`), `Cookie: SOCS=CAI` и разбором 3-буквенного внутреннего региона Google (`parse_gemini_app_response`, regex `,2,1,200,"([A-Z]{3})"` против `BANNED_GEMINI_ALPHA3`); повторные запросы по одинаковому `ip_out` в пределах прогона дедуплицируются потокобезопасным SingleFlight-кэшем `IpGeoCheckCache`.
-    - Управление предфильтром: CLI-флаги `--no-geo-precheck`, `--geo-precheck-timeout` (по умолчанию `8.0` с), `--stage2-mode {agy,tokenless}`.
-    - Ортогональный статус веб-доступности: при `GeminiGeoStatus.CAPTCHA` (`HTTP 429` / `/sorry/`) узел получает `web_status = "captcha"` и бейдж `[captcha]`; в режиме `tokenless` узлы с капчей или сбоем TLS сохраняются в `ALIVE` (`proxy-alive-*`), а в режиме `agy` дополнительный флаг `--check-web` тестирует `gemini.google.com` и не дисквалифицирует `AGY-OK`.
-16. **Дедупликация профилей по TLS-отпечаткам при экспорте (uTLS Fingerprint Deduplication)**:
-    - Разграничение семантики: `host_port` (физический L4-сокет для предфильтра), `config_identity` (полная конфигурация с отпечатком для кэша `results.json`) и `endpoint_identity` (служба прокси без учёта симуляции браузера для подписки `proxy-ok-*`).
-    - SSOT и DRY: единый метод `Server._parse_config_parts()` извлекает канонический кортеж параметров, используемый как для `config_identity`, так и для `endpoint_identity`.
-    - Иерархия отбора лучшего профиля (`Server.export_rank`): объективные замеры имеют абсолютный приоритет (`ACTIVE` > `DEGRADED`, `via_chain=False` > `via_chain=True`, больший `score`, меньший `latency_ms`, свежая проверка `fresh/db` > старый `cache`). Приоритет отпечатка (`FINGERPRINT_PRIORITIES`: `chrome` > `firefox` > `safari` > ...) используется исключительно как финальный тай-брейкер для защиты от эвристик DPI.
-    - Изоляция ответственности (SRP): чистая функция `deduplicate_by_endpoint` в `proxy_probe/reporter.py` отбирает ровно один лучший рабочий профиль на каждый эндпоинт, устраняя клоны одного сервера с разными `fp` в файлах экспорта и снижая нагрузку на Throne.
-17. **Цепочки прокси для обхода блокировок IP и DPI (Stage 3 Proxy Chaining, `proxy_probe/chain.py`)**:
-    - Работа без драйверов ядра и прав Администратора: обход как L7 DPI, так и L3/L4 блокировок IP-подсетей зарубежных хостингов (Hetzner, OVH, Cloudflare, DigitalOcean) выполняется через каскадирование прокси (`ChainBridge`).
-    - Автоматический выбор входного моста (`select_chain_proxies`, `build_chain_bridge_config`): из серверов, прошедших прямую проверку в текущем прогоне (`via_chain=False`), отбираются топ-5 лучших узлов (по статусу `AGY-OK`, скору и минимальному пингу, дедуплицированных по `endpoint_identity`) и объединяются в нативную группу `urltest` (`http://www.gstatic.com/generate_204`) внутри одного in-memory процесса `sing-box` на локальном SOCKS5-порту. Ручной выбор узла поддерживается через `--chain-proxy <index|host:port|name>` с fallback-поиском по всем активным группам БД Throne (`read_all_db_servers`) и автоматической Stage 1 liveness-проверкой внешнего входного прокси (`_resolve_chain_proxies`).
-    - Память и настройки TUI: `prompt_probe_options_interactive` (`proxy_probe/ui.py`) перед запуском проверки запрашивает режим обновления кэша, входной прокси для Stage 3 (с подсказками из группы `user` и приватных IP, определяемых `is_private_host`) и опцию `--chain-tcp-dead`, а последний выбор (`last_groups`, `last_refresh_mode`, `last_chain_enabled`, `last_chain_proxy`, `last_chain_tcp_dead`) сохраняется в `results.json["meta"]`.
-    - При выборе входных прокси для моста (`select_chain_proxies`) свежепроверенные в текущем прогоне прямые узлы (`not s.from_cache`) имеют абсолютный приоритет над кэшированными и дедуплицируются по физическому `host_port` и `ip_out`.
-    - Пакетный конвейер Stage 3 для кандидатов, отобранных через `_is_chain_retry_candidate` (серверы с открытым в Stage 0 TCP-портом, сброшенные DPI на `generate_204` или на 64-КБ `payload_check` — `"preflight:" in note`, за исключением профилей `wireguard`, которые не перенаправляются через SOCKS5-мост; включён по умолчанию `--chain`, отключение `--no-chain`), а при флаге `--chain-tcp-dead` — также для серверов с L4 TCP-отказом Stage 0 (`_is_tcp_dead_chain_candidate`, кроме DNS-ошибок), которые предварительно фильтруются через мост вызовом `_run_tcp_stage(..., chain_port=bridge.port)` (`probe_tcp_via_socks5`) для обхода IP/подсетевых блокировок ТСПУ:
-      - **Stage 3a (Chain URL Liveness)**: кандидаты проверяются пакетными мультипортовыми песочницами (`run_liveness_batch` с фильтром представителей `use_rep_filter` и маршрутизацией в мост через `apply_chain_detour`) по `gstatic.com/generate_204` (а при `--stage2-mode tokenless` сразу с проверкой региона `gemini.google.com`). Живые узлы получают `RESULT_ALIVE` / `RESULT_OK`, `via_chain=True`, бейдж `[chain]` и пополняют `-chain.txt`-списки.
-      - **Stage 3b (Chain AGY)**: в режиме `--stage2-mode agy` выжившие в Stage 3a узлы проверяются через мост на доступность Gemini API (`geo_precheck` + `agy_probe`); успешные получают `RESULT_OK`, `via_chain=True` и пополняют `proxy-ok-chain.txt`.
-    - В `Server.export_rank` прямые серверы (`direct_weight = 1`) имеют приоритет над цепочечными (`direct_weight = 0`) при равном статусе `ACTIVE`/`DEGRADED`.
-18. **Поддержка WireGuard и AmneziaWG (AWG 3.1) через форк `throneproj/sing-box`**:
-    - `bin/sing-box.exe` собирается из форка `throneproj/sing-box` (+ `throneproj/wireguard-go`, `throneproj/sing`) вместо апстримного `SagerNet/sing-box` и защищён от перезаписи маркером `"singbox_fork": "throneproj"` в `bin/current.json` (`ensure_binaries` в `proxy_probe/engines.py`).
-    - `_prepare_singbox_entry` в `proxy_probe/engines.py` выносит профили `type == "wireguard"` из `outbounds[]` в `endpoints[]` (требование схемы `sing-box` 1.13+/1.15) и подставляет отсутствующий в `throne.db` `allowed_ips: ["0.0.0.0/0", "::/0"]` (единообразно в одиночном, пакетном и цепочечном режимах). В `_chunk_servers_by_engine` (`proxy_probe/cli.py`) `wireguard`-профили изолируются по одному на процесс `sing-box`, чтобы несколько `endpoints` с `172.16.0.2/32` не конфликтовали внутри одного процесса.
-    - `validate_outbound_config` валидирует `private_key`, `address` и `peers`, а `_wireguard_cred_parts` в `proxy_probe/models.py` учитывает параметры `amnezia_wg` и ключей (по SHA-256) в `config_identity` / `endpoint_identity` без утечки приватного ключа.
-    - Архитектурный бэклог и статус альтернатив (заблокированный Вариант A с `ThroneCore.exe`, выполненный Вариант C, отклонённый Вариант B) см. в [TODO.md](TODO.md).
-19. **Генератор и пробер Cloudflare WARP (AWG 3.1) (`proxy_probe/warp.py`)**:
-    - Интерактивный пункт TUI (`select_main_action_interactive` -> `gen_warp`), ручной CLI (`pxp --gen-warp [--warp-count N] [--warp-no-awg] [--warp-agy]`) и автопополнение в общем цикле (`--auto-warp`, `--warp-min 5`, `--warp-batch 12`, `--warp-workers 1`, `--warp-awg-file <path>`): при падении числа живых WARP-профилей из локального `warp-awg.txt` (`WARP_GROUP_ID = -3`) ниже порога запускается `generate_and_probe_warp_candidates`, обновляется `warp-awg.txt`, а прошедшие проверку профили попадают в `proxy-ok-direct.txt` / `proxy-alive-direct.txt`.
-    - Генерация X25519-ключей через `sing-box generate wg-keypair`, регистрация в Cloudflare WARP API (`POST /reg` + обязательный `PATCH /reg/{id}` с `{"warp_enabled": true}`), извлечение `reserved` из `client_id` и фоллбэк через системный/сессионный прокси или живой прокси из `results.json` (искать в `proxy-ok-direct.txt`, `proxy-alive-direct.txt`, `proxy-ok-chain.txt`, `proxy-alive-chain.txt`).
-    - Построение профилей AWG 3.1 (`jc/jmin/jmax`, `h1..h4`, синтезированный SIP INVITE `i1`, `content_padding_addition`, тайминги), отбор в `pick_warp_endpoints` **не более 1 порта на уникальный IP за прогон** (защита от 40–600-секундных таймеров блокировки ТСПУ на паре `(src_ip, dst_ip)` при симметричном L3-хэше без учёта L4-порта; `https://github.com/DanielLavrushin/tspu-docs`, коммит `964e6c4ad99dae10b7696e0c2a76fe94429d44e0`, `2026-11-18`), параллельная проверка каждого кандидата в изолированном процессе `sing-box` (включая `payload_check >= 64 КБ`, `geo_precheck` / `tokenless` и опц. `agy`) и сохранение живых конфигов в `warp-awg.txt` (JSON-массив, при `accumulate=False` и 0 живых сбрасывается в `[]\n`).
-20. **Локальная папка `.conf` профилей WireGuard и AmneziaWG (`proxy_probe/conf.py`)**:
-    - Каталог `conf/` (переопределяется `--conf-dir` или `PROXY_PROBE_CONF_DIR`, `conf/*.conf` в `.gitignore`) автоматически сканируется перед выбором подписок и добавляется в TUI/CLI как виртуальная группа `LOCAL_CONF_GROUP_ID = -1` («Локальные .conf (conf/)», включается/выключается в общем чекбоксе подписок; по умолчанию отмечена, если в папке есть `.conf` файлы).
-    - `parse_wireguard_conf` распознаёт как стандартные WireGuard `.conf` (`PrivateKey`, `Address`, `MTU`, `[Peer]` с `PublicKey`, `PresharedKey`, `Endpoint` IPv4/IPv6/domain, `AllowedIPs`, `PersistentKeepalive`, `Reserved`), так и AmneziaWG 1.0–3.1 (`Jc/Jmin/Jmax`, `S1..S4`, `H1..H4`, `I1..I5`, `HeaderProtectionKey`, `ContentPaddingAddition`, тайминги, `RandomTrailers`, `DisableCookies`), конвертируя их в `sing-box` JSON (`type: "wireguard"`).
-21. **Структурированное логирование (`proxy_probe/logging.py`), каталог `data/` и промежуточные чекпоинты:**
-    - Все runtime-артефакты (`results.json`, `proxy-*.txt`, `warp-awg.txt`, `proxy-probe.jsonl`, `.pxp.lock`) по умолчанию сохраняются в каталог `data/` (`default_data_dir()` / `PROXY_PROBE_DATA_DIR`, переносится `--out` / `--cache` / `--log-file`).
-    - Подсистема логирования на базе `loguru` (`configure_logging`, `make_progress_bar`, `ProgressCheckpointTracker`): диагностика, этапы и ошибки идут в `stderr` (через `tqdm.write` в TTY) и в ротируемый `JSONL`-файл (`rotation="10 MB"`, `retention=3`, уровень `DEBUG`); в неинтерактивной среде (`systemd`/non-TTY) `tqdm` автоматически отключается с периодическими `INFO`-чекпоинтами прогресса без бинарных блобов в `journald`.
-    - Вся телеметрия проходит сквозную санитизацию секретов (`sanitize_log_text`, `mask_url_secrets`, `sanitize_extra_value`): токены GitHub, креды, Gist ID и пути/query подписок маскируются в сообщениях и `extra`.
-    - В `_execute_probe_pool` живые прокси Stage 1 сбрасываются на диск (`write_split_import_files`) до запуска `--auto-warp`, а завершившиеся записи Stage 1/Stage 2 сбрасываются в `results.json` с учётом `checkpointed_results` до входа в Stage 3.
+## Ловушки среды и безопасность (Gotchas)
 
-
-
-
+- **Кастомный форк `sing-box` для AmneziaWG 3.1 (`engines.py`):** апстримный
+  `SagerNet/sing-box` не поддерживает секцию `amnezia_wg`; маркер
+  `"singbox_fork": "throneproj"` в `bin/current.json` защищает кастомный
+  бинарник `bin/sing-box` от перезаписи при `force=False`. Профили `wireguard` в
+  `sing-box 1.13+` размещаются в `endpoints[]` (с `allowed_ips`) и изолируются
+  по одному процессу на профиль.
+- **Ограничение ТСПУ для WARP (`warp.py`):** в `pick_warp_endpoints` отбирается
+  не более 1 порта на уникальный IP за прогон, чтобы не сбрасывать
+  40--600-секундные таймеры блокировки ТСПУ на паре `(src_ip, dst_ip)`.
+- **Изоляция прокси и секретов (`logging.py`, `gist.py`):** перед запуском
+  дочерних `sing-box`/`Xray` переменные `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`
+  очищаются (`clean_proxy_env()`); активный системный TUN-интерфейс искажает
+  проверку. Все логи (`stderr` и `data/proxy-probe.jsonl`) и вывод Gist проходят
+  сквозную санитизацию токенов, URL подписок и `Gist ID` (`mask_gist_id`,
+  `sanitize_log_text`). В код, тесты и документацию этого публичного репозитория
+  запрещено вносить приватные имена хостов, IP-адреса и детали других локальных
+  проектов пользователя.

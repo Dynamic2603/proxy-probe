@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 from curl_cffi import requests as cffi_requests
+from loguru import logger
 
 from .chain import apply_chain_detour, probe_tcp_via_socks5
 from .engines import (
@@ -937,9 +938,11 @@ def _probe_open_liveness_port(
 
     t_pf0 = time.perf_counter()
     if not preflight_check(port, timeout=tm.preflight):
+        lat_ms = int((time.perf_counter() - t_pf0) * 1000)
+        logger.bind(stage="liveness", via_chain=via_chain, latency_ms=lat_ms).debug("Сбой preflight туннеля")
         return ProbeOutcome(
             result=RESULT_DEAD,
-            latency_ms=int((time.perf_counter() - t_pf0) * 1000),
+            latency_ms=lat_ms,
             note="preflight: туннель не пропускает трафик",
             via_chain=via_chain,
         )
@@ -952,6 +955,12 @@ def _probe_open_liveness_port(
         if not pl.ok:
             got_kb = pl.bytes_read // 1024
             need_kb = PAYLOAD_CHECK_MIN_BYTES // 1024
+            logger.bind(
+                stage="liveness",
+                via_chain=via_chain,
+                bytes_read=pl.bytes_read,
+                detail=pl.detail,
+            ).debug("Обрыв payload туннеля")
             return ProbeOutcome(
                 result=RESULT_DEAD,
                 latency_ms=tunnel_latency_ms,
@@ -981,6 +990,13 @@ def _probe_open_liveness_port(
             pre = geo_precheck(port, tm.geo_precheck)
 
         if pre.status == GeminiGeoStatus.BLOCKED or pre.blocked:
+            logger.bind(
+                stage="geo_precheck",
+                ip_out=geo_res.ip_out,
+                region=pre.region,
+                reason=pre.reason,
+                via_chain=via_chain,
+            ).debug("Геоблок Gemini на precheck")
             return ProbeOutcome(
                 result=RESULT_BLOCK,
                 note=f"геоблок (быстрый precheck: {pre.reason})",
@@ -997,6 +1013,13 @@ def _probe_open_liveness_port(
             )
 
         if stage2_mode == Stage2Mode.TOKENLESS:
+            logger.bind(
+                stage="tokenless",
+                ip_out=geo_res.ip_out,
+                region=pre.region,
+                status=pre.status.value,
+                via_chain=via_chain,
+            ).debug("Результат tokenless-проверки")
             if pre.status == GeminiGeoStatus.ALLOWED:
                 ok_note = (
                     f"gemini-utls ({pre.region}) [chain]"
@@ -1140,6 +1163,9 @@ def run_liveness_batch(
     valid_objs: list[dict[str, Any]] = []
     for idx, obj in enumerate(import_objs):
         if cfg_err := validate_outbound_config(obj, is_xray=is_xray):
+            logger.bind(stage="liveness", reason=cfg_err, via_chain=via_chain).debug(
+                "Профиль отклонён предвалидацией"
+            )
             outcomes[idx] = ProbeOutcome(
                 result=RESULT_DEAD,
                 note=f"движок не поднял порт: {cfg_err}",
@@ -1268,6 +1294,12 @@ def run_liveness_batch(
             outcomes[orig_idx] = ProbeOutcome(result=RESULT_DEAD, note=err_note, via_chain=via_chain)
         return outcomes
 
+    logger.bind(
+        stage="liveness",
+        batch_size=len(valid_objs),
+        via_chain=via_chain,
+        error=err_note,
+    ).debug("Сбой старта пачки, запуск бисекции")
     mid = len(valid_objs) // 2
     left_res = run_liveness_batch(
         engine_bin=engine_bin,
@@ -1379,6 +1411,7 @@ def _probe_agy_on_open_port(
                 registry=registry,
             )
     except Exception as e:
+        logger.bind(stage="agy", ip_out=base_outcome.ip_out, error=str(e)).warning("Ошибка запуска agy")
         return ProbeOutcome(
             result=RESULT_ALIVE,
             note=f"agy: {e}"[:160],
@@ -1402,10 +1435,18 @@ def _probe_agy_on_open_port(
             circuit_breaker.trip(quota_info.clean_note)
         result: str = RESULT_ALIVE
         note = quota_info.clean_note
+        logger.bind(stage="agy", reset_after=quota_info.reset_after).warning("Исчерпана квота agy")
     else:
         classified = classify_agy(cli_res.output or "", cli_res.returncode)
         result = classified if classified in (RESULT_OK, RESULT_BLOCK) else RESULT_ALIVE
         note = _format_agy_note(cli_res.output or "", cli_res.returncode, tm.probe)
+        logger.bind(
+            stage="agy",
+            result=result,
+            ip_out=base_outcome.ip_out,
+            via_chain=base_outcome.via_chain,
+            note=note,
+        ).debug("Результат agy-проверки")
 
     web_status = ""
     if check_web and result == RESULT_OK:

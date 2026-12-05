@@ -107,15 +107,6 @@ def is_alive_exportable(result: str, state: str = STATE_ACTIVE) -> bool:
     return result in (RESULT_OK, RESULT_ALIVE, RESULT_BLOCK)
 
 
-def format_score_display(score: int, state: str = STATE_ACTIVE) -> str:
-    """Форматирует скор для таблиц отчетов и консоли с суффиксом-эмодзи."""
-    if state == STATE_DEGRADED:
-        return f"{score}⚠️" if score > 0 else "—"
-    if score >= 90:
-        return f"{score}⭐"
-    return str(score) if score > 0 else "—"
-
-
 DEFAULT_TTLS = {
     RESULT_OK: 3 * 86400,
     RESULT_ALIVE: 3 * 86400,

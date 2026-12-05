@@ -5,7 +5,6 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 from conftest import make_runtime_context
-from tqdm import tqdm
 
 from proxy_probe.cli import _execute_probe_pool, _is_chain_retry_candidate, build_arg_parser
 from proxy_probe.models import (
@@ -314,55 +313,7 @@ def test_cli_parser_table_flags() -> None:
     assert args.table_limit == 100
 
 
-def test_execute_probe_pool_engine_counters_isolated_from_cache(tmp_path: Path) -> None:
-    server = Server(
-        group_id=1,
-        group_name="Test",
-        name="s1",
-        engine="sing-box",
-        server="1.1.1.1",
-        server_port=443,
-        import_obj={},
-        source="fresh",
-    )
-
-    live_res = [ProbeOutcome(result=RESULT_ALIVE, country="US", ip_out="1.1.1.1", latency_ms=100, note="alive")]
-    agy_res = ProbeOutcome(result=RESULT_OK, country="US", ip_out="1.1.1.1", latency_ms=100, note="ok")
-
-    postfix_calls: list[str] = []
-    real_set_postfix = tqdm.set_postfix_str
-
-    def fake_set_postfix(self: Any, s: str = "", refresh: bool = True) -> None:
-        postfix_calls.append(s)
-        real_set_postfix(self, s, refresh=refresh)
-
-    ctx = make_runtime_context(
-        use_tcp_prefilter=False,
-        alive_path=tmp_path / "proxy-alive.txt",
-        import_path=tmp_path / "proxy-ok.txt",
-    )
-    with (
-        patch("proxy_probe.cli._liveness_batch_worker", return_value=live_res),
-        patch("proxy_probe.cli._agy_worker", return_value=agy_res),
-        patch.object(tqdm, "set_postfix_str", side_effect=fake_set_postfix, autospec=True),
-    ):
-        summary = _execute_probe_pool(
-            to_probe=[server],
-            jobs=1,
-            timeouts={"start": 1.0, "probe": 1.0, "geo": 1.0},
-            ctx=ctx,
-            print_timeout="5s",
-            cached_counts={"AGY-OK": 50, "DEAD": 100},
-        )
-
-    assert summary.interrupted is False
-    assert summary.completed == 1
-    assert any("AO: 0" in call for call in postfix_calls)
-    assert any("AO: 1" in call for call in postfix_calls)
-    assert not any("AO: 50" in call or "AO: 51" in call for call in postfix_calls)
-
-
-def test_execute_probe_pool_stage0_log_semantics() -> None:
+def test_execute_probe_pool_stage0_deduplicates_endpoint_failures() -> None:
     s1 = Server(1, "T", "s1", "sing-box", "10.0.0.1", 443, {}, "fresh")
     s2 = Server(1, "T", "s2", "sing-box", "10.0.0.1", 443, {}, "fresh")
 
@@ -370,11 +321,7 @@ def test_execute_probe_pool_stage0_log_semantics() -> None:
         ("10.0.0.1", 443): TcpProbeResult(False, 0, "tcp: таймаут"),
     }
 
-    printed_lines: list[str] = []
-    with (
-        patch("proxy_probe.cli.batch_probe_tcp", return_value=mock_tcp_results),
-        patch("proxy_probe.cli.console.print", side_effect=lambda msg, **_kw: printed_lines.append(str(msg))),
-    ):
+    with patch("proxy_probe.cli.batch_probe_tcp", return_value=mock_tcp_results) as mock_tcp:
         summary = _execute_probe_pool(
             to_probe=[s1, s2],
             jobs=1,
@@ -386,7 +333,8 @@ def test_execute_probe_pool_stage0_log_semantics() -> None:
     assert summary.completed == 2
     assert s1.result == RESULT_DEAD
     assert s2.result == RESULT_DEAD
-    assert any("отсеяно 2 серверов (1 узлов)" in line for line in printed_lines)
+    mock_tcp.assert_called_once()
+    assert mock_tcp.call_args.args[0] == {("10.0.0.1", 443)}
 
 
 def test_execute_probe_pool_representative_filter_dead() -> None:
@@ -489,11 +437,19 @@ def test_cli_geo_precheck_and_web_flags() -> None:
     assert custom_args.check_web is True
 
 
-def test_setup_environment_geo_precheck_flags() -> None:
+def test_setup_environment_geo_precheck_flags(tmp_path: Path) -> None:
     from proxy_probe.cli import _setup_environment
 
     parser = build_arg_parser()
-    args = parser.parse_args(["--geo-precheck-timeout", "3.0", "--check-web", "--skip-precheck", "--no-cache"])
+    args = parser.parse_args([
+        "--geo-precheck-timeout",
+        "3.0",
+        "--check-web",
+        "--skip-precheck",
+        "--no-cache",
+        "--out",
+        str(tmp_path),
+    ])
 
     with (
         patch("proxy_probe.cli._resolve_agy_bin", return_value="agy"),
@@ -506,6 +462,7 @@ def test_setup_environment_geo_precheck_flags() -> None:
     assert ctx.use_geo_precheck is True
     assert ctx.geo_precheck_timeout == 3.0
     assert ctx.check_web is True
+    assert ctx.log_path == tmp_path / "proxy-probe.jsonl"
 
 
 def test_sync_and_save_cache_flushes_to_disk(tmp_path: Path) -> None:
@@ -1021,7 +978,6 @@ def test_run_probe_pipeline_autonomous_without_throne_db(tmp_path: Path, monkeyp
         return GatheredSources([], [])
 
     monkeypatch.setattr("proxy_probe.cli.gather_sources", fake_gather)
-    monkeypatch.setattr("proxy_probe.cli.write_report", lambda *_a, **_kw: None)
     monkeypatch.setattr("proxy_probe.cli.print_results_table", lambda *_a, **_kw: None)
     monkeypatch.setattr("proxy_probe.cli.print_summary_panel", lambda *_a, **_kw: None)
 
@@ -1046,6 +1002,8 @@ def test_run_probe_pipeline_autonomous_without_throne_db(tmp_path: Path, monkeyp
     assert (tmp_path / "proxy-ok-chain.txt").is_file()
     assert (tmp_path / "proxy-alive-direct.txt").is_file()
     assert (tmp_path / "proxy-alive-chain.txt").is_file()
+    assert (tmp_path / "proxy-probe.jsonl").is_file()
+    assert not (tmp_path / "report.md").exists()
 
 
 def test_execute_probe_pool_runs_auto_warp_when_to_probe_empty(tmp_path: Path) -> None:
@@ -1093,3 +1051,175 @@ def test_execute_probe_pool_runs_auto_warp_when_to_probe_empty(tmp_path: Path) -
     mock_warp.assert_called_once()
     assert warp_file.is_file()
     assert (tmp_path / "proxy-ok-direct.txt").is_file()
+
+
+def test_execute_probe_pool_exports_and_checkpoints_before_auto_warp_and_stage3(tmp_path: Path) -> None:
+    import json
+
+    from proxy_probe.cache import ResultCache
+    from proxy_probe.cli import _finalize_and_report
+    from proxy_probe.models import Stage2Mode
+    from proxy_probe.sources import WARP_GROUP_ID
+
+    cache_file = tmp_path / "results.json"
+    cache = ResultCache(path=cache_file)
+    s_ok = Server(
+        1,
+        "Sub",
+        "ok1",
+        "sing-box",
+        "1.1.1.1",
+        443,
+        {"type": "vless", "server": "1.1.1.1", "server_port": 443, "uuid": "u1", "tls": {"enabled": True}},
+        "fresh",
+        index=1,
+    )
+    s_dpi = Server(
+        1,
+        "Sub",
+        "dpi1",
+        "sing-box",
+        "2.2.2.2",
+        443,
+        {"type": "vless", "server": "2.2.2.2", "server_port": 443, "uuid": "u2", "tls": {"enabled": True}},
+        "fresh",
+        index=2,
+    )
+
+    observed_during_warp: dict[str, Any] = {}
+
+    def fake_live(
+        _bin: str,
+        _xr: bool,
+        objs: list[dict[str, Any]],
+        _tm: Any,
+        chain_port: int | None = None,
+        **_kw: Any,
+    ) -> list[ProbeOutcome]:
+        out: list[ProbeOutcome] = []
+        for obj in objs:
+            if obj.get("server") == "1.1.1.1" and chain_port is None:
+                out.append(ProbeOutcome(result=RESULT_OK, country_code="DE", ip_out="1.1.1.1", latency_ms=50))
+            elif obj.get("server") == "2.2.2.2" and chain_port is not None:
+                out.append(
+                    ProbeOutcome(
+                        result=RESULT_OK,
+                        country_code="NL",
+                        ip_out="2.2.2.2",
+                        latency_ms=110,
+                        via_chain=True,
+                    )
+                )
+            else:
+                out.append(ProbeOutcome(result=RESULT_DEAD, note="preflight: обрыв payload (16/64 КБ)"))
+        return out
+
+    def fake_warp(**_kw: Any) -> list[Server]:
+        ok_txt = tmp_path / "proxy-ok-direct.txt"
+        observed_during_warp["ok_direct_exists"] = ok_txt.is_file()
+        observed_during_warp["ok_direct_content"] = ok_txt.read_text(encoding="utf-8") if ok_txt.is_file() else ""
+        observed_during_warp["cache_exists"] = cache_file.is_file()
+        observed_during_warp["cache_keys"] = set(json.loads(cache_file.read_text(encoding="utf-8"))["servers"].keys())
+        return [
+            Server(
+                WARP_GROUP_ID,
+                "WARP",
+                "w1",
+                "sing-box",
+                "162.159.192.1",
+                2408,
+                {
+                    "type": "wireguard",
+                    "address": ["172.16.0.2/32"],
+                    "private_key": "SYNTHETIC_WARP_PRIV_KEY_AAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",  # pragma: allowlist secret
+                    "peers": [{"address": "162.159.192.1", "port": 2408, "public_key": "pub="}],
+                },
+                "fresh",
+                result=RESULT_ALIVE,
+            )
+        ]
+
+    mock_bridge = MagicMock()
+    mock_bridge.__enter__.return_value.port = 20950
+    ctx = make_runtime_context(
+        cache=cache,
+        cache_path=cache_file,
+        out_dir=tmp_path,
+        stage2_mode=Stage2Mode.TOKENLESS,
+        auto_warp=True,
+        warp_min=5,
+        chain=True,
+        use_rep_filter=False,
+        table_mode="none",
+    )
+    with (
+        patch("proxy_probe.cli._liveness_batch_worker", side_effect=fake_live),
+        patch("proxy_probe.cli.generate_and_probe_warp_candidates", side_effect=fake_warp),
+        patch("proxy_probe.cli.ChainBridge", return_value=mock_bridge),
+    ):
+        summary = _execute_probe_pool(
+            to_probe=[s_ok, s_dpi],
+            jobs=1,
+            timeouts={"start": 1.0, "probe": 1.0, "geo": 1.0},
+            ctx=ctx,
+            print_timeout="5s",
+            all_servers=[s_ok, s_dpi],
+        )
+        _finalize_and_report(
+            ctx=ctx,
+            servers=[s_ok, s_dpi],
+            to_probe=[s_ok, s_dpi],
+            warnings=[],
+            dt=1.0,
+            cached_counts={},
+        )
+
+    assert summary.interrupted is False
+    assert observed_during_warp["ok_direct_exists"] is True
+    assert "1.1.1.1" in observed_during_warp["ok_direct_content"]
+    assert observed_during_warp["cache_exists"] is True
+    assert s_ok.cache_key in observed_during_warp["cache_keys"]
+    assert s_dpi.cache_key not in observed_during_warp["cache_keys"]
+    assert cache.entries[s_ok.cache_key]["ok_count"] == 1
+    assert cache.entries[s_ok.cache_key]["check_count"] == 1
+    assert cache.entries[s_dpi.cache_key]["result"] == RESULT_OK
+    assert cache.entries[s_dpi.cache_key]["via_chain"] is True
+
+
+def test_run_probe_pipeline_tui_without_throne_db_skips_early_agy_health(tmp_path: Path, monkeypatch: Any) -> None:
+    import json
+
+    from proxy_probe.cli import _run_probe_pipeline
+
+    subs_file = tmp_path / "subs.json"
+    subs_file.write_text(
+        json.dumps({"subscriptions": [{"id": 1001, "name": "TestSub", "url": "https://example.com/sub"}]}),
+        encoding="utf-8",
+    )
+    conf_dir = tmp_path / "conf"
+    conf_dir.mkdir()
+    cache_file = tmp_path / "results.json"
+
+    monkeypatch.setattr("proxy_probe.cli.read_groups", MagicMock(side_effect=SystemExit("no throne.db")))
+    monkeypatch.setattr(
+        "proxy_probe.cli.read_profiles_for_group",
+        MagicMock(side_effect=SystemExit("throne.db не найден")),
+    )
+    monkeypatch.setattr("proxy_probe.cli.interactive_select", lambda *_a, **_kw: set())
+    mock_health = MagicMock(side_effect=AssertionError("check_agy_health must not run before selection"))
+    monkeypatch.setattr("proxy_probe.cli.check_agy_health", mock_health)
+
+    args = build_arg_parser().parse_args([
+        "--subs-file",
+        str(subs_file),
+        "--conf-dir",
+        str(conf_dir),
+        "--out",
+        str(tmp_path),
+        "--cache",
+        str(cache_file),
+        "--no-pause",
+    ])
+    _run_probe_pipeline(args, interactive_loop=True)
+    mock_health.assert_not_called()
+

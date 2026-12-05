@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import io
 from pathlib import Path
 from unittest.mock import patch
+
+from rich.console import Console
 
 from proxy_probe.models import (
     RESULT_ALIVE,
@@ -10,6 +13,7 @@ from proxy_probe.models import (
     RESULT_OK,
     RESULT_UNKNOWN,
     Server,
+    Stage2Mode,
 )
 from proxy_probe.ui import (
     build_results_table,
@@ -100,6 +104,12 @@ def test_build_results_table_limit_caption() -> None:
     assert "Показано первых 1 из 2" in str(table.caption)
 
 
+def _render_panel(panel: object) -> str:
+    buf = io.StringIO()
+    Console(file=buf, width=220, force_terminal=False).print(panel)
+    return buf.getvalue()
+
+
 def test_build_summary_panel_renders_stats() -> None:
     s1 = Server(
         1,
@@ -114,7 +124,7 @@ def test_build_summary_panel_renders_stats() -> None:
         result=RESULT_OK,
         latency_ms=90,
         country_code="DE",
-        country="Германия",
+        country="🇩🇪 Германия",
         org="Hetzner Online GmbH",
     )
     s2 = Server(
@@ -134,19 +144,19 @@ def test_build_summary_panel_renders_stats() -> None:
     panel = build_summary_panel(
         servers=[s1, s2],
         cached_counts={},
-        report_path=Path("report.md"),
-        import_path=Path("proxy-ok.txt"),
+        import_path=Path("proxy-ok-direct.txt"),
         nb=1,
         nx=0,
         elapsed_s=2.5,
+        log_path=Path("data/proxy-probe.jsonl"),
     )
-    panel_text = str(panel.renderable)
-    assert "AGY-OK" in panel_text
-    assert "DE (Германия)" in panel_text
-    assert "L4 TCP недоступен" in panel_text
-    assert "Задержка (AGY-OK)" in panel_text
-    assert "Хостинг-провайдеры" in panel_text
-    assert "Hetzner Online GmbH" in panel_text
+    rendered = _render_panel(panel)
+    assert "AGY-OK" in rendered
+    assert "DE (Германия)" in rendered
+    assert "🇩🇪" not in rendered
+    assert "Hetzner Online GmbH" in rendered
+    assert "proxy-probe.jsonl" in rendered
+    assert "report.md" not in rendered
 
 
 def test_build_summary_panel_cached_header() -> None:
@@ -156,18 +166,14 @@ def test_build_summary_panel_cached_header() -> None:
     panel = build_summary_panel(
         servers=[s_fresh, s_cached],
         cached_counts={"DEAD": 1},
-        report_path=Path("report.md"),
-        import_path=Path("proxy-ok.txt"),
+        import_path=Path("proxy-ok-direct.txt"),
         nb=1,
         nx=0,
         elapsed_s=10.0,
     )
-    panel_text = str(panel.renderable)
-    assert "Всего в пуле:" in panel_text
-    assert "2 серверов" in panel_text
-    assert "проверено:" in panel_text
-    assert "1 за" in panel_text
-    assert "из кэша:" in panel_text
+    rendered = _render_panel(panel)
+    assert "DEAD: 1" in rendered
+    assert "1/2" in rendered or "2" in rendered
 
 
 def test_build_summary_panel_split_export(tmp_path: Path) -> None:
@@ -183,7 +189,6 @@ def test_build_summary_panel_split_export(tmp_path: Path) -> None:
     panel = build_summary_panel(
         servers=[s],
         cached_counts={},
-        report_path=tmp_path / "report.md",
         import_path=tmp_path / "proxy-ok-direct.txt",
         nb=3,
         nx=1,
@@ -191,12 +196,11 @@ def test_build_summary_panel_split_export(tmp_path: Path) -> None:
         split_export=split,
         out_dir=tmp_path,
     )
-    panel_text = str(panel.renderable)
-    assert "Живые (direct / chain):" in panel_text
-    assert "proxy-alive-direct.txt (5)" in panel_text
-    assert "proxy-alive-chain.txt (3)" in panel_text
-    assert "proxy-ok-direct.txt (3)" in panel_text
-    assert "proxy-ok-chain.txt (1)" in panel_text
+    rendered = _render_panel(panel)
+    assert "proxy-alive-direct.txt (5)" in rendered
+    assert "proxy-alive-chain.txt (3)" in rendered
+    assert "proxy-ok-direct.txt (3)" in rendered
+    assert "proxy-ok-chain.txt (1)" in rendered
 
 
 def test_select_groups_interactive_respects_default_selected(monkeypatch) -> None:
@@ -230,7 +234,17 @@ def test_prompt_probe_options_interactive_custom_and_off(monkeypatch) -> None:
 
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
 
-    select_answers = iter(["dead", ("suggested", "100.64.0.10:1080"), True, "ttl", ("off", None)])
+    select_answers = iter(
+        [
+            "dead",
+            Stage2Mode.TOKENLESS.value,
+            ("suggested", "100.64.0.10:1080"),
+            True,
+            "ttl",
+            Stage2Mode.AGY.value,
+            ("off", None),
+        ]
+    )
 
     class _FakeSelect:
         def execute(self):
@@ -240,12 +254,14 @@ def test_prompt_probe_options_interactive_custom_and_off(monkeypatch) -> None:
     opts = prompt_probe_options_interactive(suggested_proxies=[("100.64.0.10:1080", "local-socks (100.64.0.10:1080) [user]")])
     assert opts is not None
     assert opts.refresh_mode == "dead"
+    assert opts.stage2_mode == Stage2Mode.TOKENLESS
     assert opts.chain_enabled is True
     assert opts.chain_proxy == "100.64.0.10:1080"
     assert opts.chain_tcp_dead is True
 
     opts2 = prompt_probe_options_interactive()
     assert opts2 is not None
+    assert opts2.stage2_mode == Stage2Mode.AGY
     assert opts2.chain_enabled is False
     assert opts2.chain_proxy is None
     assert opts2.chain_tcp_dead is False

@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic proxy-probe pool refresh timer
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=4h
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

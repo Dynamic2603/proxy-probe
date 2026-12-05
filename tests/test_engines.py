@@ -79,6 +79,21 @@ def test_app_bin_dir(tmp_path: Path) -> None:
     assert b == custom
 
 
+def test_default_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from proxy_probe.engines import default_data_dir
+
+    custom = tmp_path / "custom_data"
+    d1 = default_data_dir(custom_dir=custom)
+    assert d1.is_dir()
+    assert d1 == custom.resolve()
+
+    env_dir = tmp_path / "env_data"
+    monkeypatch.setenv("PROXY_PROBE_DATA_DIR", str(env_dir))
+    d2 = default_data_dir()
+    assert d2.is_dir()
+    assert d2 == env_dir.resolve()
+
+
 def test_extract_binary_least_nested(tmp_path: Path) -> None:
     import zipfile
 

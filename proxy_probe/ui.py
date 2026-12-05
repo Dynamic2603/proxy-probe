@@ -20,12 +20,39 @@ from .models import (
     RESULT_DEAD,
     RESULT_OK,
     RESULT_UNKNOWN,
+    WEB_STATUS_CAPTCHA,
     Server,
+    Stage2Mode,
     ThroneGroup,
 )
 from .stats import SummaryStats, compute_summary_stats
 
 console = Console()
+
+
+def _strip_flag_emoji(text: str) -> str:
+    """Удаляет региональные индикаторы флагов и служебные эмодзи-суффиксы из консольного текста."""
+    if not text:
+        return ""
+    cleaned = "".join(ch for ch in text if not (0x1F1E6 <= ord(ch) <= 0x1F1FF) and ch not in {"⭐", "⚠", "️"})
+    return " ".join(cleaned.split())
+
+
+def _format_console_country(server: Server) -> str:
+    code = (server.country_code or "").strip().upper()
+    name = _strip_flag_emoji(server.country)
+    if code and name and name.upper() != code:
+        return f"{code} ({name})"
+    return name or code or "-"
+
+
+def _format_console_mode(server: Server) -> str:
+    if not server.result:
+        return "-"
+    parts: list[str] = ["chain" if server.via_chain else "direct"]
+    if server.web_status == WEB_STATUS_CAPTCHA:
+        parts.append("captcha")
+    return "+".join(parts)
 
 
 def format_result(res: str) -> str:
@@ -183,6 +210,7 @@ class ProbeRunOptions:
     """Параметры запуска проверки, выбранные пользователем в TUI."""
 
     refresh_mode: str = "ttl"
+    stage2_mode: Stage2Mode = Stage2Mode.AGY
     chain_enabled: bool = True
     chain_proxy: str | None = None
     chain_tcp_dead: bool = False
@@ -191,15 +219,17 @@ class ProbeRunOptions:
 def prompt_probe_options_interactive(
     *,
     default_refresh_mode: str = "ttl",
+    default_stage2_mode: Stage2Mode = Stage2Mode.AGY,
     default_chain_enabled: bool = True,
     default_chain_proxy: str | None = None,
     default_chain_tcp_dead: bool = False,
     suggested_proxies: list[tuple[str, str]] | None = None,
 ) -> ProbeRunOptions | None:
-    """Интерактивный выбор режима кэша и входного прокси Stage 3 для TUI."""
+    """Интерактивный выбор режима кэша, Stage 2 и входного прокси Stage 3 для TUI."""
     if not sys.stdin or not sys.stdin.isatty():
         return ProbeRunOptions(
             refresh_mode=default_refresh_mode,
+            stage2_mode=default_stage2_mode,
             chain_enabled=default_chain_enabled,
             chain_proxy=default_chain_proxy,
             chain_tcp_dead=default_chain_tcp_dead,
@@ -252,6 +282,19 @@ def prompt_probe_options_interactive(
                 cycle=True,
             ).execute()
         )
+        stage2_raw = inquirer.select(
+            message="Режим проверки Gemini (Stage 2):",
+            choices=[
+                Choice(value=Stage2Mode.AGY.value, name="agy CLI (полная проверка аккаунтом Antigravity)"),
+                Choice(
+                    value=Stage2Mode.TOKENLESS.value,
+                    name="tokenless (безтокенная проверка Chrome uTLS gemini.google.com)",
+                ),
+            ],
+            default=default_stage2_mode.value,
+            cycle=True,
+        ).execute()
+        selected_stage2 = Stage2Mode(str(stage2_raw))
         chain_sel = inquirer.select(
             message="Входной прокси для Stage 3 (цепочка для недоступных напрямую):",
             choices=chain_choices,
@@ -262,6 +305,7 @@ def prompt_probe_options_interactive(
         if kind == "off":
             return ProbeRunOptions(
                 refresh_mode=refresh_mode,
+                stage2_mode=selected_stage2,
                 chain_enabled=False,
                 chain_proxy=None,
                 chain_tcp_dead=False,
@@ -290,6 +334,7 @@ def prompt_probe_options_interactive(
         )
         return ProbeRunOptions(
             refresh_mode=refresh_mode,
+            stage2_mode=selected_stage2,
             chain_enabled=True,
             chain_proxy=resolved_proxy,
             chain_tcp_dead=chain_tcp_dead,
@@ -354,7 +399,7 @@ def build_results_table(
         displayed = candidates[:limit]
         caption = (
             f"[dim]Показано первых {limit} из {total_candidates} серверов "
-            f"(полный список — в report.md и proxy-ok.txt)[/dim]"
+            "(экспорт — в proxy-ok-direct.txt и proxy-ok-chain.txt)[/dim]"
         )
     else:
         displayed = candidates
@@ -367,27 +412,32 @@ def build_results_table(
         caption=caption,
     )
     table.add_column("№", style="dim", width=4, justify="right")
-    table.add_column("Статус", justify="center", width=12)
+    table.add_column("Статус", justify="center", width=11)
+    table.add_column("Скор", justify="right", width=5)
+    table.add_column("Режим", justify="center", width=8)
     table.add_column("Группа", style="cyan", width=14)
-    table.add_column("Движок", style="blue", width=10)
-    table.add_column("Сервер", style="bold white", width=22)
+    table.add_column("Движок", style="blue", width=9)
+    table.add_column("Сервер", style="bold white", width=21)
     table.add_column("Страна", width=16)
-    table.add_column("Egress IP", width=16)
-    table.add_column("Задержка", justify="right", width=10)
-    table.add_column("Имя", style="dim", max_width=30, overflow="ellipsis", no_wrap=True)
+    table.add_column("Egress IP", width=15)
+    table.add_column("Задержка", justify="right", width=9)
+    table.add_column("Имя", style="dim", ratio=2, overflow="ellipsis", no_wrap=True)
     table.add_column("Ответ / Примечание", style="dim", ratio=1, overflow="ellipsis", no_wrap=True)
 
     for s in displayed:
+        display_name = _strip_flag_emoji(s.formatted_tag or s.name or "")
         table.add_row(
             str(s.index),
             format_result(s.result),
+            str(s.score) if s.score > 0 else "-",
+            _format_console_mode(s),
             s.group_name[:14],
             s.engine,
             s.host_port,
-            s.country or "-",
+            _format_console_country(s),
             s.ip_out or "-",
             format_latency(s.latency_ms),
-            (s.formatted_tag or s.name or "")[:30],
+            display_name or "-",
             s.note or "-",
         )
     return table
@@ -404,7 +454,7 @@ def print_results_table(
     table = build_results_table(servers, mode=mode, limit=limit)
     if table is None:
         if mode == "ok":
-            console.print("\n[dim]Рабочих серверов (AGY-OK) не найдено (см. полный отчёт в report.md)[/dim]")
+            console.print("\n[dim]Рабочих серверов (AGY-OK) не найдено (см. proxy-alive-direct.txt и журнал)[/dim]")
         return
     console.print(table)
 
@@ -412,7 +462,6 @@ def print_results_table(
 def build_summary_panel(
     servers: list[Server],
     cached_counts: dict[str, int],
-    report_path: Path,
     import_path: Path,
     nb: int,
     nx: int,
@@ -424,6 +473,7 @@ def build_summary_panel(
     alive_counts: ExportCounts | None = None,
     split_export: SplitExportResult | None = None,
     out_dir: Path | None = None,
+    log_path: Path | None = None,
 ) -> Panel:
     """Чистая функция сборки итоговой аналитической панели Rich (Functional Core)."""
     if stats is None:
@@ -466,12 +516,16 @@ def build_summary_panel(
     if breakdown:
         lines.append(" | ".join(breakdown))
 
+    scope_label = stats.analytics_scope or RESULT_OK
+    use_alive_fallback = scope_label == RESULT_ALIVE
+
     if stats.geo_stats:
         lines.append("")
-        lines.append("[bold cyan]География (AGY-OK):[/]")
+        lines.append(f"[bold cyan]География ({scope_label}):[/]")
         geo_parts = []
         for g in stats.geo_stats[:6]:
-            label = f"{g.code} ({g.name})" if g.name and g.name != g.code else g.code
+            clean_gname = _strip_flag_emoji(g.name)
+            label = f"{g.code} ({clean_gname})" if clean_gname and clean_gname.upper() != g.code else g.code
             ms_txt = f" (ср. {g.avg_latency_ms} мс)" if g.avg_latency_ms > 0 else ""
             geo_parts.append(f"{label}: [bold]{g.count}[/]{ms_txt}")
         lines.append("  " + " | ".join(geo_parts))
@@ -479,7 +533,7 @@ def build_summary_panel(
     if stats.latency_avg > 0:
         lines.append("")
         lines.append(
-            f"[bold cyan]Задержка (AGY-OK):[/] "
+            f"[bold cyan]Задержка ({scope_label}):[/] "
             f"мин [green]{stats.latency_min}[/] мс | "
             f"медиана [yellow]{stats.latency_median}[/] мс | "
             f"средняя [yellow]{stats.latency_avg}[/] мс"
@@ -489,10 +543,18 @@ def build_summary_panel(
         lines.append("")
         lines.append("[bold cyan]Подписки (эффективность):[/]")
         for grp in stats.group_stats[:6]:
-            rate_color = "green" if grp.success_rate >= 30 else ("yellow" if grp.success_rate > 0 else "dim red")
+            if use_alive_fallback:
+                g_rate = grp.alive_rate
+                g_cnt = grp.alive_count
+                g_unit = RESULT_ALIVE
+            else:
+                g_rate = grp.success_rate
+                g_cnt = grp.ok_count
+                g_unit = "OK"
+            rate_color = "green" if g_rate >= 30 else ("yellow" if g_rate > 0 else "dim red")
             lines.append(
                 f"  • [{grp.group_id}] {grp.group_name[:25]}: "
-                f"[{rate_color}]{grp.ok_count}/{grp.total_count} OK ({grp.success_rate:.1f}%)[/{rate_color}]"
+                f"[{rate_color}]{g_cnt}/{grp.total_count} {g_unit} ({g_rate:.1f}%)[/{rate_color}]"
             )
 
     if stats.failure_reasons:
@@ -501,19 +563,22 @@ def build_summary_panel(
         for reason, count in stats.failure_reasons:
             lines.append(f"  • {reason}: [red]{count}[/]")
 
-    ok_orgs = [o for o in stats.org_stats if o.ok_count > 0]
-    if ok_orgs:
+    shown_orgs = (
+        [o for o in stats.org_stats if o.alive_count > 0]
+        if use_alive_fallback
+        else [o for o in stats.org_stats if o.ok_count > 0]
+    )
+    if shown_orgs:
         lines.append("")
-        lines.append("[bold cyan]Хостинг-провайдеры (AGY-OK):[/]")
-        for org in ok_orgs[:5]:
-            c_str = f" | {', '.join(org.countries)}" if org.countries else ""
-            ms_str = f"ср. {org.avg_latency_ms} мс" if org.avg_latency_ms > 0 else "-"
-            score_str = (
-                f", ⭐{org.avg_score}"
-                if org.avg_score >= 90
-                else (f", скор {org.avg_score}" if org.avg_score > 0 else "")
-            )
-            lines.append(f"  • {org.org_name[:32]}: [bold]{org.ok_count}[/] серверов ({ms_str}{score_str}{c_str})")
+        lines.append(f"[bold cyan]Хостинг-провайдеры ({scope_label}):[/]")
+        for org in shown_orgs[:5]:
+            org_cnt = org.alive_count if use_alive_fallback else org.ok_count
+            org_lat = org.alive_latency_ms if use_alive_fallback else org.avg_latency_ms
+            org_countries = org.alive_countries if use_alive_fallback else org.countries
+            c_str = f" | {', '.join(org_countries)}" if org_countries else ""
+            ms_str = f"ср. {org_lat} мс" if org_lat > 0 else "-"
+            score_str = f", скор {org.avg_score}" if (not use_alive_fallback and org.avg_score > 0) else ""
+            lines.append(f"  • {org.org_name[:32]}: [bold]{org_cnt}[/] серверов ({ms_str}{score_str}{c_str})")
 
     cached_total = sum(cached_counts.values())
     if cached_total > 0:
@@ -530,7 +595,8 @@ def build_summary_panel(
         lines.append(f"[dim]Из кэша (без повторной проверки): {', '.join(c_parts)}[/dim]")
 
     lines.append("")
-    lines.append(f"[bold cyan]Отчёт:[/] {report_path}")
+    if log_path is not None:
+        lines.append(f"[bold cyan]Журнал (JSONL):[/] {log_path}")
     if split_export is not None and out_dir is not None:
         from .models import (
             ALIVE_CHAIN_FILENAME,
@@ -575,7 +641,6 @@ def build_summary_panel(
 def print_summary_panel(
     servers: list[Server],
     cached_counts: dict[str, int],
-    report_path: Path,
     import_path: Path,
     nb: int,
     nx: int,
@@ -587,12 +652,12 @@ def print_summary_panel(
     alive_counts: ExportCounts | None = None,
     split_export: SplitExportResult | None = None,
     out_dir: Path | None = None,
+    log_path: Path | None = None,
 ) -> None:
     """Выводит итоговую аналитическую панель в консоль (Mutable Shell)."""
     panel = build_summary_panel(
         servers=servers,
         cached_counts=cached_counts,
-        report_path=report_path,
         import_path=import_path,
         nb=nb,
         nx=nx,
@@ -604,5 +669,6 @@ def print_summary_panel(
         alive_counts=alive_counts,
         split_export=split_export,
         out_dir=out_dir,
+        log_path=log_path,
     )
     console.print(panel)

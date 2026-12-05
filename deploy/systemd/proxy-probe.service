@@ -1,0 +1,27 @@
+[Unit]
+Description=proxy-probe autonomous proxy checker and Gist publisher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=proxy-probe
+Group=proxy-probe
+WorkingDirectory=/opt/proxy-probe
+EnvironmentFile=/opt/proxy-probe/.env
+ExecStart=/opt/proxy-probe/.venv/bin/pxp --all-groups --stage2-mode tokenless --subs-file /opt/proxy-probe/subscriptions.json --include-pool --auto-warp --warp-min 5 --warp-batch 12 --warp-workers 1 --batch-size 16 --jobs 2 --tcp-concurrency 64 --out /opt/proxy-probe/data --cache /opt/proxy-probe/data/results.json --lock-file /opt/proxy-probe/data/.pxp.lock --table none --no-pause
+TimeoutStartSec=90min
+Nice=10
+IOSchedulingClass=idle
+MemoryHigh=320M
+MemoryMax=450M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/proxy-probe
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=proxy-probe

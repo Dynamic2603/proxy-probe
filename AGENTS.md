@@ -7,7 +7,8 @@
 - Единая интерактивная точка входа TUI: `run.cmd` (или `uv run pxp` без аргументов — открывает цикл главного меню `InquirerPy` + `Rich`; `run.cmd` задаёт заголовок `proxy-probe (pxp)` и при штатном интерактивном выходе `ERRORLEVEL == 0` не ждёт `pause`).
 - Прямые CLI-режимы `pxp` (`proxy_probe.cli:main`):
   - Проверка пула (Stage 0 TCP -> Stage 1 URL Liveness -> Stage 2 AGY/Tokenless -> Stage 3 Chain Retry): `uv run pxp --group <id[,id...]> / --all-groups` (плюс флаги `--subset <N>`, `--refresh-dead`, `--refresh-alive`, `--refresh-blocked`, `--refresh-cache`, `--no-payload-check`, `--payload-timeout <sec>`, `--no-chain`, `--chain-proxy <query>`, `--chain-top <N>`, `--chain-tcp-dead`).
-  - Автономный безтокенный/серверный запуск без `throne.db` и `agy`: `--stage2-mode tokenless --subs-file <path> --sub-url <url> --include-pool --auto-warp --warp-min <N> --warp-batch <N> --warp-workers <N> --batch-size <N> --lock-file <path> --gist-prune-legacy`.
+  - Автономный безтокенный/серверный запуск без `throne.db` и `agy`: `--stage2-mode tokenless --subs-file <path> --sub-url <url> --include-pool --auto-warp --warp-min <N> --warp-batch <N> --warp-workers <N> --batch-size <N> --lock-file <path> --gist-prune-legacy` (эталонные юниты — `deploy/systemd/proxy-probe.service` и `deploy/systemd/proxy-probe.timer`).
+  - Рабочий каталог и логирование: `--out <dir>` (по умолчанию `data/`, переопределение `PROXY_PROBE_DATA_DIR`), `--cache <path>` (по умолчанию `data/results.json`), `--log-level <TRACE|DEBUG|INFO|WARNING|ERROR|CRITICAL>` (`PROXY_PROBE_LOG_LEVEL`), `--log-file <path>` (`PROXY_PROBE_LOG_FILE`, по умолчанию `<out>/proxy-probe.jsonl`), `--no-log-file`.
   - Очистка кэша от `DEAD`: `uv run pxp --clear-dead`.
 - Контроль качества перед завершением правок:
   - Единый прогон линтеров (`ruff`, `mypy`, `vulture`): `uv run --with pre-commit pre-commit run --all-files`
@@ -62,7 +63,7 @@
    - Раздельный экспорт с каноническим тегом в 4 файла: `proxy-ok-direct.txt`, `proxy-ok-chain.txt`, `proxy-alive-direct.txt`, `proxy-alive-chain.txt`.
 9. **Сквозной порядок серверов и автономные источники (`proxy_probe/sources.py`, SSOT)**:
    - Порядок вкладок подписок/групп: строго `groups_order.display_order` из `throne.db`; при отсутствии `throne.db` используются автономные источники: `subscriptions.json` (шаблон `subscriptions.example.json`, переопределяется `--subs-file` или `PROXY_PROBE_SUBS_FILE`), CLI-флаг `--sub-url`, локальный `warp-awg.txt` (`WARP_GROUP_ID = -3`), накопительный пул из `results.json` (`--include-pool`, `POOL_GROUP_ID = -2`) и `conf/` (`LOCAL_CONF_GROUP_ID = -1`). Приоритет источников в `dedupe_servers`: `fresh > db > cache`.
-   - Порядок профилей внутри каждой группы: строго `groups.profiles_json` из `throne.db` или исходная последовательность ссылок в потоке подписки; сквозная нумерация `s.index = 1..N` сохраняется через Stage 0/1, таблицу консоли и отчёт `report.md`.
+   - Порядок профилей внутри каждой группы: строго `groups.profiles_json` из `throne.db` или исходная последовательность ссылок в потоке подписки; сквозная нумерация `s.index = 1..N` сохраняется через Stage 0/1 и итоговую таблицу консоли.
 10. **Скоринг надежности, раздельный 4-файловый экспорт, безопасность и накопительный пул (Lifecycle & Accumulating Pool)**:
     - Безусловная принудительная фильтрация небезопасных профилей (`is_insecure_server` из `proxy_probe/security.py`: открытый трафик без TLS, `allowInsecure` без пиннинга, устаревшие потоковые шифры Shadowsocks `STREAM_CIPHERS`) применяется сквозным образом на всех границах: при сборе подписок, БД и автономных источников (`gather_sources`, `sources.py`), при загрузке кэша `results.json` (`_is_legacy_or_insecure_entry`) и перед экспортом (`deduplicate_by_endpoint`).
     - Разделение факта проверки (`ProbeResult`: `AGY-OK`, `ALIVE`, `AGY-BLOCK`, `DEAD`) и внутренней истории в кэше (`LifecycleState`: `ACTIVE`, `DEGRADED`, `DEAD`).
@@ -81,13 +82,14 @@
 12. **Компактный консольный вывод и агрегированная аналитика (Clean Terminal UX)**:
     - Защита консоли от переполнения: по умолчанию выводятся только рабочие серверы (`--table ok`, `AGY-OK` и `DEGRADED`) с ограничением до 20 строк (`--table-limit 20`).
     - Изоляция emoji-флагов: в консоли не используются региональные индикаторы эмодзи, ломающие рендеринг в Windows (CMD/PowerShell). Страны отображаются текстовыми кодами и названиями (`DE (Германия)`).
-    - Выделенный модуль расчёта статистики `proxy_probe/stats.py` (`SummaryStats`, SRP/SSOT): агрегирует гео-распределение, задержки (min/median/avg), эффективность подписок (% OK) и категоризацию причин сбоев (L4 TCP, отсев по узлу, геоблок Gemini, таймауты).
-    - Обогащенная итоговая панель `print_summary_panel` предоставляет структурированную аналитическую сводку пула без необходимости просмотра всего сырого списка.
+    - Выделенный модуль расчёта статистики `proxy_probe/stats.py` (`SummaryStats`, SRP/SSOT): агрегирует гео-распределение, задержки (min/median/avg), эффективность подписок (% OK / % ALIVE) и категоризацию причин сбоев (L4 TCP, отсев по узлу, обрыв payload ТСПУ, сброс preflight, геоблок Gemini, таймауты); при отсутствии `AGY-OK` аналитика панели переключается в режим `ALIVE` (`analytics_scope = "ALIVE"`).
+    - Таблица `build_results_table` и итоговая панель `print_summary_panel` (`proxy_probe/ui.py`) выводят отдельные столбцы `Скор`/`Режим`, полностью очищают emoji-флаги на выводе в консоль и отображают путь к `JSONL`-журналу (`report.md` удалён).
+    - В интерактивном мастере (`prompt_probe_options_interactive`) поддерживается выбор режима Stage 2 (`agy` / `tokenless` с сохранением в `results.json["meta"]`), а `read_profiles_for_group` и `check_agy_health` не выполняются до подтверждения выбора (TUI работает без `throne.db`).
 13. **Рейтинг хостинг-провайдеров и автономных систем (ISP/Hosting Analytics)**:
     - Вычисление рейтинга дата-центров и хостинг-провайдеров (`OrgStat`) в `proxy_probe/stats.py` на основе нормализованного `normalize_org_name(s.org)`.
-    - Метрики каждого провайдера: число рабочих и всего узлов, средняя задержка (`avg_latency_ms`), средний скор надежности (`avg_score`), список стран присутствия (`countries`).
-    - Ранжирование: по числу рабочих серверов (убывание) и средней задержке (возрастание).
-    - Компактный блок в консоли `print_summary_panel` (топ-5) и отдельная таблица в `report.md`.
+    - Метрики каждого провайдера: число рабочих и всего узлов, средняя задержка (`avg_latency_ms` / `alive_latency_ms`), средний скор надежности (`avg_score`), список стран присутствия (`countries` / `alive_countries`).
+    - Ранжирование: по числу `AGY-OK`, затем `ALIVE`, меньшей задержке и большему скору.
+    - Компактный блок в консоли `print_summary_panel` (топ-5).
 14. **Автоматическая синхронизация подписок с GitHub Secret Gist (Zero-Server Remote Sync)**:
     - Приватная доставка всех четырёх списков (`proxy-ok-direct.txt`, `proxy-ok-chain.txt`, `proxy-alive-direct.txt`, `proxy-alive-chain.txt`) на удалённые устройства (ПК, ноутбук, телефон с Throne) в единый Secret Gist одним `PATCH`-запросом через `sync_files_to_gist` (пустые списки нормализуются в `[]\n`, чтобы Gist не удалял файл; опция `--gist-prune-legacy` удаляет устаревшие `proxy-ok.txt` и `proxy-alive.txt`).
     - Автоматическая публикация при наличии переменной `PROXY_PROBE_GIST_ID` (или CLI-флага `--gist <ID>`). В консольном выводе и итоговой панели секретный ID гиста всегда маскируется (`GistSyncResult.masked_urls()`).
@@ -124,6 +126,11 @@
 20. **Локальная папка `.conf` профилей WireGuard и AmneziaWG (`proxy_probe/conf.py`)**:
     - Каталог `conf/` (переопределяется `--conf-dir` или `PROXY_PROBE_CONF_DIR`, `conf/*.conf` в `.gitignore`) автоматически сканируется перед выбором подписок и добавляется в TUI/CLI как виртуальная группа `LOCAL_CONF_GROUP_ID = -1` («Локальные .conf (conf/)», включается/выключается в общем чекбоксе подписок; по умолчанию отмечена, если в папке есть `.conf` файлы).
     - `parse_wireguard_conf` распознаёт как стандартные WireGuard `.conf` (`PrivateKey`, `Address`, `MTU`, `[Peer]` с `PublicKey`, `PresharedKey`, `Endpoint` IPv4/IPv6/domain, `AllowedIPs`, `PersistentKeepalive`, `Reserved`), так и AmneziaWG 1.0–3.1 (`Jc/Jmin/Jmax`, `S1..S4`, `H1..H4`, `I1..I5`, `HeaderProtectionKey`, `ContentPaddingAddition`, тайминги, `RandomTrailers`, `DisableCookies`), конвертируя их в `sing-box` JSON (`type: "wireguard"`).
+21. **Структурированное логирование (`proxy_probe/logging.py`), каталог `data/` и промежуточные чекпоинты:**
+    - Все runtime-артефакты (`results.json`, `proxy-*.txt`, `warp-awg.txt`, `proxy-probe.jsonl`, `.pxp.lock`) по умолчанию сохраняются в каталог `data/` (`default_data_dir()` / `PROXY_PROBE_DATA_DIR`, переносится `--out` / `--cache` / `--log-file`).
+    - Подсистема логирования на базе `loguru` (`configure_logging`, `make_progress_bar`, `ProgressCheckpointTracker`): диагностика, этапы и ошибки идут в `stderr` (через `tqdm.write` в TTY) и в ротируемый `JSONL`-файл (`rotation="10 MB"`, `retention=3`, уровень `DEBUG`); в неинтерактивной среде (`systemd`/non-TTY) `tqdm` автоматически отключается с периодическими `INFO`-чекпоинтами прогресса без бинарных блобов в `journald`.
+    - Вся телеметрия проходит сквозную санитизацию секретов (`sanitize_log_text`, `mask_url_secrets`, `sanitize_extra_value`): токены GitHub, креды, Gist ID и пути/query подписок маскируются в сообщениях и `extra`.
+    - В `_execute_probe_pool` живые прокси Stage 1 сбрасываются на диск (`write_split_import_files`) до запуска `--auto-warp`, а завершившиеся записи Stage 1/Stage 2 сбрасываются в `results.json` с учётом `checkpointed_results` до входа в Stage 3.
 
 
 

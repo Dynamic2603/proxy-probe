@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import copy
-import datetime as _dt
 import json
 import shutil
-from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -19,15 +17,12 @@ from .models import (
     OK_CHAIN_FILENAME,
     OK_DIRECT_FILENAME,
     RESULT_OK,
-    STATE_DEGRADED,
     EngineType,
     Server,
-    format_score_display,
     is_alive_exportable,
     is_exportable,
 )
 from .security import is_insecure_server
-from .stats import SummaryStats, compute_summary_stats
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,108 +55,6 @@ class SplitExportResult:
             singbox=self.alive_direct.singbox + self.alive_chain.singbox,
             xray=self.alive_direct.xray + self.alive_chain.xray,
         )
-
-
-def write_report(
-    servers: list[Server],
-    report_path: Path,
-    ver_sb: str,
-    ver_xr: str,
-    warnings: list[str],
-    time_s: float,
-    cached_counts: dict[str, int] | None = None,
-    cache_note: str = "",
-    cached_unique_hosts: dict[str, set[str]] | None = None,
-    stats: SummaryStats | None = None,
-) -> None:
-    if stats is None:
-        stats = compute_summary_stats(servers)
-    counts = Counter(s.result for s in servers if s.result)
-    tested_count = sum(1 for s in servers if s.result)
-    server_stat = f"{tested_count} из {len(servers)} (прервано)" if tested_count < len(servers) else f"{len(servers)}"
-    lines: list[str] = [
-        "# Отчёт о проверке серверов подписок (работа с agy / Gemini)\n",
-        f"- Дата: {_dt.datetime.now(_dt.UTC).astimezone().isoformat(timespec='seconds')}",
-        f"- Проверено серверов: {server_stat}",
-    ]
-    fresh_cnt = sum(1 for s in servers if s.source == "fresh")
-    db_cnt = sum(1 for s in servers if s.source == "db")
-    if fresh_cnt or db_cnt:
-        lines.append(f"- Состав пула: {len(servers)} серверов (онлайн: {fresh_cnt}, из БД Throne: {db_cnt})")
-    if cached_counts:
-        hit_parts = []
-        for k, v in cached_counts.items():
-            if not v:
-                continue
-            u_cnt = len(cached_unique_hosts.get(k, set())) if cached_unique_hosts else 0
-            if u_cnt > 0 and u_cnt < v:
-                hit_parts.append(f"{k} = {v} ({u_cnt} уникальных узлов)")
-            else:
-                hit_parts.append(f"{k} = {v}")
-        if hit_parts:
-            lines.append(f"- Пропущено по кэшу (не проверялись): {', '.join(hit_parts)}")
-    lines.append(f"- Движки: sing-box v{ver_sb}, Xray v{ver_xr} (точные версии Throne)")
-    lines.append(f"- Время проверки: {time_s:.0f} с")
-    if stats.alive_count or stats.chained_count:
-        lines.append(
-            f"- Живых туннелей (gstatic 204): {stats.alive_count} "
-            f"(из них через цепочку [chain]: {stats.chained_count})"
-        )
-    if counts:
-        lines.append("- Итог: " + ", ".join(f"{k} = {v}" for k, v in counts.most_common()))
-    if warnings:
-        lines.append("\n## Предупреждения\n")
-        lines.extend(f"- {w}" for w in warnings)
-    lines.append("\n## Методика предупреждений\n")
-    lines.append(
-        "- Тестовый трафик идёт через живой туннель Throne (двойной хоп через активный сервер) — возможны\n"
-        "  ложные DEAD, если активный сервер лежит.\n"
-        "- IPv6-only серверы могут ложно падать (нет IPv6 в песочнице).\n"
-        "- БД Throne не изменялась; подписки были освежены скриптом (fetch по URL).\n"
-    )
-    if cache_note:
-        lines.append(f"- {cache_note}\n")
-
-    ok_orgs = [o for o in stats.org_stats if o.ok_count > 0]
-    if ok_orgs:
-        lines.append("\n## Рейтинг хостинг-провайдеров (Дата-центры / ISP)\n")
-        lines.append(
-            "| № | Провайдер | Рабочих узлов | Всего узлов | Ср. задержка | Ср. скор | Страны |"
-        )
-        lines.append(
-            "|---|-----------|:-------------:|:-----------:|:------------:|:--------:|--------|"
-        )
-        for idx, org in enumerate(ok_orgs, 1):
-            c_str = ", ".join(org.countries) if org.countries else "-"
-            score_str = format_score_display(org.avg_score)
-            lat_str = f"{org.avg_latency_ms} мс" if org.avg_latency_ms > 0 else "-"
-            name_clean = org.org_name.replace("|", "\\|")
-            lines.append(
-                f"| {idx} | {name_clean} | {org.ok_count} | {org.total_count} | {lat_str} | {score_str} | {c_str} |"
-            )
-
-    lines.append("\n## Результаты\n")
-    lines.append(
-        "| № | Результат | Статус | Скор | Группа | Движок | Сервер | Страна | Egress IP | мс | Имя |"
-        " Ответ / Примечание |"
-    )
-    lines.append(
-        "|---|-----------|--------|------|--------|--------|--------|--------|-----------|-----|-----|"
-        "-------------------|"
-    )
-    for s in servers:
-        name = (s.formatted_tag or s.name or "").replace("|", "\\|")[:80]
-        note = (s.note or "").replace("|", "\\|").replace("\n", " ").strip()
-        state_str = s.state or "—"
-        if s.state == STATE_DEGRADED:
-            state_str = f"DEGRADED ({s.consecutive_fails}/3)"
-        score_str = format_score_display(s.score, s.state)
-        lines.append(
-            f"| {s.index} | {s.result or '—'} | {state_str} | {score_str} | {s.group_name} | {s.engine} | "
-            f"{s.server}:{s.server_port} | {s.country} | {s.ip_out} | {s.latency_ms} | {name} | {note} |"
-        )
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def deduplicate_by_endpoint(

@@ -21,10 +21,11 @@ if TYPE_CHECKING:
     import threading
     from collections.abc import Sequence
 
-from tqdm import tqdm
+from loguru import logger
 
 from .cache import ResultCache, default_cache_path, server_from_cache_entry
 from .engines import alloc_port
+from .logging import ProgressCheckpointTracker, make_progress_bar
 from .models import (
     ALIVE_CHAIN_FILENAME,
     ALIVE_DIRECT_FILENAME,
@@ -50,7 +51,7 @@ from .prober import (
     run_liveness_batch,
     sandbox_engine,
 )
-from .ui import console, print_results_table
+from .ui import print_results_table
 
 WARP_OUTPUT_FILENAME = "warp-awg.txt"
 WARP_API_URL = "https://api.cloudflareclient.com/v0a2158/reg"
@@ -473,7 +474,9 @@ def register_warp_with_fallback(
     except RuntimeError as first_err:
         if proxy_url:
             raise
-        console.print("[dim]Прямой доступ к Cloudflare API недоступен — ищу живой прокси в локальных пулах...[/dim]")
+        logger.bind(stage="warp", error=str(first_err)).warning(
+            "Прямой доступ к Cloudflare API недоступен, поиск живого прокси в локальных пулах"
+        )
         live_proxies = _find_live_bootstrap_proxies(
             bins,
             cache_path=cache_path,
@@ -701,7 +704,7 @@ def generate_and_probe_warp_candidates(
     registry: ProcessRegistry | None = None,
 ) -> list[Server]:
     """Генерирует и проверяет партию WARP-эндпоинтов через изолированные процессы sing-box."""
-    console.print("\n[bold cyan]Генерация ключей и регистрация аккаунта Cloudflare WARP...[/bold cyan]")
+    logger.bind(stage="warp", count=count, awg=awg).info("Генерация ключей и регистрация Cloudflare WARP")
     keypair = generate_wg_keypair(bins.singbox)
     target_out_dir = out_dir or (existing_out_path.parent if existing_out_path else Path.cwd())
     account = register_warp_with_fallback(
@@ -713,11 +716,12 @@ def generate_and_probe_warp_candidates(
         stop_event=stop_event,
         registry=registry,
     )
-    console.print(
-        f"[green]✓ WARP зарегистрирован[/green] (id: {account.account_id[:8]}, адрес: {account.ipv4}/32, "
-        f"reserved: {list(account.reserved) or 'нет'}, "
-        f"базовый узел: {account.assigned_endpoint_host or 'авто'})"
-    )
+    logger.bind(
+        stage="warp",
+        account_id_prefix=account.account_id[:8],
+        ipv4=account.ipv4,
+        endpoint_host=account.assigned_endpoint_host or "auto",
+    ).info("Аккаунт Cloudflare WARP зарегистрирован")
 
     excluded = list(exclude_endpoints)
     if existing_out_path is not None:
@@ -751,9 +755,12 @@ def generate_and_probe_warp_candidates(
 
     eff_timeouts = timeouts or ProbeTimeouts()
     mode_label = "AWG 3.1" if awg else "WireGuard"
-    console.print(
-        f"Проверяю {len(servers)} эндпоинтов WARP ({mode_label}, одиночная изоляция процессов)..."
-    )
+    logger.bind(
+        stage="warp",
+        endpoints_count=len(servers),
+        mode=mode_label,
+        workers=max(1, workers),
+    ).info("Запуск проверки WARP-эндпоинтов")
 
     def _probe_single(srv: Server) -> ProbeOutcome:
         outcomes = run_liveness_batch(
@@ -771,8 +778,11 @@ def generate_and_probe_warp_candidates(
         first_outcome, *_ = outcomes
         return first_outcome
 
+    tracker = ProgressCheckpointTracker(stage="warp_liveness", total=len(servers))
+    done_cnt = 0
+    alive_cnt = 0
     with (
-        tqdm(total=len(servers), desc="WARP Liveness", unit="ep", dynamic_ncols=True) as pbar,
+        make_progress_bar(total=len(servers), desc="WARP Liveness", unit="ep") as pbar,
         concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool,
     ):
         fmap = {pool.submit(_probe_single, srv): srv for srv in servers}
@@ -783,8 +793,13 @@ def generate_and_probe_warp_candidates(
             except Exception as exc:
                 outcome = ProbeOutcome(result=RESULT_DEAD, note=f"ошибка проверки: {exc}")
             srv.apply_outcome(outcome)
+            done_cnt += 1
+            if srv.is_alive_exportable:
+                alive_cnt += 1
             pbar.update(1)
+            tracker.maybe_log(done_cnt, alive=alive_cnt)
 
+    logger.bind(stage="warp", total=len(servers), alive=alive_cnt).info("Проверка WARP-эндпоинтов завершена")
     return servers
 
 
@@ -824,7 +839,7 @@ def run_warp_pipeline(
 
     alive_servers = [s for s in servers if s.result == RESULT_ALIVE]
     if cfg.check_agy and agy_bin and alive_servers:
-        console.print(f"\nПроверка Gemini (AGY) для {len(alive_servers)} живых WARP-туннелей...")
+        logger.bind(stage="warp_agy", total=len(alive_servers)).info("Запуск AGY-проверки живых WARP-туннелей")
         cb = QuotaCircuitBreaker()
         for srv in alive_servers:
             if cb.is_tripped:
@@ -872,16 +887,19 @@ def run_warp_pipeline(
     if exportable:
         print_results_table(exportable, mode="all", limit=0)
     else:
-        console.print(
-            "[yellow]Ни один из проверенных эндпоинтов WARP не прошёл отбор "
-            "(попробуйте ещё раз).[/yellow]"
+        logger.bind(stage="warp", tested=len(servers)).warning(
+            "Ни один из проверенных WARP-эндпоинтов не прошёл отбор"
         )
 
     if exported > 0:
-        console.print(
-            f"[bold green]✓ В {cfg.out_path.resolve()} добавлено {len(exportable)} новых "
-            f"(живых: {alive_total}, AGY-OK: {agy_ok_total}, всего в подписке: {exported})[/bold green]"
-        )
+        logger.bind(
+            stage="warp",
+            out_path=str(cfg.out_path.resolve()),
+            added=len(exportable),
+            alive=alive_total,
+            agy_ok=agy_ok_total,
+            exported=exported,
+        ).info("Экспорт WARP-подписки завершён")
     return WarpRunSummary(
         tested=len(servers),
         alive=alive_total,

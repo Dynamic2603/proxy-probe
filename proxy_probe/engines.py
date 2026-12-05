@@ -24,9 +24,10 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     import subprocess
 
+from loguru import logger
+
 from .models import BatchSandboxItem, EngineBinaries
 from .parsers import USER_AGENT
-from .ui import console
 
 
 class HostOS(StrEnum):
@@ -307,8 +308,8 @@ def fetch_upstream_sha256(repo: str, tag: str, asset_name: str, timeout: float =
 def verify_file_against_upstream(file_path: Path, repo: str, tag: str, asset_name: str) -> bool:
     expected_sha = fetch_upstream_sha256(repo, tag, asset_name)
     if not expected_sha:
-        console.print(
-            f"  [dim]{asset_name}: upstream ({repo} {tag}) не публикует контрольную сумму, проверка пропущена[/dim]"
+        logger.bind(asset=asset_name, repo=repo, tag=tag).debug(
+            "Контрольная сумма upstream не опубликована, проверка SHA-256 пропущена"
         )
         return True
     actual_sha = compute_file_sha256(file_path)
@@ -316,7 +317,7 @@ def verify_file_against_upstream(file_path: Path, repo: str, tag: str, asset_nam
         raise SystemExit(
             f"Ошибка SHA-256 для {asset_name}: хэш файла ({actual_sha}) не совпадает с upstream ({expected_sha})"
         )
-    console.print(f"  [green]✓[/green] SHA-256 верифицирован по upstream ({expected_sha[:12]}...)")
+    logger.bind(asset=asset_name, sha256_prefix=expected_sha[:12]).info("SHA-256 архива движка верифицирован")
     return True
 
 
@@ -356,6 +357,17 @@ def project_root() -> Path:
     if local:
         return Path(local) / "proxy-probe"
     return Path.home() / ".proxy-probe"
+
+
+def default_data_dir(custom_dir: Path | str | None = None) -> Path:
+    """Возвращает рабочий каталог runtime-данных (data/) и создаёт его при необходимости."""
+    if custom_dir:
+        p = Path(custom_dir).resolve()
+    else:
+        env_dir = os.environ.get("PROXY_PROBE_DATA_DIR")
+        p = Path(env_dir).resolve() if env_dir else project_root() / "data"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
 
 
 def app_bin_dir(custom_dir: Path | str | None = None) -> Path:
@@ -470,9 +482,12 @@ def _download_engine(
         return DownloadedEngine(zip_path=zip_path, version=ver)
     except Exception as e:
         if fallback_version and fallback_version != ver:
-            console.print(
-                f"[dim]Не удалось получить {repo} {tag} ({e}), пробуем стабильную v{fallback_version}...[/dim]"
-            )
+            logger.bind(
+                repo=repo,
+                tag=tag,
+                fallback_version=fallback_version,
+                error=str(e),
+            ).warning("Основной релиз движка недоступен, переключение на стабильную версию")
             fb_tag = fallback_version if fallback_version.startswith("v") else f"v{fallback_version}"
             fb_clean = fallback_version.lstrip("v")
             fb_asset = asset_name_template.format(ver=fb_clean)
@@ -549,7 +564,9 @@ def ensure_binaries(
 
     if is_fork:
         actual_sb = str(prev.get("singbox") or ver_sb)
-        console.print(f"Обновляю Xray v{ver_xr} (кастомный sing-box [{SINGBOX_FORK_TAG}] сохранён) ...")
+        logger.bind(xray_version=ver_xr, singbox_fork=SINGBOX_FORK_TAG).info(
+            "Обновление Xray с сохранением форка sing-box"
+        )
         actual_xr = _download_single_engine(
             XRAY_REPO,
             ver_xr,
@@ -565,7 +582,7 @@ def ensure_binaries(
             "xray": actual_xr,
         }
     else:
-        console.print(f"Скачиваю движки: sing-box v{ver_sb}, Xray v{ver_xr} ...")
+        logger.bind(singbox_version=ver_sb, xray_version=ver_xr).info("Загрузка бинарных движков")
         actual_sb = _download_single_engine(
             SINGBOX_REPO,
             ver_sb,

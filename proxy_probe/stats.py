@@ -7,6 +7,7 @@ from typing import Any
 
 from .models import (
     BLOCK_MARKERS,
+    RESULT_ALIVE,
     RESULT_BLOCK,
     RESULT_DEAD,
     RESULT_OK,
@@ -32,6 +33,8 @@ class GroupStat:
     total_count: int
     success_rate: float
     fresh_ok_count: int = 0
+    alive_count: int = 0
+    alive_rate: float = 0.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -42,6 +45,9 @@ class OrgStat:
     avg_latency_ms: int
     avg_score: int
     countries: list[str]
+    alive_count: int = 0
+    alive_latency_ms: int = 0
+    alive_countries: list[str] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -58,6 +64,7 @@ class SummaryStats:
     org_stats: list[OrgStat] = dataclasses.field(default_factory=list)
     alive_count: int = 0
     chained_count: int = 0
+    analytics_scope: str = RESULT_OK
 
 
 def _classify_failure(server: Server) -> str:
@@ -71,6 +78,10 @@ def _classify_failure(server: Server) -> str:
         return "L4 TCP недоступен (порт закрыт/таймаут)"
     if "отсев по узлу" in note:
         return "Отсев по хосту (узел недоступен)"
+    if "preflight: обрыв payload" in note:
+        return "Обрыв payload на ТСПУ (Stage 1)"
+    if note.startswith("preflight:"):
+        return "Сброс туннеля / preflight (Stage 1)"
     if "таймаут" in note or "timeout" in note or "deadline" in note:
         return "Таймаут туннеля / handshake"
     if "движок не поднял порт" in note or "exit code" in note:
@@ -90,8 +101,18 @@ def compute_summary_stats(servers: list[Server]) -> SummaryStats:
     tested = sum(1 for s in servers if s.result)
     counts = dict(Counter(s.result for s in servers if s.result))
 
-    # 1. Реально рабочие серверы (только подтверждённые AGY-OK)
-    working_servers = [s for s in servers if s.result == RESULT_OK]
+    # 1. Рабочие серверы для аналитики (AGY-OK, при их отсутствии — фоллбэк на живые ALIVE)
+    ok_working = [s for s in servers if s.result == RESULT_OK]
+    alive_only_working = [s for s in servers if s.result == RESULT_ALIVE]
+    if ok_working:
+        working_servers = ok_working
+        analytics_scope = RESULT_OK
+    elif alive_only_working:
+        working_servers = alive_only_working
+        analytics_scope = RESULT_ALIVE
+    else:
+        working_servers = []
+        analytics_scope = RESULT_OK
 
     # 2. Задержка для рабочих серверов
     latencies = [s.latency_ms for s in working_servers if s.latency_ms > 0]
@@ -140,10 +161,13 @@ def compute_summary_stats(servers: list[Server]) -> SummaryStats:
                 "total": 0,
                 "ok": 0,
                 "fresh_ok": 0,
+                "alive": 0,
             }
         groups_data[gid]["total"] += 1
         if s.result == RESULT_OK:
             groups_data[gid]["ok"] += 1
+        if s.result in (RESULT_OK, RESULT_ALIVE):
+            groups_data[gid]["alive"] += 1
         if s.result == RESULT_OK and not getattr(s, "from_cache", False):
             groups_data[gid]["fresh_ok"] += 1
 
@@ -152,8 +176,10 @@ def compute_summary_stats(servers: list[Server]) -> SummaryStats:
         d = groups_data[gid]
         t_cnt = d["total"]
         o_cnt = d["ok"]
+        a_cnt = d["alive"]
         f_cnt = d["fresh_ok"]
         rate = (o_cnt / t_cnt * 100.0) if t_cnt > 0 else 0.0
+        a_rate = (a_cnt / t_cnt * 100.0) if t_cnt > 0 else 0.0
         group_stats.append(
             GroupStat(
                 group_id=gid,
@@ -162,12 +188,14 @@ def compute_summary_stats(servers: list[Server]) -> SummaryStats:
                 total_count=t_cnt,
                 success_rate=rate,
                 fresh_ok_count=f_cnt,
+                alive_count=a_cnt,
+                alive_rate=a_rate,
             )
         )
 
-    # Сортировка подписок: строго по абсолютному числу AGY-OK, затем по % успеха и свежим OK
+    # Сортировка подписок: по AGY-OK, затем по живым ALIVE, % успеха и свежим OK
     group_stats.sort(
-        key=lambda g: (g.ok_count, g.success_rate, g.fresh_ok_count),
+        key=lambda g: (g.ok_count, g.alive_count, g.success_rate, g.fresh_ok_count),
         reverse=True,
     )
 
@@ -186,12 +214,17 @@ def compute_summary_stats(servers: list[Server]) -> SummaryStats:
     org_stats: list[OrgStat] = []
     for org_name, org_servers in orgs_map.items():
         ok_servers = [s for s in org_servers if s.result == RESULT_OK]
+        alive_servers = [s for s in org_servers if s.result in (RESULT_OK, RESULT_ALIVE)]
         ok_cnt = len(ok_servers)
+        alive_cnt_org = len(alive_servers)
         lats = [s.latency_ms for s in ok_servers if s.latency_ms > 0]
         avg_l = int(sum(lats) / len(lats)) if lats else 0
+        alive_lats = [s.latency_ms for s in alive_servers if s.latency_ms > 0]
+        alive_avg_l = int(sum(alive_lats) / len(alive_lats)) if alive_lats else 0
         scores = [s.score for s in ok_servers if s.score > 0]
         avg_s = int(sum(scores) / len(scores)) if scores else 0
         countries = sorted({s.country_code.upper() for s in ok_servers if s.country_code})
+        alive_countries = sorted({s.country_code.upper() for s in alive_servers if s.country_code})
         org_stats.append(
             OrgStat(
                 org_name=org_name,
@@ -200,11 +233,20 @@ def compute_summary_stats(servers: list[Server]) -> SummaryStats:
                 avg_latency_ms=avg_l,
                 avg_score=avg_s,
                 countries=countries,
+                alive_count=alive_cnt_org,
+                alive_latency_ms=alive_avg_l,
+                alive_countries=alive_countries,
             )
         )
-    # Сортировка: больше рабочих узлов -> меньше задержка -> выше скор -> по имени
+    # Сортировка: больше AGY-OK -> больше живых ALIVE -> меньше задержка -> выше скор -> по имени
     org_stats.sort(
-        key=lambda o: (-o.ok_count, o.avg_latency_ms if o.ok_count > 0 else 999999, -o.avg_score, o.org_name)
+        key=lambda o: (
+            -o.ok_count,
+            -o.alive_count,
+            o.avg_latency_ms if o.ok_count > 0 else (o.alive_latency_ms if o.alive_count > 0 else 999999),
+            -o.avg_score,
+            o.org_name,
+        )
     )
 
     alive_cnt = sum(1 for s in servers if is_alive_exportable(s.result, s.state))
@@ -223,4 +265,5 @@ def compute_summary_stats(servers: list[Server]) -> SummaryStats:
         org_stats=org_stats,
         alive_count=alive_cnt,
         chained_count=chained_cnt,
+        analytics_scope=analytics_scope,
     )

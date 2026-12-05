@@ -5,7 +5,7 @@
 ---
 
 Multi-stage proxy testing, selection, and Proxy Chaining pipeline for Antigravity (`agy`) and Google Gemini:
-Refreshes subscriptions via Throne DB, standalone `subscriptions.json` / `--sub-url`, local WireGuard/AmneziaWG `conf/`, and accumulating `results.json` pool; filters unreachable sockets via a fast L4 TCP prefilter (Stage 0); verifies tunnel liveness and `>= 64 KB` payload transfer via `http://www.gstatic.com/generate_204` inside in-memory `sing-box` / `Xray` sandboxes (Stage 1); validates Gemini regional availability via `agy` or tokenless Chrome uTLS `--stage2-mode tokenless` (Stage 2); re-tests DPI/IP-blocked (`DEAD`) nodes through a `urltest` proxy chain bridge (Stage 3); exports split direct/chain lists (`proxy-ok-direct.txt`, `proxy-ok-chain.txt`, `proxy-alive-direct.txt`, `proxy-alive-chain.txt`), syncs to GitHub Secret Gist, and generates `report.md`.
+Refreshes subscriptions via Throne DB, standalone `subscriptions.json` / `--sub-url`, local WireGuard/AmneziaWG `conf/`, and accumulating `data/results.json` pool; filters unreachable sockets via a fast L4 TCP prefilter (Stage 0); verifies tunnel liveness and `>= 64 KB` payload transfer via `http://www.gstatic.com/generate_204` inside in-memory `sing-box` / `Xray` sandboxes (Stage 1); validates Gemini regional availability via `agy` or tokenless Chrome uTLS `--stage2-mode tokenless` (Stage 2); re-tests DPI/IP-blocked (`DEAD`) nodes through a `urltest` proxy chain bridge (Stage 3); exports split direct/chain lists (`proxy-ok-direct.txt`, `proxy-ok-chain.txt`, `proxy-alive-direct.txt`, `proxy-alive-chain.txt`), syncs to GitHub Secret Gist, and writes structured JSONL logs (`data/proxy-probe.jsonl`).
 
 ---
 
@@ -52,8 +52,8 @@ uv run pxp --gen-warp --warp-count 12 --warp-agy
 # Automatically publish all 4 split lists to a GitHub Secret Gist (pass --gist-prune-legacy once to drop old proxy-ok.txt / proxy-alive.txt)
 uv run pxp --gist <GIST_ID>
 
-# Autonomous headless/Linux run without throne.db or agy (tokenless Gemini region check, pool re-probing, auto WARP refill)
-uv run pxp --stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --batch-size 16 --jobs 2 --lock-file .pxp.lock --no-pause --gist <GIST_ID>
+# Autonomous headless/Linux run without throne.db or agy (tokenless Gemini region check, pool re-probing, auto WARP refill; reference units in deploy/systemd/)
+uv run pxp --all-groups --stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --batch-size 16 --jobs 2 --out data --cache data/results.json --lock-file data/.pxp.lock --table none --no-pause --gist <GIST_ID>
 ```
 
 ---
@@ -70,9 +70,12 @@ Supported variables:
 - `AGY_BIN`: Path to `agy.exe`.
 - `AGY_MODEL`: Specific Gemini model preference (e.g. `gemini-2.5-flash-lite`).
 - `THRONE_DIR`: Custom path to Throne data directory.
+- `PROXY_PROBE_DATA_DIR`: Custom directory for runtime outputs, cache, and JSONL logs (default: `data/`).
 - `PROXY_PROBE_BIN_DIR`: Custom binary directory for engine caches.
 - `PROXY_PROBE_CONF_DIR`: Custom directory for local WireGuard / AmneziaWG `.conf` files (default: `conf/`).
 - `PROXY_PROBE_SUBS_FILE`: Custom path to standalone JSON subscription config (default: `subscriptions.json`; see `subscriptions.example.json`).
+- `PROXY_PROBE_LOG_LEVEL`: Console `stderr` log level (`TRACE|DEBUG|INFO|WARNING|ERROR|CRITICAL`, default: `INFO`).
+- `PROXY_PROBE_LOG_FILE`: Custom path to rotating `JSONL` log file (default: `<out>/proxy-probe.jsonl`; disable with `--no-log-file`).
 
 ---
 
@@ -136,7 +139,7 @@ Instead of manual one-time imports, the generated `.txt` lists can be linked as 
 2. Configure settings:
    - **Name**: `PROXY-OK-DIRECT` (or `PROXY-OK-CHAIN`)
    - **Type**: `Subscription`
-   - **Subscription URL**: `file:///C:/path/to/proxy-probe/proxy-ok-direct.txt` *(replace with your system's absolute path; note the three slashes `file:///` before drive letter on Windows)*.
+   - **Subscription URL**: `file:///C:/path/to/proxy-probe/data/proxy-ok-direct.txt` *(replace with your system's absolute path; note the three slashes `file:///` before drive letter on Windows)*.
 3. Clicking **Update** prompts Throne to read the local file via Qt's file engine (`QNetworkReplyFileImpl`) and automatically synchronize profiles (pruning invalid nodes and adding working ones).
 
 ### Option B: Remote Delivery via GitHub Secret Gist (Zero-Server Remote Sync)

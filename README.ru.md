@@ -5,7 +5,7 @@
 ---
 
 Инструмент многоступенчатой проверки, отбора и каскадной маршрутизации (Proxy Chaining) прокси-серверов под Antigravity (`agy`) и Google Gemini:
-освежает подписки из БД Throne, автономного файла `subscriptions.json` / `--sub-url`, локальной папки `conf/` и накопительного пула `results.json`; отсеивает недоступные сокеты быстрым L4 TCP-предфильтром (Stage 0); проверяет проходимость туннелей и передачу `>= 64 КБ` по `http://www.gstatic.com/generate_204` в in-memory песочницах `sing-box` / `Xray` (Stage 1); проверяет доступность Gemini через `agy` или безтокенный `--stage2-mode tokenless` с Chrome uTLS (Stage 2); перепроверяет упавшие из-за DPI/IP-блокировок узлы через мост `urltest` (Stage 3); экспортирует 4 раздельных списка (`proxy-ok-direct.txt`, `proxy-ok-chain.txt`, `proxy-alive-direct.txt`, `proxy-alive-chain.txt`), публикует их в GitHub Secret Gist и формирует `report.md`.
+освежает подписки из БД Throne, автономного файла `subscriptions.json` / `--sub-url`, локальной папки `conf/` и накопительного пула `data/results.json`; отсеивает недоступные сокеты быстрым L4 TCP-предфильтром (Stage 0); проверяет проходимость туннелей и передачу `>= 64 КБ` по `http://www.gstatic.com/generate_204` в in-memory песочницах `sing-box` / `Xray` (Stage 1); проверяет доступность Gemini через `agy` или безтокенный `--stage2-mode tokenless` с Chrome uTLS (Stage 2); перепроверяет упавшие из-за DPI/IP-блокировок узлы через мост `urltest` (Stage 3); экспортирует 4 раздельных списка (`proxy-ok-direct.txt`, `proxy-ok-chain.txt`, `proxy-alive-direct.txt`, `proxy-alive-chain.txt`), публикует их в GitHub Secret Gist и ведёт структурированный JSONL-журнал (`data/proxy-probe.jsonl`).
 
 ---
 
@@ -51,8 +51,8 @@ uv run pxp --gen-warp --warp-count 12 --warp-agy
 # Автоматически опубликовать 4 раздельных списка в GitHub Secret Gist (флаг --gist-prune-legacy разово удалит старые proxy-ok.txt и proxy-alive.txt)
 uv run pxp --gist <GIST_ID>
 
-# Автономный серверный/Linux запуск без throne.db и agy (безтокенная проверка региона Gemini, перепроверка пула и авто-WARP)
-uv run pxp --stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --batch-size 16 --jobs 2 --lock-file .pxp.lock --no-pause --gist <GIST_ID>
+# Автономный серверный/Linux запуск без throne.db и agy (безтокенная проверка региона Gemini, перепроверка пула и авто-WARP; эталонные юниты — deploy/systemd/)
+uv run pxp --all-groups --stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --batch-size 16 --jobs 2 --out data --cache data/results.json --lock-file data/.pxp.lock --table none --no-pause --gist <GIST_ID>
 ```
 
 ---
@@ -69,9 +69,12 @@ copy .env.example .env
 - `AGY_BIN`: путь к исполняемому файлу `agy.exe`.
 - `AGY_MODEL`: предпочтительная Flash-модель Gemini (например, `gemini-2.5-flash-lite`).
 - `THRONE_DIR`: путь к каталогу данных Throne.
+- `PROXY_PROBE_DATA_DIR`: каталог выходных файлов, кэша `results.json` и JSONL-логов (по умолчанию `data/`).
 - `PROXY_PROBE_BIN_DIR`: каталог кэша бинарных движков sing-box и Xray.
 - `PROXY_PROBE_CONF_DIR`: каталог локальных `.conf` файлов WireGuard / AmneziaWG (по умолчанию `conf/`).
 - `PROXY_PROBE_SUBS_FILE`: путь к автономному JSON-конфигу подписок (по умолчанию `subscriptions.json`, шаблон — `subscriptions.example.json`).
+- `PROXY_PROBE_LOG_LEVEL`: уровень логов в `stderr` (`TRACE|DEBUG|INFO|WARNING|ERROR|CRITICAL`, по умолчанию `INFO`).
+- `PROXY_PROBE_LOG_FILE`: путь к ротируемому `JSONL`-файлу логов (по умолчанию `<out>/proxy-probe.jsonl`, отключение `--no-log-file`).
 
 ---
 
@@ -135,7 +138,7 @@ copy .env.example .env
 2. Заполнить параметры:
    - **Имя**: `PROXY-OK-DIRECT` (или `PROXY-OK-CHAIN`)
    - **Тип**: `Подписка`
-   - **URL подписки**: `file:///C:/path/to/proxy-probe/proxy-ok-direct.txt` *(укажите абсолютный путь к файлу в вашей системе; обязательно 3 прямых слэша перед буквой диска на Windows)*.
+   - **URL подписки**: `file:///C:/path/to/proxy-probe/data/proxy-ok-direct.txt` *(укажите абсолютный путь к файлу в вашей системе; обязательно 3 прямых слэша перед буквой диска на Windows)*.
 3. По кнопке «Обновить» Throne считывает локальный файл через файловый движок Qt (`QNetworkReplyFileImpl`) и автоматически синхронизирует профили (удаляя выбывшие и добавляя новые).
 
 ### Вариант Б: Удалённая приватная доставка через GitHub Secret Gist (Zero-Server Remote Sync)

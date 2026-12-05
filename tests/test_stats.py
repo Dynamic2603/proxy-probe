@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from proxy_probe.models import (
+    RESULT_ALIVE,
     RESULT_BLOCK,
     RESULT_DEAD,
     RESULT_OK,
@@ -193,3 +194,50 @@ def test_compute_summary_stats_org_ranking() -> None:
     assert org_b.avg_latency_ms == 120
     assert org_b.avg_score == 70
     assert org_b.countries == ["NL"]
+
+
+def test_compute_summary_stats_preflight_failures_and_alive_fallback() -> None:
+    s_payload = _make_server(
+        1,
+        gid=1,
+        gname="Sub A",
+        result=RESULT_DEAD,
+        note="preflight: обрыв payload (16/64 КБ: timed out)",
+    )
+    s_pf = _make_server(
+        2,
+        gid=1,
+        gname="Sub A",
+        result=RESULT_DEAD,
+        note="preflight: туннель не пропускает трафик",
+    )
+    s_alive = _make_server(
+        3,
+        gid=2,
+        gname="Sub B",
+        result=RESULT_ALIVE,
+        latency_ms=110,
+        country_code="NL",
+        country="🇳🇱 Netherlands",
+        org="Cloudflare",
+        score=70,
+    )
+
+    stats = compute_summary_stats([s_payload, s_pf, s_alive])
+    fail_dict = dict(stats.failure_reasons)
+    assert fail_dict["Обрыв payload на ТСПУ (Stage 1)"] == 1
+    assert fail_dict["Сброс туннеля / preflight (Stage 1)"] == 1
+
+    assert stats.analytics_scope == RESULT_ALIVE
+    assert stats.latency_min == 110
+    assert stats.latency_avg == 110
+    (first_geo,) = stats.geo_stats
+    assert first_geo.code == "NL"
+    assert first_geo.count == 1
+    (first_org,) = stats.org_stats
+    assert first_org.org_name == "Cloudflare"
+    assert first_org.alive_count == 1
+    assert first_org.alive_latency_ms == 110
+    first_grp, second_grp = stats.group_stats
+    assert first_grp.group_id == 2 and first_grp.alive_count == 1 and first_grp.alive_rate == 100.0
+    assert second_grp.group_id == 1 and second_grp.alive_count == 0

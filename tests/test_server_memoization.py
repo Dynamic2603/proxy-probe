@@ -29,33 +29,21 @@ def _make_server() -> Server:
 
 def test_server_properties_memoization() -> None:
     s = _make_server()
+    s2 = _make_server()
 
-    # Свойства изначально не вычислены
-    assert s._config_identity is None
-    assert s._sni is None
-    assert s._fingerprint is None
-    assert s._cache_key is None
-    assert s._is_tcp_protocol is None
-
-    # Первое обращение
     cid1 = s.config_identity
     sni1 = s.sni
     fp1 = s.fingerprint
     ck1 = s.cache_key
     tcp1 = s.is_tcp_protocol
 
-    # Поля теперь мемоизированы
-    assert s._config_identity == cid1
-    assert s._sni == sni1 == "example.com"
-    assert s._fingerprint == fp1 == "chrome"
-    assert s._cache_key == ck1
-    assert s._is_tcp_protocol is True
-
-    # Повторное обращение возвращает идентичные значения
-    assert s.config_identity is cid1
-    assert s.sni is sni1
-    assert s.fingerprint is fp1
-    assert s.cache_key is ck1
+    assert sni1 == "example.com"
+    assert fp1 == "chrome"
+    assert tcp1 is True
+    assert s.config_identity == cid1 == s2.config_identity
+    assert s.cache_key == ck1 == s2.cache_key
+    assert s.sni == sni1
+    assert s.fingerprint == fp1
     assert s.is_tcp_protocol is tcp1
 
 

@@ -25,7 +25,6 @@ def make_runtime_context(**overrides: Any) -> RuntimeContext:
         "cache": None,
         "cache_path": Path("fake_results.json"),
         "ttl_map": {},
-        "report_path": Path("fake_report.md"),
         "import_path": out_dir_default / "proxy-ok-direct.txt",
         "ver_sb": "1.0",
         "ver_xr": "1.0",
@@ -58,6 +57,7 @@ def make_runtime_context(**overrides: Any) -> RuntimeContext:
         "warp_workers": 1,
         "warp_awg_file": None,
         "gist_prune_legacy": False,
+        "log_path": None,
     }
     defaults.update(overrides)
     return RuntimeContext(**defaults)

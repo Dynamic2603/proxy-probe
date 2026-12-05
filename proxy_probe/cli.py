@@ -21,13 +21,19 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from tqdm import tqdm
+from loguru import logger
 
 from .cache import ResultCache, default_cache_path
 from .chain import DEFAULT_CHAIN_TOP, ChainBridge, select_chain_proxies
 from .conf import LOCAL_CONF_GROUP_ID, default_conf_dir, load_conf_servers
-from .engines import alloc_port, ensure_binaries
+from .engines import alloc_port, default_data_dir, ensure_binaries
 from .gist import mask_gist_id, resolve_gist_id, sync_files_to_gist
+from .logging import (
+    ProgressCheckpointTracker,
+    configure_logging,
+    make_progress_bar,
+    parse_log_level,
+)
 from .models import (
     ALIVE_CHAIN_FILENAME,
     ALIVE_DIRECT_FILENAME,
@@ -69,7 +75,7 @@ from .prober import (
     run_agy_probe,
     run_liveness_batch,
 )
-from .reporter import SplitExportResult, write_report, write_split_import_files
+from .reporter import SplitExportResult, write_split_import_files
 from .security import is_private_host
 from .sources import (
     POOL_GROUP_ID,
@@ -90,7 +96,6 @@ from .throne import (
     set_throne_dir,
 )
 from .ui import (
-    console,
     format_cached_counters,
     format_live_counters,
     print_results_table,
@@ -203,8 +208,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=AGY_PRINT_TIMEOUT_DEFAULT,
         help="--print-timeout для agy (например 60s)",
     )
-    ap.add_argument("--out", type=Path, default=None, help="каталог для отчётов (по умолчанию каталог запуска)")
-    ap.add_argument("--cache", type=Path, default=None, help="путь к кэшу результатов (по умолчанию results.json)")
+    ap.add_argument("--out", type=Path, default=None, help="каталог для выходных файлов и логов (по умолчанию data/)")
+    ap.add_argument(
+        "--cache",
+        type=Path,
+        default=None,
+        help="путь к кэшу результатов (по умолчанию data/results.json)",
+    )
+    ap.add_argument(
+        "--log-level",
+        type=str,
+        default=None,
+        help=(
+            "уровень логов в stderr (TRACE|DEBUG|INFO|WARNING|ERROR|CRITICAL; "
+            "по умолчанию INFO или PROXY_PROBE_LOG_LEVEL)"
+        ),
+    )
+    ap.add_argument(
+        "--log-file",
+        type=Path,
+        default=None,
+        help="путь к ротируемому JSONL-файлу логов (по умолчанию <out>/proxy-probe.jsonl)",
+    )
+    ap.add_argument(
+        "--no-log-file",
+        action="store_true",
+        help="отключить запись JSONL-файла логов",
+    )
     ap.add_argument(
         "--ttl-ok",
         type=int,
@@ -475,13 +505,12 @@ class RuntimeContext:
     cache: ResultCache | None
     cache_path: Path
     ttl_map: dict[str, int]
-    report_path: Path
     import_path: Path
     ver_sb: str
     ver_xr: str
     sb_exe: Path
     xr_exe: Path
-    alive_path: Path = dataclasses.field(default_factory=lambda: Path("proxy-alive.txt"))
+    alive_path: Path = dataclasses.field(default_factory=lambda: Path(ALIVE_DIRECT_FILENAME))
     use_tcp_prefilter: bool = True
     tcp_timeout: float = 1.5
     tcp_concurrency: int = 100
@@ -508,66 +537,102 @@ class RuntimeContext:
     warp_workers: int = 1
     warp_awg_file: Path | None = None
     gist_prune_legacy: bool = False
+    log_path: Path | None = None
     geo_cache: IpGeoCheckCache = dataclasses.field(default_factory=IpGeoCheckCache)
+    checkpointed_results: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
-def _setup_environment(args: argparse.Namespace) -> RuntimeContext:
-    stage2_mode = Stage2Mode(str(getattr(args, "stage2_mode", Stage2Mode.AGY.value)))
-    cache_path = Path(args.cache) if args.cache else default_cache_path()
-    ttl_map = {
+def _resolve_log_path(args: argparse.Namespace, out_dir: Path | None) -> Path | None:
+    if getattr(args, "no_log_file", False):
+        return None
+    if (explicit := getattr(args, "log_file", None)) is not None:
+        return Path(explicit)
+    if (env_path := os.environ.get("PROXY_PROBE_LOG_FILE")) is not None and env_path.strip():
+        return Path(env_path.strip())
+    return (out_dir / "proxy-probe.jsonl") if out_dir is not None else None
+
+
+def _resolve_log_level(args: argparse.Namespace) -> str | None:
+    return getattr(args, "log_level", None) or os.environ.get("PROXY_PROBE_LOG_LEVEL")
+
+
+def _build_ttl_map(args: argparse.Namespace) -> dict[str, int]:
+    return {
         RESULT_OK: args.ttl_ok,
         RESULT_ALIVE: getattr(args, "ttl_alive", DEFAULT_TTLS[RESULT_ALIVE]),
         RESULT_BLOCK: args.ttl_blocked,
         RESULT_DEAD: args.ttl_dead,
     }
-    cache = ResultCache.from_file(path=cache_path, ttl_map=ttl_map) if not args.no_cache else None
+
+
+def _setup_environment(
+    args: argparse.Namespace,
+    *,
+    preloaded_cache: ResultCache | None = None,
+) -> RuntimeContext:
+    stage2_mode = Stage2Mode(str(getattr(args, "stage2_mode", Stage2Mode.AGY.value)))
+    out_dir = args.out or default_data_dir()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    log_path = _resolve_log_path(args, out_dir)
+    if log_path is not None:
+        try:
+            lvl = parse_log_level(_resolve_log_level(args))
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        configure_logging(level=lvl, log_file=log_path)
+
+    cache_path = Path(args.cache) if args.cache else (out_dir / "results.json" if args.out else default_cache_path())
+    ttl_map = _build_ttl_map(args)
+    if args.no_cache:
+        cache = None
+    elif preloaded_cache is not None:
+        cache = preloaded_cache
+    else:
+        cache = ResultCache.from_file(path=cache_path, ttl_map=ttl_map)
 
     if cache:
-        ttl_txt = ", ".join(f"{k}={v // 3600}ч" if v > 0 else f"{k}=∞" for k, v in ttl_map.items())
-        console.print(f"Кэш: {cache_path} (записей: {len(cache.entries)}, TTL: {ttl_txt})")
+        ttl_txt = ", ".join(f"{k}={v // 3600}ч" if v > 0 else f"{k}=inf" for k, v in ttl_map.items())
+        logger.bind(cache_path=str(cache_path), entries=len(cache.entries), ttl=ttl_txt).info(
+            "Загружен кэш результатов"
+        )
         with contextlib.suppress(Exception):
             enr = enrich_cached_ok_geo(cache)
             if enr > 0:
-                console.print(f"Кэш: обогащено гео-данными {enr} записей")
+                logger.bind(enriched=enr).info("Кэш обогащён гео-данными")
 
     agy_bin = ""
     agy_model: str | None = None
     initial_cb: QuotaCircuitBreaker | None = None
     if stage2_mode == Stage2Mode.TOKENLESS:
-        console.print("Режим Stage 2: tokenless (gemini.google.com Chrome TLS)")
+        logger.bind(stage2_mode=stage2_mode.value).info("Выбран режим Stage 2 (Chrome TLS)")
     else:
         agy_bin = _resolve_agy_bin(args.agy_bin)
-        console.print(f"Пробер agy: {agy_bin}")
         agy_model = args.agy_model or detect_best_agy_model(agy_bin, cache=cache)
-        if agy_model:
-            console.print(f"Модель agy: {agy_model}")
+        logger.bind(agy_bin=agy_bin, agy_model=agy_model or "").info("Инициализирован пробер agy")
         if not args.skip_precheck:
             health = check_agy_health(agy_bin, model=agy_model)
             if not health.healthy:
                 initial_cb = QuotaCircuitBreaker()
                 initial_cb.trip(health.quota_info.clean_note)
-                console.print(
-                    f"\n[bold yellow]⚠️ Внимание: квота agy исчерпана ({health.quota_info.clean_note})![/bold yellow]"
-                )
-                console.print(
-                    "[dim]Проверка будет выполнена в режиме Liveness/Geo (без запуска agy).[/dim]"
+                logger.bind(reason=health.quota_info.clean_note).warning(
+                    "Квота agy исчерпана, проверка пойдёт в режиме Liveness/Geo"
                 )
 
-    out_dir = args.out or Path.cwd()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    report_path = out_dir / "report.md"
     import_path = out_dir / OK_DIRECT_FILENAME
     alive_path = out_dir / ALIVE_DIRECT_FILENAME
 
     versions = detect_throne_versions(default_throne_dir())
-    console.print(f"Версии движков: sing-box v{versions.singbox}, Xray v{versions.xray}")
-
     binaries = ensure_binaries(versions.singbox, versions.xray, force=False)
-    console.print(f"Движки: {binaries.singbox}, {binaries.xray}")
+    logger.bind(
+        singbox_version=versions.singbox,
+        xray_version=versions.xray,
+        singbox_bin=str(binaries.singbox),
+        xray_bin=str(binaries.xray),
+    ).info("Движки подготовлены")
 
     gist_id = resolve_gist_id(getattr(args, "gist_id", None))
     if gist_id:
-        console.print(f"Синхронизация Gist: включена (ID: {mask_gist_id(gist_id)})")
+        logger.bind(gist_id=mask_gist_id(gist_id)).info("Синхронизация Gist включена")
 
     warp_awg_arg = getattr(args, "warp_awg_file", None)
     warp_awg_file = Path(warp_awg_arg) if warp_awg_arg else (out_dir / WARP_OUTPUT_FILENAME)
@@ -580,7 +645,6 @@ def _setup_environment(args: argparse.Namespace) -> RuntimeContext:
         cache=cache,
         cache_path=cache_path,
         ttl_map=ttl_map,
-        report_path=report_path,
         import_path=import_path,
         ver_sb=versions.singbox,
         ver_xr=versions.xray,
@@ -613,6 +677,7 @@ def _setup_environment(args: argparse.Namespace) -> RuntimeContext:
         warp_workers=max(1, int(getattr(args, "warp_workers", 1))),
         warp_awg_file=warp_awg_file,
         gist_prune_legacy=bool(getattr(args, "gist_prune_legacy", False)),
+        log_path=log_path,
     )
 
 
@@ -677,8 +742,13 @@ def _suggested_chain_proxies() -> list[tuple[str, str]]:
 
 
 def _apply_interactive_options(args: argparse.Namespace, cache: ResultCache | None) -> bool:
-    """Запрашивает и применяет TUI-параметры кэша и Stage 3, сохраняя их в meta кэша."""
+    """Запрашивает и применяет TUI-параметры кэша, Stage 2 и Stage 3, сохраняя их в meta кэша."""
     default_mode = str(cache.get_meta("last_refresh_mode", "ttl") or "ttl") if cache else "ttl"
+    raw_s2 = str(cache.get_meta("last_stage2_mode", Stage2Mode.AGY.value) or Stage2Mode.AGY.value) if cache else ""
+    try:
+        default_s2 = Stage2Mode(raw_s2) if raw_s2 else Stage2Mode.AGY
+    except ValueError:
+        default_s2 = Stage2Mode.AGY
     default_chain_en = bool(cache.get_meta("last_chain_enabled", True)) if cache else True
     default_chain_tcp = bool(cache.get_meta("last_chain_tcp_dead", False)) if cache else False
     raw_cp = cache.get_meta("last_chain_proxy") if cache else None
@@ -686,6 +756,7 @@ def _apply_interactive_options(args: argparse.Namespace, cache: ResultCache | No
 
     opts = prompt_probe_options_interactive(
         default_refresh_mode=default_mode,
+        default_stage2_mode=default_s2,
         default_chain_enabled=default_chain_en,
         default_chain_proxy=default_cp,
         default_chain_tcp_dead=default_chain_tcp,
@@ -698,12 +769,14 @@ def _apply_interactive_options(args: argparse.Namespace, cache: ResultCache | No
     args.refresh_alive = opts.refresh_mode == "alive_blocked"
     args.refresh_blocked = opts.refresh_mode == "alive_blocked"
     args.refresh_cache = opts.refresh_mode == "all"
+    args.stage2_mode = opts.stage2_mode.value
     args.chain = opts.chain_enabled
     args.chain_proxy = opts.chain_proxy
     args.chain_tcp_dead = opts.chain_tcp_dead
 
     if cache is not None:
         cache.set_meta("last_refresh_mode", opts.refresh_mode)
+        cache.set_meta("last_stage2_mode", opts.stage2_mode.value)
         cache.set_meta("last_chain_enabled", opts.chain_enabled)
         cache.set_meta("last_chain_proxy", opts.chain_proxy or "")
         cache.set_meta("last_chain_tcp_dead", opts.chain_tcp_dead)
@@ -725,7 +798,10 @@ def _collect_and_select_servers(
             if extra_group_servers is not None and g.id in extra_group_servers:
                 counts[g.id] = len(extra_group_servers[g.id])
             else:
-                counts[g.id] = len(read_profiles_for_group(g.id, g.name))
+                try:
+                    counts[g.id] = len(read_profiles_for_group(g.id, g.name))
+                except (OSError, SystemExit):
+                    counts[g.id] = 0
         default_selected = _load_default_selected_groups(cache) if interactive_loop else None
         selected = interactive_select(groups, counts, default_selected=default_selected)
         if not selected:
@@ -933,19 +1009,20 @@ def _run_tcp_stage(
         return _StageResult(servers=list(candidates), count=0, interrupted=False)
 
     t0_tcp = time.perf_counter()
-    pbar_tcp = tqdm(
-        total=len(tcp_endpoints),
-        desc=desc,
-        unit="host",
-        dynamic_ncols=True,
-    )
+    pbar_tcp = make_progress_bar(total=len(tcp_endpoints), desc=desc, unit="host")
+    tracker_tcp = ProgressCheckpointTracker(stage=desc, total=len(tcp_endpoints))
+
+    def _on_tcp_progress(done_cnt: int, _total_cnt: int) -> None:
+        pbar_tcp.update(1)
+        tracker_tcp.maybe_log(done_cnt)
+
     try:
         tcp_results = batch_probe_tcp(
             tcp_endpoints,
             timeout=timeout,
             max_workers=max_workers,
             stop_event=stop_event,
-            progress_callback=lambda _c, _t: pbar_tcp.update(1),
+            progress_callback=_on_tcp_progress,
             chain_port=chain_port,
         )
     except KeyboardInterrupt:
@@ -972,10 +1049,13 @@ def _run_tcp_stage(
 
     if dead_cnt and chain_port is None:
         dead_endpoints_cnt = sum(1 for r in tcp_results.values() if not r.alive)
-        console.print(
-            f"[dim]L4 TCP-предфильтр: проверено {len(tcp_endpoints)} эндпоинтов, "
-            f"отсеяно {dead_cnt} серверов ({dead_endpoints_cnt} узлов) за {dt_tcp:.1f} с[/dim]"
-        )
+        logger.bind(
+            stage="stage0",
+            endpoints=len(tcp_endpoints),
+            dead_servers=dead_cnt,
+            dead_endpoints=dead_endpoints_cnt,
+            duration_s=round(dt_tcp, 1),
+        ).info("Stage 0 TCP-предфильтр завершён")
     return _StageResult(servers=survivors, count=dead_cnt, interrupted=False)
 
 
@@ -999,8 +1079,9 @@ def _run_liveness_stage(
     interrupted = False
     alive_servers: list[Server] = []
     stage_counts: Counter[str] = Counter()
-    pbar = tqdm(total=total, desc=desc, unit="srv", dynamic_ncols=True)
+    pbar = make_progress_bar(total=total, desc=desc, unit="srv")
     pbar.set_postfix_str(format_live_counters(stage_counts), refresh=True)
+    tracker = ProgressCheckpointTracker(stage=desc, total=total)
 
     cfg_batch = max(1, int(getattr(ctx, "batch_size", LIVENESS_BATCH_SIZE)))
     batch_size = min(cfg_batch, max(1, cfg_batch if jobs <= 2 else max(16, jobs * 2)))
@@ -1080,6 +1161,7 @@ def _run_liveness_stage(
                         else:
                             surviving_siblings.extend(siblings_map[ep])
             pbar.set_postfix_str(format_live_counters(stage_counts), refresh=False)
+            tracker.maybe_log(completed, counters=dict(stage_counts))
         return surviving_siblings
 
     try:
@@ -1103,10 +1185,7 @@ def _run_liveness_stage(
             _run_batch_wave(candidates)
     except KeyboardInterrupt:
         interrupted = True
-        console.print(
-            f"\n[bold yellow]Прерывание (Ctrl+C). Остановка задач "
-            f"(завершено {completed}/{total})...[/bold yellow]"
-        )
+        logger.bind(stage=desc, completed=completed, total=total).warning("Проверка прервана пользователем")
         stop_event.set()
         registry.kill_all()
         ex.shutdown(wait=False, cancel_futures=True)
@@ -1145,8 +1224,9 @@ def _run_agy_stage(
     interrupted = False
     stage_counts: Counter[str] = Counter()
     model = getattr(ctx, "agy_model", None)
-    pbar = tqdm(total=total, desc=desc, unit="srv", dynamic_ncols=True)
+    pbar = make_progress_bar(total=total, desc=desc, unit="srv")
     pbar.set_postfix_str(format_live_counters(stage_counts), refresh=True)
+    tracker = ProgressCheckpointTracker(stage=desc, total=total)
 
     # Дедупликация по уникальному выходному IP (ip_out): один вызов agy.exe на уникальный egress IP
     representatives: list[Server] = []
@@ -1229,12 +1309,10 @@ def _run_agy_stage(
                     completed += 1
                     pbar.update(1)
             pbar.set_postfix_str(format_live_counters(stage_counts), refresh=False)
+            tracker.maybe_log(completed, counters=dict(stage_counts))
     except KeyboardInterrupt:
         interrupted = True
-        console.print(
-            f"\n[bold yellow]Прерывание (Ctrl+C). Остановка задач "
-            f"(завершено {completed}/{total})...[/bold yellow]"
-        )
+        logger.bind(stage=desc, completed=completed, total=total).warning("Проверка прервана пользователем")
         stop_event.set()
         registry.kill_all()
         ex.shutdown(wait=False, cancel_futures=True)
@@ -1277,14 +1355,13 @@ def _resolve_chain_proxies(
                 s.score = int(rec.get("score", 0))
     ext_matches = select_chain_proxies(safe_db, top_n=1, query=query)
     if not ext_matches:
-        console.print(f"[yellow]⚠️ Прокси для Stage 3 '{query}' не найден ни в пуле, ни в БД Throne.[/yellow]")
+        logger.bind(stage="stage3", query=query).warning("Прокси для Stage 3 не найден ни в пуле, ни в БД Throne")
         return []
 
     ext_srv, *_ = ext_matches
     if ext_srv.result not in (RESULT_OK, RESULT_ALIVE, RESULT_BLOCK):
-        console.print(
-            f"[dim]Stage 3: проверка внешнего входного прокси "
-            f"{ext_srv.host_port} ({ext_srv.group_name})...[/dim]"
+        logger.bind(stage="stage3", host_port=ext_srv.host_port, group=ext_srv.group_name).info(
+            "Проверка внешнего входного прокси Stage 3"
         )
         probe_res = _run_liveness_stage(
             [ext_srv],
@@ -1298,10 +1375,11 @@ def _resolve_chain_proxies(
             desc="Stage 3: Chain Proxy",
         )
         if probe_res.interrupted or ext_srv.result not in (RESULT_OK, RESULT_ALIVE, RESULT_BLOCK):
-            console.print(
-                f"[yellow]⚠️ Stage 3 пропущен: входной прокси {ext_srv.host_port} недоступен "
-                f"({ext_srv.note or ext_srv.result}).[/yellow]"
-            )
+            logger.bind(
+                stage="stage3",
+                host_port=ext_srv.host_port,
+                reason=ext_srv.note or ext_srv.result,
+            ).warning("Stage 3 пропущен: входной прокси недоступен")
             return []
     return [ext_srv]
 
@@ -1320,7 +1398,7 @@ def _execute_probe_pool(
     cb = circuit_breaker or ctx.initial_circuit_breaker
     cache_line = format_cached_counters(cached_counts or {}, cached_unique_hosts=cached_unique_hosts)
     if cache_line:
-        console.print(f"[dim]{cache_line}[/dim]")
+        logger.bind(cached=cached_counts or {}).info(cache_line)
 
     if not to_probe and not getattr(ctx, "auto_warp", False):
         return PoolProbeSummary(completed=0, interrupted=False)
@@ -1367,7 +1445,38 @@ def _execute_probe_pool(
         return PoolProbeSummary(completed=completed_count, interrupted=True)
 
     pool_for_export = all_servers if all_servers is not None else to_probe
+    stage2_mode = getattr(ctx, "stage2_mode", Stage2Mode.AGY)
+
+    # Сначала сбрасываем живые прокси Stage 1 на диск, чтобы --auto-warp мог опираться на них
+    if alive_direct:
+        with contextlib.suppress(OSError):
+            write_split_import_files(ctx.cache, ctx.out_dir, fallback_servers=pool_for_export)
+
+    chain_enabled = bool(getattr(ctx, "chain", True))
+    chain_tcp = bool(getattr(ctx, "chain_tcp_dead", False))
+    checkpoint_map = getattr(ctx, "checkpointed_results", None)
+    if ctx.cache is not None and not stop_event.is_set():
+        stage1_settled = [
+            s
+            for s in to_probe
+            if s.result
+            and not (stage2_mode == Stage2Mode.AGY and s.result == RESULT_ALIVE)
+            and not (
+                chain_enabled
+                and (_is_chain_retry_candidate(s) or (chain_tcp and _is_tcp_dead_chain_candidate(s)))
+            )
+        ]
+        if stage1_settled:
+            _sync_and_save_cache(
+                ctx,
+                pool_for_export,
+                stage1_settled,
+                label="Stage 1",
+                checkpointed_results=checkpoint_map,
+            )
+
     added_warp_exportable = False
+    new_warp_to_cache: list[Server] = []
     if getattr(ctx, "auto_warp", False) and not stop_event.is_set():
         alive_warp_cnt = sum(
             1 for s in pool_for_export if s.group_id == WARP_GROUP_ID and s.is_alive_exportable
@@ -1399,7 +1508,7 @@ def _execute_probe_pool(
                     timeouts=norm_tm,
                     use_payload_check=bool(getattr(ctx, "use_payload_check", True)),
                     use_geo_precheck=bool(getattr(ctx, "use_geo_precheck", True)),
-                    stage2_mode=getattr(ctx, "stage2_mode", Stage2Mode.AGY),
+                    stage2_mode=stage2_mode,
                     geo_cache=getattr(ctx, "geo_cache", None),
                     workers=int(getattr(ctx, "warp_workers", 1)),
                     group_id=WARP_GROUP_ID,
@@ -1408,7 +1517,7 @@ def _execute_probe_pool(
                     registry=registry,
                 )
             except (OSError, RuntimeError, ValueError) as exc:
-                console.print(f"[yellow]⚠️ Автопополнение WARP пропущено: {exc}[/yellow]")
+                logger.bind(stage="auto_warp", error=str(exc)).warning("Автопополнение WARP пропущено")
             else:
                 next_idx = max((s.index for s in pool_for_export), default=0) + 1
                 for srv in new_warp:
@@ -1421,6 +1530,8 @@ def _execute_probe_pool(
                         to_probe.append(srv)
                     if srv.result == RESULT_ALIVE:
                         alive_direct.append(srv)
+                    if not (stage2_mode == Stage2Mode.AGY and srv.result == RESULT_ALIVE):
+                        new_warp_to_cache.append(srv)
                     added_warp_exportable = True
                     completed_count += 1
 
@@ -1429,12 +1540,19 @@ def _execute_probe_pool(
             with contextlib.suppress(OSError):
                 write_warp_import_file(all_warp_srvs, warp_path, accumulate=False, agy_only=False)
 
-    if alive_direct or added_warp_exportable:
+    if added_warp_exportable:
         with contextlib.suppress(OSError):
             write_split_import_files(ctx.cache, ctx.out_dir, fallback_servers=pool_for_export)
+        if ctx.cache is not None and new_warp_to_cache:
+            _sync_and_save_cache(
+                ctx,
+                pool_for_export,
+                new_warp_to_cache,
+                label="WARP",
+                checkpointed_results=checkpoint_map,
+            )
 
     # Stage 2: Прямая проверка живых серверов на работу с Gemini API (agy)
-    stage2_mode = getattr(ctx, "stage2_mode", Stage2Mode.AGY)
     if stage2_mode == Stage2Mode.AGY and alive_direct and not stop_event.is_set():
         stage2_res = _run_agy_stage(
             alive_direct,
@@ -1454,15 +1572,23 @@ def _execute_probe_pool(
             return PoolProbeSummary(completed=completed_count, interrupted=True)
         with contextlib.suppress(OSError):
             write_split_import_files(ctx.cache, ctx.out_dir, fallback_servers=pool_for_export)
+        if ctx.cache is not None:
+            _sync_and_save_cache(
+                ctx,
+                pool_for_export,
+                alive_direct,
+                label="Stage 2",
+                checkpointed_results=checkpoint_map,
+            )
 
     # Stage 3: Пакетная перепроверка сброшенных DPI серверов (и опционально TCP-dead) через мост цепочки
     dpi_candidates = [s for s in to_probe if _is_chain_retry_candidate(s)]
     tcp_dead_candidates = (
         [s for s in to_probe if _is_tcp_dead_chain_candidate(s)]
-        if getattr(ctx, "chain_tcp_dead", False)
+        if chain_tcp
         else []
     )
-    if getattr(ctx, "chain", True) and (dpi_candidates or tcp_dead_candidates) and not stop_event.is_set():
+    if chain_enabled and (dpi_candidates or tcp_dead_candidates) and not stop_event.is_set():
         chain_proxies = _resolve_chain_proxies(
             ctx,
             pool_for_export,
@@ -1471,13 +1597,13 @@ def _execute_probe_pool(
             registry=registry,
         )
         if chain_proxies:
-            proxy_labels = ", ".join(s.host_port for s in chain_proxies[:3])
-            more = f" +{len(chain_proxies) - 3}" if len(chain_proxies) > 3 else ""
-            tcp_note = f" + {len(tcp_dead_candidates)} TCP-dead" if tcp_dead_candidates else ""
-            console.print(
-                f"[dim]Stage 3 (Chain Retry): мост через {len(chain_proxies)} прокси "
-                f"({proxy_labels}{more}) для {len(dpi_candidates)}{tcp_note} серверов...[/dim]"
-            )
+            logger.bind(
+                stage="stage3",
+                proxy_count=len(chain_proxies),
+                proxies=[s.host_port for s in chain_proxies[:3]],
+                dpi_candidates=len(dpi_candidates),
+                tcp_dead_candidates=len(tcp_dead_candidates),
+            ).info("Запуск Stage 3 Chain Retry")
             start_tm = timeouts.start if isinstance(timeouts, ProbeTimeouts) else float(timeouts.get("start", 12.0))
             try:
                 with ChainBridge(
@@ -1531,7 +1657,7 @@ def _execute_probe_pool(
                             )
                             interrupted = stage3b_res.interrupted
             except (OSError, RuntimeError, ValueError) as exc:
-                console.print(f"[yellow]⚠️ Stage 3 пропущен: не удалось запустить мост цепочки ({exc})[/yellow]")
+                logger.bind(stage="stage3", error=str(exc)).warning("Stage 3 пропущен: не удалось запустить мост")
 
     return PoolProbeSummary(completed=completed_count, interrupted=interrupted)
 
@@ -1555,6 +1681,8 @@ def _sync_and_save_cache(
     servers: list[Server],
     to_probe: list[Server],
     label: str = "",
+    *,
+    checkpointed_results: dict[str, str] | None = None,
 ) -> bool:
     """Синхронизирует и сохраняет кэш. Возвращает True, если сработал предохранитель сбоя сети."""
     if not ctx.cache:
@@ -1564,14 +1692,14 @@ def _sync_and_save_cache(
 
     outage_detected = _is_mass_network_outage(to_probe)
     if outage_detected:
-        console.print(
-            "[bold yellow]⚠️ Внимание: 100% проверенных серверов вернули DEAD. "
-            "Возможен обрыв локальной сети или активный мёртвый прокси — "
-            "штрафные баллы для ранее рабочих узлов в кэше не начислены.[/bold yellow]"
+        logger.bind(stage="cache").warning(
+            "100% проверенных серверов вернули DEAD: возможен обрыв сети, деградация кэша заблокирована"
         )
 
     for s in to_probe:
         if not s.result:
+            continue
+        if checkpointed_results is not None and checkpointed_results.get(s.cache_key) == s.result:
             continue
         if outage_detected and s.result == RESULT_DEAD:
             cur = ctx.cache.entries.get(s.cache_key)
@@ -1581,12 +1709,17 @@ def _sync_and_save_cache(
             ):
                 continue
         ctx.cache.update_from_server(s)
+        if checkpointed_results is not None and not (outage_detected and s.result == RESULT_DEAD):
+            checkpointed_results[s.cache_key] = s.result
 
     if not outage_detected:
         ctx.cache.prune_expired_dead()
     ctx.cache.save()
-    suffix = f" ({label})" if label else ""
-    console.print(f"[dim]Кэш сохранён{suffix}: {ctx.cache_path} (записей: {len(ctx.cache.entries)})[/dim]")
+    logger.bind(
+        cache_path=str(ctx.cache_path),
+        entries=len(ctx.cache.entries),
+        label=label or "final",
+    ).info("Кэш сохранён")
     return outage_detected
 
 
@@ -1612,7 +1745,12 @@ def _finalize_and_report(
             f"Последующие проверки agy пропущены, живые туннели сохранены в proxy-alive.txt."
         )
 
-    outage_detected = _sync_and_save_cache(ctx, servers, to_probe)
+    outage_detected = _sync_and_save_cache(
+        ctx,
+        servers,
+        to_probe,
+        checkpointed_results=getattr(ctx, "checkpointed_results", None),
+    )
     if outage_detected:
         warnings = list(warnings)
         warnings.append(
@@ -1620,30 +1758,10 @@ def _finalize_and_report(
             "Деградация ранее рабочих узлов в кэше была заблокирована предохранителем."
         )
 
-    cache_note = ""
-    if ctx.cache:
-        ttl_txt = ", ".join(
-            f"{k}: {v // 3600} ч" if v > 0 else f"{k}: не устаревает" for k, v in ctx.ttl_map.items()
-        )
-        cache_note = (
-            f"Серверы с кешируемыми результатами (AGY-OK/ALIVE/AGY-BLOCK/DEAD) берутся из кэша ({ctx.cache_path}) "
-            f"и не перепроверяются до истечения TTL по типу: {ttl_txt}; "
-            f"принудительная перепроверка всех — с --refresh-cache, только упавших (DEAD) — с --refresh-dead."
-        )
+    for warn_msg in warnings:
+        logger.warning(warn_msg)
 
     stats = compute_summary_stats(servers)
-    write_report(
-        servers,
-        ctx.report_path,
-        ctx.ver_sb,
-        ctx.ver_xr,
-        warnings,
-        dt,
-        cached_counts=cached_counts,
-        cache_note=cache_note,
-        cached_unique_hosts=cached_unique_hosts,
-        stats=stats,
-    )
     split_export: SplitExportResult = write_split_import_files(
         ctx.cache,
         ctx.out_dir,
@@ -1666,12 +1784,31 @@ def _finalize_and_report(
             ctx.gist_id,
             remove_filenames=legacy_prune,
         )
+        if gist_res.success:
+            logger.bind(
+                gist_id=mask_gist_id(ctx.gist_id),
+                files=list(gist_res.masked_urls().values()),
+            ).info("GitHub Gist обновлён")
+        else:
+            logger.bind(gist_id=mask_gist_id(ctx.gist_id), error=gist_res.error_message).warning(
+                "Не удалось обновить GitHub Gist"
+            )
+
+    logger.bind(
+        total=stats.total,
+        tested=stats.tested,
+        counts=stats.counts,
+        ok_direct=split_export.ok_direct.total,
+        ok_chain=split_export.ok_chain.total,
+        alive_direct=split_export.alive_direct.total,
+        alive_chain=split_export.alive_chain.total,
+        duration_s=round(dt, 1),
+    ).info("Проверка пула завершена")
 
     print_results_table(servers, mode=ctx.table_mode, limit=ctx.table_limit)
     print_summary_panel(
         servers,
         cached_counts,
-        ctx.report_path,
         ctx.import_path,
         ok_counts.singbox,
         ok_counts.xray,
@@ -1683,19 +1820,19 @@ def _finalize_and_report(
         alive_counts=alive_counts,
         split_export=split_export,
         out_dir=ctx.out_dir,
+        log_path=ctx.log_path,
     )
 
 
 def _run_clear_dead(args: argparse.Namespace) -> None:
     cache_path = Path(args.cache) if getattr(args, "cache", None) else default_cache_path()
     if not cache_path.is_file():
-        console.print(f"[yellow]Файл кэша {cache_path} не найден.[/yellow]")
+        logger.bind(cache_path=str(cache_path)).warning("Файл кэша не найден")
         return
     cache = ResultCache.from_file(path=cache_path)
     removed = cache.clear_dead()
-    console.print(
-        f"[green]✓ Из кэша {cache_path.name} удалено {removed} записей со статусом DEAD. "
-        f"Осталось записей: {len(cache.entries)}.[/green]"
+    logger.bind(cache_path=str(cache_path), removed=removed, remaining=len(cache.entries)).info(
+        "Очистка кэша от DEAD завершена"
     )
 
 
@@ -1715,11 +1852,19 @@ def _run_warp_generation(args: argparse.Namespace, *, interactive: bool = False)
         awg = not bool(getattr(args, "warp_no_awg", False))
         check_agy = bool(getattr(args, "warp_agy", False))
 
+    out_dir = getattr(args, "out", None) or default_data_dir()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    log_path = _resolve_log_path(args, out_dir)
+    if log_path is not None:
+        with contextlib.suppress(ValueError):
+            configure_logging(level=parse_log_level(_resolve_log_level(args)), log_file=log_path)
+
     versions = detect_throne_versions(default_throne_dir())
     binaries = ensure_binaries(versions.singbox, versions.xray, force=False)
-    out_dir = getattr(args, "out", None) or Path.cwd()
     out_path = out_dir / WARP_OUTPUT_FILENAME
-    cache_path = Path(args.cache) if getattr(args, "cache", None) else default_cache_path()
+    cache_path = Path(args.cache) if getattr(args, "cache", None) else (
+        out_dir / "results.json" if getattr(args, "out", None) else default_cache_path()
+    )
 
     agy_bin = ""
     agy_model = ""
@@ -1757,9 +1902,9 @@ def _run_warp_generation(args: argparse.Namespace, *, interactive: bool = False)
     except KeyboardInterrupt:
         stop_event.set()
         registry.kill_all()
-        console.print("\n[yellow]Генерация WARP прервана пользователем.[/yellow]")
+        logger.bind(stage="warp").warning("Генерация WARP прервана пользователем")
     except Exception as exc:
-        console.print(f"[red]Ошибка генерации WARP: {exc}[/red]")
+        logger.bind(stage="warp", error=str(exc)).exception("Ошибка генерации WARP")
     finally:
         registry.kill_all()
         if not interactive:
@@ -1771,7 +1916,14 @@ def _run_probe_pipeline(args: argparse.Namespace, *, interactive_loop: bool = Fa
     if run_args.throne_dir:
         set_throne_dir(run_args.throne_dir)
 
-    ctx = _setup_environment(run_args)
+    out_dir_preview = run_args.out or default_data_dir()
+    ttl_map = _build_ttl_map(run_args)
+    cache_path_preview = (
+        Path(run_args.cache)
+        if run_args.cache
+        else (out_dir_preview / "results.json" if run_args.out else default_cache_path())
+    )
+    preloaded_cache = ResultCache.from_file(path=cache_path_preview, ttl_map=ttl_map) if not run_args.no_cache else None
 
     conf_dir = default_conf_dir(getattr(run_args, "conf_dir", None))
     conf_loaded = load_conf_servers(conf_dir)
@@ -1816,15 +1968,17 @@ def _run_probe_pipeline(args: argparse.Namespace, *, interactive_loop: bool = Fa
                 groups.append(cli_grp)
                 used_gids.add(cli_grp.id)
 
-    warp_awg_path = ctx.warp_awg_file or (ctx.out_dir / WARP_OUTPUT_FILENAME)
-    if ctx.auto_warp or warp_awg_path.is_file():
+    auto_warp_flag = bool(getattr(run_args, "auto_warp", False))
+    warp_awg_arg = getattr(run_args, "warp_awg_file", None)
+    warp_awg_path = Path(warp_awg_arg) if warp_awg_arg else (out_dir_preview / WARP_OUTPUT_FILENAME)
+    if auto_warp_flag or warp_awg_path.is_file():
         warp_loaded = load_warp_source_servers(warp_awg_path)
         extra_group_servers[WARP_GROUP_ID] = warp_loaded.servers
         conf_warnings.extend(warp_loaded.warnings)
         groups.append(ThroneGroup(id=WARP_GROUP_ID, name="WARP (локальный)", url=""))
 
-    if getattr(run_args, "include_pool", False) and ctx.cache is not None:
-        pool_servers = extract_pool_servers(ctx.cache)
+    if getattr(run_args, "include_pool", False) and preloaded_cache is not None:
+        pool_servers = extract_pool_servers(preloaded_cache)
         if pool_servers:
             extra_group_servers[POOL_GROUP_ID] = pool_servers
             groups.append(ThroneGroup(id=POOL_GROUP_ID, name="Накопительный пул", url=""))
@@ -1839,7 +1993,7 @@ def _run_probe_pipeline(args: argparse.Namespace, *, interactive_loop: bool = Fa
     has_any_source = (
         any(g.url for g in groups)
         or any(extra_group_servers.values())
-        or ctx.auto_warp
+        or auto_warp_flag
     )
     if not has_any_source:
         raise SystemExit("Нет ни БД Throne, ни автономных подписок/конфигов (задайте --subs-file, --sub-url или conf/)")
@@ -1847,16 +2001,17 @@ def _run_probe_pipeline(args: argparse.Namespace, *, interactive_loop: bool = Fa
     selection = _collect_and_select_servers(
         run_args,
         groups,
-        ctx.cache,
+        preloaded_cache,
         extra_group_servers=extra_group_servers,
         interactive_loop=interactive_loop,
     )
     if selection is None:
-        console.print("Ничего не выбрано.")
+        logger.info("Ничего не выбрано")
         if not interactive_loop:
             pause_on_exit(run_args.no_pause)
         return
 
+    ctx = _setup_environment(run_args, preloaded_cache=preloaded_cache)
     ctx.chain = bool(getattr(run_args, "chain", True))
     ctx.chain_proxy = getattr(run_args, "chain_proxy", None)
     ctx.chain_tcp_dead = bool(getattr(run_args, "chain_tcp_dead", False))
@@ -1977,29 +2132,39 @@ def main(argv: list[str] | None = None) -> int:
             with contextlib.suppress(ValueError):
                 recfg(encoding="utf-8", errors="replace")
 
-    with _acquire_run_lock(getattr(args, "lock_file", None)):
-        if getattr(args, "clear_dead", False):
-            _run_clear_dead(args)
-            return 0
+    try:
+        log_level = parse_log_level(_resolve_log_level(args))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    explicit_log = _resolve_log_path(args, None)
+    configure_logging(level=log_level, log_file=explicit_log)
 
-        if getattr(args, "gen_warp", False):
-            _run_warp_generation(args, interactive=False)
-            return 0
-
-        if _has_direct_cli_mode(args, raw_argv) or not (sys.stdin and sys.stdin.isatty()):
-            _run_probe_pipeline(args, interactive_loop=False)
-            return 0
-
-        while True:
-            action = select_main_action_interactive()
-            if action == "exit":
-                break
-            if action == "probe":
-                _run_probe_pipeline(args, interactive_loop=True)
-            elif action == "gen_warp":
-                _run_warp_generation(args, interactive=True)
-            elif action == "clear_dead":
+    try:
+        with _acquire_run_lock(getattr(args, "lock_file", None)):
+            if getattr(args, "clear_dead", False):
                 _run_clear_dead(args)
+                return 0
+
+            if getattr(args, "gen_warp", False):
+                _run_warp_generation(args, interactive=False)
+                return 0
+
+            if _has_direct_cli_mode(args, raw_argv) or not (sys.stdin and sys.stdin.isatty()):
+                _run_probe_pipeline(args, interactive_loop=False)
+                return 0
+
+            while True:
+                action = select_main_action_interactive()
+                if action == "exit":
+                    break
+                if action == "probe":
+                    _run_probe_pipeline(args, interactive_loop=True)
+                elif action == "gen_warp":
+                    _run_warp_generation(args, interactive=True)
+                elif action == "clear_dead":
+                    _run_clear_dead(args)
+    finally:
+        logger.complete()
     return 0
 
 
@@ -2011,14 +2176,12 @@ def cli_entrypoint() -> None:
     except SystemExit as exc:
         if exc.code not in (0, 130, None):
             if isinstance(exc.code, str):
-                console.print(f"\n[bold red]Ошибка: {exc.code}[/bold red]")
+                logger.bind(error=exc.code).error("Критическая ошибка CLI")
             if "--no-pause" not in sys.argv:
                 pause_on_exit()
         raise
     except Exception:
-        import traceback
-
-        traceback.print_exc()
+        logger.exception("Неперехваченная ошибка CLI")
         if "--no-pause" not in sys.argv:
             pause_on_exit()
         sys.exit(1)

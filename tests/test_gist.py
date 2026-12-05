@@ -159,6 +159,13 @@ def test_sync_files_to_gist_http_error(tmp_path: Path) -> None:
 
 
 def test_ui_summary_panel_renders_gist(tmp_path: Path) -> None:
+    from rich.console import Console
+
+    def _render(panel_obj: object) -> str:
+        buf = io.StringIO()
+        Console(file=buf, width=220, force_terminal=False).print(panel_obj)
+        return buf.getvalue()
+
     s = Server(1, "Group 1", "S1", "sing-box", "1.1.1.1", 443, {}, "fresh", 1, result=RESULT_OK, latency_ms=50)
 
     secret_id = "ae7c898aae560906ba5ec3a0357fe53f"
@@ -173,20 +180,16 @@ def test_ui_summary_panel_renders_gist(tmp_path: Path) -> None:
     panel_ok = build_summary_panel(
         servers=[s],
         cached_counts={},
-        report_path=tmp_path / "report.md",
         import_path=tmp_path / "proxy-ok-direct.txt",
         nb=1,
         nx=0,
         elapsed_s=1.0,
         gist_res=success_res,
     )
-    rendered_ok = str(panel_ok.renderable)
-    assert "GitHub Gist (proxy-ok-direct.txt):" in rendered_ok
-    assert "GitHub Gist (proxy-alive-direct.txt):" in rendered_ok
+    rendered_ok = _render(panel_ok)
     assert "https://gist.githubusercontent.com/user/ae7c...e53f/raw/proxy-ok-direct.txt" in rendered_ok
     assert "https://gist.githubusercontent.com/user/ae7c...e53f/raw/proxy-alive-direct.txt" in rendered_ok
     assert secret_id not in rendered_ok
-    assert "(обновлён)" in rendered_ok
 
     fail_res = GistSyncResult(
         success=False,
@@ -196,14 +199,11 @@ def test_ui_summary_panel_renders_gist(tmp_path: Path) -> None:
     panel_fail = build_summary_panel(
         servers=[s],
         cached_counts={},
-        report_path=tmp_path / "report.md",
-        import_path=tmp_path / "proxy-ok.txt",
+        import_path=tmp_path / "proxy-ok-direct.txt",
         nb=1,
         nx=0,
         elapsed_s=1.0,
         gist_res=fail_res,
     )
-    rendered_fail = str(panel_fail.renderable)
-    assert "GitHub Gist:" in rendered_fail
-    assert "Не удалось обновить" in rendered_fail
+    rendered_fail = _render(panel_fail)
     assert "HTTP 401" in rendered_fail

@@ -182,9 +182,9 @@ def server_from_cache_entry(
 
 
 def default_cache_path() -> Path:
-    from .engines import project_root
+    from .engines import default_data_dir
 
-    return project_root() / DEFAULT_CACHE_NAME
+    return default_data_dir() / DEFAULT_CACHE_NAME
 
 
 def utcnow() -> _dt.datetime:

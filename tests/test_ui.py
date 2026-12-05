@@ -251,7 +251,9 @@ def test_prompt_probe_options_interactive_custom_and_off(monkeypatch) -> None:
             return next(select_answers)
 
     monkeypatch.setattr(inquirer, "select", lambda **_kwargs: _FakeSelect())
-    opts = prompt_probe_options_interactive(suggested_proxies=[("100.64.0.10:1080", "local-socks (100.64.0.10:1080) [user]")])
+    opts = prompt_probe_options_interactive(
+        suggested_proxies=[("100.64.0.10:1080", "local-socks (100.64.0.10:1080) [user]")]
+    )
     assert opts is not None
     assert opts.refresh_mode == "dead"
     assert opts.stage2_mode == Stage2Mode.TOKENLESS

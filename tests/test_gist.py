@@ -81,18 +81,16 @@ def test_sync_files_to_gist_success_and_prune_legacy(tmp_path: Path) -> None:
     ok_direct.write_text('[{"type":"vless"}]\n', encoding="utf-8")
     ok_chain.write_text("", encoding="utf-8")
 
-    fake_response_data = {
-        "id": "gist_abc_123",
-        "owner": {"login": "testuser"},
-        "files": {},
-    }
-    fake_body = json.dumps(fake_response_data).encode("utf-8")
+    def _make_resp(payload: dict[str, object]) -> MagicMock:
+        resp = MagicMock()
+        resp.read.return_value = json.dumps(payload).encode("utf-8")
+        resp.__enter__.return_value = resp
+        return resp
 
-    mock_resp = MagicMock()
-    mock_resp.read.return_value = fake_body
-    mock_resp.__enter__.return_value = mock_resp
+    get_resp = _make_resp({"id": "gist_abc_123", "files": {"README.md": {}, "proxy-ok.txt": {}}})
+    patch_resp = _make_resp({"id": "gist_abc_123", "owner": {"login": "testuser"}, "files": {}})
 
-    with patch("urllib.request.urlopen", return_value=mock_resp) as mock_urlopen:
+    with patch("urllib.request.urlopen", side_effect=[get_resp, patch_resp]) as mock_urlopen:
         res = sync_files_to_gist(
             [ok_direct, ok_chain],
             gist_id="gist_abc_123",
@@ -110,14 +108,30 @@ def test_sync_files_to_gist_success_and_prune_legacy(tmp_path: Path) -> None:
         )
         assert res.error_message == ""
 
-        req = mock_urlopen.call_args[0][0]
-        assert req.get_method() == "PATCH"
-        assert req.full_url == "https://api.github.com/gists/gist_abc_123"
-        sent_payload = json.loads(req.data.decode("utf-8"))
+        get_req = mock_urlopen.call_args_list[0][0][0]
+        assert get_req.get_method() == "GET"
+        patch_req = mock_urlopen.call_args_list[1][0][0]
+        assert patch_req.get_method() == "PATCH"
+        assert patch_req.full_url == "https://api.github.com/gists/gist_abc_123"
+        sent_payload = json.loads(patch_req.data.decode("utf-8"))
         assert sent_payload["files"]["proxy-ok-direct.txt"]["content"] == '[{"type":"vless"}]\n'
         assert sent_payload["files"]["proxy-ok-chain.txt"]["content"] == "[]\n"
         assert sent_payload["files"]["proxy-ok.txt"] is None
-        assert sent_payload["files"]["proxy-alive.txt"] is None
+        assert "proxy-alive.txt" not in sent_payload["files"]
+
+    get_empty_resp = _make_resp({"id": "gist_abc_123", "files": {"README.md": {}}})
+    patch_empty_resp = _make_resp({"id": "gist_abc_123", "owner": {"login": "testuser"}, "files": {}})
+    with patch("urllib.request.urlopen", side_effect=[get_empty_resp, patch_empty_resp]) as mock_urlopen2:
+        res2 = sync_files_to_gist(
+            [ok_direct],
+            gist_id="gist_abc_123",
+            token="gho_test_token",
+            remove_filenames=("proxy-ok.txt", "proxy-alive.txt"),
+        )
+        assert res2.success is True
+        patch_req2 = mock_urlopen2.call_args_list[1][0][0]
+        sent_payload2 = json.loads(patch_req2.data.decode("utf-8"))
+        assert list(sent_payload2["files"].keys()) == ["proxy-ok-direct.txt"]
 
 
 def test_sync_files_to_gist_missing_file(tmp_path: Path) -> None:

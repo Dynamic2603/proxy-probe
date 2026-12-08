@@ -12,6 +12,7 @@ from typing import Any
 from .models import EngineType, HostPort, OutboundEntry, first_dict
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+SUBSCRIPTION_USER_AGENT = "Throne/1.4.6"
 
 
 @dataclass(frozen=True, slots=True)

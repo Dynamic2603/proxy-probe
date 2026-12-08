@@ -341,3 +341,39 @@ def test_dedupe_and_gather_sources_preserve_and_merge_visibilities(monkeypatch) 
     by_ip = {s.server: s for s in dedupe_servers(gathered.servers)}
     assert by_ip["1.1.1.1"].visibilities == (Visibility.PRIVATE, Visibility.PUBLIC)
     assert by_ip["2.2.2.2"].visibilities == (Visibility.PUBLIC,)
+
+
+def test_fetch_subscription_uses_throne_ua_and_supports_file_scheme(tmp_path, monkeypatch) -> None:
+    from unittest.mock import MagicMock
+
+    from proxy_probe.orchestrator import fetch_subscription
+    from proxy_probe.parsers import SUBSCRIPTION_USER_AGENT
+
+    local_sub = tmp_path / "sub.txt"
+    local_sub.write_text("vless://u@1.1.1.1:443#Local", encoding="utf-8")
+    assert fetch_subscription(local_sub.as_uri()) == b"vless://u@1.1.1.1:443#Local"
+
+    seen_calls: list[dict[str, object]] = []
+
+    def fake_get(url: str, **kwargs: object) -> MagicMock:
+        seen_calls.append({"url": url, **kwargs})
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.content = b"vless://u@2.2.2.2:443#Remote"
+        return resp
+
+    monkeypatch.setattr("proxy_probe.orchestrator.cffi_requests.get", fake_get)
+    data = fetch_subscription("https://sub.example.com/list", timeout=15.0)
+    assert data == b"vless://u@2.2.2.2:443#Remote"
+    (call,) = seen_calls
+    assert call["impersonate"] == "chrome"
+    assert call["headers"] == {"User-Agent": SUBSCRIPTION_USER_AGENT, "Accept": "*/*"}
+
+    def fake_502(_url: str, **_kwargs: object) -> MagicMock:
+        resp = MagicMock()
+        resp.status_code = 502
+        resp.content = b""
+        return resp
+
+    monkeypatch.setattr("proxy_probe.orchestrator.cffi_requests.get", fake_502)
+    assert fetch_subscription("https://sub.example.com/list") is None

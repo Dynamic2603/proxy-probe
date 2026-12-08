@@ -448,3 +448,13 @@ def test_formatted_tag_with_score_badges() -> None:
     s.server = "203.23.178.223"
     s.ip_out = "203.23.178.223"
     assert s.formatted_tag == "[95⭐] 🇩🇪 DE, Frankfurt | Hetzner"
+
+    # Домен или другой IP, но страна входа и выхода совпадает (DE == DE) -> нет стрелки
+    s.server = "de-node.example.com"
+    s.ip_out = "203.23.178.223"
+    s.ingress_country_code = "DE"
+    assert s.formatted_tag == "[95⭐] 🇩🇪 DE, Frankfurt | Hetzner"
+
+    # Форматирование для группы alive (include_score=False) -> без бейджа скора
+    s.ingress_country_code = "RU"
+    assert s.format_tag(include_score=False) == "🇷🇺 RU ➔ 🇩🇪 DE, Frankfurt | Hetzner"

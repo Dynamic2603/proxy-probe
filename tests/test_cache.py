@@ -259,9 +259,17 @@ def test_calculate_score() -> None:
 
 def test_resolve_lifecycle() -> None:
     from proxy_probe.cache import resolve_lifecycle
-    from proxy_probe.models import RESULT_BLOCK, RESULT_DEAD, RESULT_OK, STATE_ACTIVE, STATE_DEAD, STATE_DEGRADED
+    from proxy_probe.models import (
+        RESULT_ALIVE,
+        RESULT_BLOCK,
+        RESULT_DEAD,
+        RESULT_OK,
+        STATE_ACTIVE,
+        STATE_DEAD,
+        STATE_DEGRADED,
+    )
 
-    # Первый успех
+    # Первый успех AO
     dec = resolve_lifecycle(ok_count=0, consecutive_fails=0, probe_result=RESULT_OK)
     assert dec.state == STATE_ACTIVE and dec.consecutive_fails == 0 and dec.ok_count == 1
 
@@ -273,9 +281,17 @@ def test_resolve_lifecycle() -> None:
     dec = resolve_lifecycle(ok_count=1, consecutive_fails=1, probe_result=RESULT_DEAD)
     assert dec.state == STATE_DEGRADED and dec.consecutive_fails == 2 and dec.ok_count == 1
 
-    # Геоблок (RESULT_BLOCK) -> терминальный сбой, СРАЗУ DEAD без Grace Period!
+    # Геоблок (RESULT_BLOCK) -> сбрасывает рейтинг AO (ok_count=0), но остаётся STATE_ACTIVE для пула A
     dec = resolve_lifecycle(ok_count=5, consecutive_fails=0, probe_result=RESULT_BLOCK)
-    assert dec.state == STATE_DEAD and dec.consecutive_fails == 3 and dec.ok_count == 0
+    assert dec.state == STATE_ACTIVE and dec.consecutive_fails == 0 and dec.ok_count == 0
+
+    # Чистый ALIVE без истории AO -> STATE_ACTIVE, ok_count=0
+    dec = resolve_lifecycle(ok_count=0, consecutive_fails=0, probe_result=RESULT_ALIVE)
+    assert dec.state == STATE_ACTIVE and dec.consecutive_fails == 0 and dec.ok_count == 0
+
+    # Переход AO -> ALIVE -> DEGRADED без роста ok_count
+    dec = resolve_lifecycle(ok_count=3, consecutive_fails=0, probe_result=RESULT_ALIVE)
+    assert dec.state == STATE_DEGRADED and dec.consecutive_fails == 1 and dec.ok_count == 3
 
     # Третий сбой подряд по сети -> исчерпание лимита, переходит в DEAD (3/3)
     dec = resolve_lifecycle(ok_count=1, consecutive_fails=2, probe_result=RESULT_DEAD)

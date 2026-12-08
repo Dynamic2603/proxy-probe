@@ -18,6 +18,7 @@ from .cache import server_from_cache_entry
 from .engines import project_root, validate_outbound_config
 from .models import (
     RESULT_ALIVE,
+    RESULT_BLOCK,
     RESULT_OK,
     STATE_ACTIVE,
     STATE_DEGRADED,
@@ -175,7 +176,7 @@ def extract_pool_servers(cache: ResultCache) -> list[Server]:
     for rec in cache.entries.values():
         res = str(rec.get("result") or "")
         state = str(rec.get("state") or "")
-        if state not in (STATE_ACTIVE, STATE_DEGRADED) and res not in (RESULT_OK, RESULT_ALIVE):
+        if state not in (STATE_ACTIVE, STATE_DEGRADED) and res not in (RESULT_OK, RESULT_ALIVE, RESULT_BLOCK):
             continue
         srv = server_from_cache_entry(rec, require_endpoint=True)
         if srv is None:

@@ -206,7 +206,7 @@ def test_extract_pool_servers_filters_lifecycle_and_security(tmp_path: Path) -> 
     }
 
     pool = extract_pool_servers(cache)
-    assert {s.server for s in pool} == {"198.51.100.1", "198.51.100.2", "198.51.100.3"}
+    assert {s.server for s in pool} == {"198.51.100.1", "198.51.100.2", "198.51.100.3", "198.51.100.4"}
     assert all(s.group_id == POOL_GROUP_ID for s in pool)
     assert all(s.source == "cache" for s in pool)
     assert all(s.result == "" for s in pool)

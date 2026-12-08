@@ -499,17 +499,16 @@ class Server:
 
         if self.web_status == WEB_STATUS_CAPTCHA:
             badge = f"{badge}[captcha]" if badge else "[captcha]"
-        if self.via_chain:
-            badge = f"{badge}[chain]" if badge else "[chain]"
         return badge
 
     @property
     def route_geo(self) -> str:
-        """Формирует географическую цепочку узла: '{in_flag} {in_code} ➔ {main_geo}' для реле."""
-        flag = country_code_to_emoji(self.country_code)
+        """Формирует географическую цепочку узла: '{in_flag} {in_code} ➔ {main_geo}' при различии стран."""
+        out_code = (self.country_code or "").strip().upper()
+        flag = country_code_to_emoji(out_code)
         loc_parts: list[str] = []
-        if self.country_code:
-            loc_parts.append(self.country_code.upper())
+        if out_code:
+            loc_parts.append(out_code)
         if self.city:
             loc_parts.append(self.city)
         loc_str = ", ".join(loc_parts)
@@ -519,8 +518,8 @@ class Server:
             main_geo = self.country
 
         in_code = (self.ingress_country_code or "").strip().upper()
-        # Показываем маршрут ➔ только если точка входа отличается от точки выхода
-        if in_code and (self.server != self.ip_out):
+        # Показываем маршрут ➔ только если страна входа отличается от страны выхода
+        if in_code and (self.server != self.ip_out) and in_code != out_code:
             in_flag = country_code_to_emoji(in_code)
             in_str = f"{in_flag} {in_code}".strip()
             return f"{in_str} ➔ {main_geo}" if main_geo else in_str
@@ -586,16 +585,8 @@ class Server:
         self._fingerprint = res
         return res
 
-    @property
-    def formatted_tag(self) -> str:
-        """Формирует полностью собственное каноническое имя узла (SSOT).
-
-        Никогда не парсит и не использует сырые имена из подписок.
-        Формат:
-        [{score}⭐] [{flag_in} {code_in} ➔ ]{flag} {code}, {city} | {clean_org} (sni: {sni}, fp: {fp})
-        Фоллбэк при неполном гео:
-        {flag} {code} | {clean_org} -> {country} -> {host}:{port}
-        """
+    def format_tag(self, *, include_score: bool = True) -> str:
+        """Формирует собственное каноническое имя узла (со скором для AO или без скора для ALIVE)."""
         main_geo = self.route_geo
         org_str = normalize_org_name(self.org)
 
@@ -617,11 +608,19 @@ class Server:
         if extra_parts:
             head = f"{head} ({', '.join(extra_parts)})"
 
-        badge = self.score_badge
-        if badge:
-            head = f"{badge} {head}"
+        if include_score:
+            badge = self.score_badge
+            if badge:
+                head = f"{badge} {head}"
+        elif self.web_status == WEB_STATUS_CAPTCHA:
+            head = f"[captcha] {head}"
 
         return head
+
+    @property
+    def formatted_tag(self) -> str:
+        """Формирует полностью собственное каноническое имя узла со скором (SSOT)."""
+        return self.format_tag(include_score=True)
 
     def _parse_config_parts(self) -> ConfigParts:
         """Парсит нормализованные компоненты конфигурации (SSOT)."""

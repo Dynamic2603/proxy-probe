@@ -238,26 +238,38 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--ttl-ok",
         type=int,
-        default=DEFAULT_TTLS[RESULT_OK],
-        help=f"TTL кэша AGY-OK (сек, default {DEFAULT_TTLS[RESULT_OK] // 3600}ч; 0 = вечно)",
+        default=None,
+        help=(
+            f"TTL кэша AGY-OK (сек, default {DEFAULT_TTLS[RESULT_OK] // 3600}ч "
+            "или PROXY_PROBE_TTL_OK; 0 = вечно)"
+        ),
     )
     ap.add_argument(
         "--ttl-alive",
         type=int,
-        default=DEFAULT_TTLS[RESULT_ALIVE],
-        help=f"TTL кэша ALIVE (сек, default {DEFAULT_TTLS[RESULT_ALIVE] // 3600}ч; 0 = вечно)",
+        default=None,
+        help=(
+            f"TTL кэша ALIVE (сек, default {DEFAULT_TTLS[RESULT_ALIVE] // 3600}ч "
+            "или PROXY_PROBE_TTL_ALIVE; 0 = вечно)"
+        ),
     )
     ap.add_argument(
         "--ttl-blocked",
         type=int,
-        default=DEFAULT_TTLS[RESULT_BLOCK],
-        help=f"TTL кэша AGY-BLOCK (сек, default {DEFAULT_TTLS[RESULT_BLOCK] // 3600}ч; 0 = вечно)",
+        default=None,
+        help=(
+            f"TTL кэша AGY-BLOCK (сек, default {DEFAULT_TTLS[RESULT_BLOCK] // 3600}ч "
+            "или PROXY_PROBE_TTL_BLOCKED; 0 = вечно)"
+        ),
     )
     ap.add_argument(
         "--ttl-dead",
         type=int,
-        default=DEFAULT_TTLS[RESULT_DEAD],
-        help=f"TTL кэша DEAD (сек, default {DEFAULT_TTLS[RESULT_DEAD] // 3600}ч; 0 = вечно)",
+        default=None,
+        help=(
+            f"TTL кэша DEAD (сек, default {DEFAULT_TTLS[RESULT_DEAD] // 3600}ч "
+            "или PROXY_PROBE_TTL_DEAD; 0 = вечно)"
+        ),
     )
     ap.add_argument(
         "--throne-dir",
@@ -556,12 +568,30 @@ def _resolve_log_level(args: argparse.Namespace) -> str | None:
     return getattr(args, "log_level", None) or os.environ.get("PROXY_PROBE_LOG_LEVEL")
 
 
+def _resolve_ttl_value(cli_val: int | None, env_var: str, default_val: int) -> int:
+    if cli_val is not None:
+        return max(0, int(cli_val))
+    raw_env = os.environ.get(env_var)
+    if raw_env is not None and raw_env.strip():
+        try:
+            return max(0, int(raw_env.strip()))
+        except ValueError as exc:
+            raise SystemExit(f"Некорректное значение {env_var}={raw_env!r}: ожидается целое число >= 0") from exc
+    return default_val
+
+
 def _build_ttl_map(args: argparse.Namespace) -> dict[str, int]:
     return {
-        RESULT_OK: args.ttl_ok,
-        RESULT_ALIVE: getattr(args, "ttl_alive", DEFAULT_TTLS[RESULT_ALIVE]),
-        RESULT_BLOCK: args.ttl_blocked,
-        RESULT_DEAD: args.ttl_dead,
+        RESULT_OK: _resolve_ttl_value(getattr(args, "ttl_ok", None), "PROXY_PROBE_TTL_OK", DEFAULT_TTLS[RESULT_OK]),
+        RESULT_ALIVE: _resolve_ttl_value(
+            getattr(args, "ttl_alive", None), "PROXY_PROBE_TTL_ALIVE", DEFAULT_TTLS[RESULT_ALIVE]
+        ),
+        RESULT_BLOCK: _resolve_ttl_value(
+            getattr(args, "ttl_blocked", None), "PROXY_PROBE_TTL_BLOCKED", DEFAULT_TTLS[RESULT_BLOCK]
+        ),
+        RESULT_DEAD: _resolve_ttl_value(
+            getattr(args, "ttl_dead", None), "PROXY_PROBE_TTL_DEAD", DEFAULT_TTLS[RESULT_DEAD]
+        ),
     }
 
 
@@ -1125,9 +1155,12 @@ def _run_liveness_stage(
         completed += 1
         pbar.update(1)
 
+    def _rep_group_key(server: Server) -> tuple[str, int, str]:
+        return (server.server, server.server_port, (server.sni or "").strip().lower())
+
     def _run_batch_wave(
         wave_servers: list[Server],
-        siblings_map: dict[tuple[str, int], list[Server]] | None = None,
+        siblings_map: dict[tuple[str, int, str], list[Server]] | None = None,
     ) -> list[Server]:
         nonlocal completed
         surviving_siblings: list[Server] = []
@@ -1147,7 +1180,7 @@ def _run_liveness_stage(
             for s, out in zip(srv_batch, outcomes, strict=True):
                 _apply_outcome(s, out)
                 if siblings_map is not None:
-                    ep = (s.server, s.server_port)
+                    ep = _rep_group_key(s)
                     if ep in siblings_map:
                         if out.result == RESULT_DEAD:
                             for sib in siblings_map[ep]:
@@ -1166,12 +1199,12 @@ def _run_liveness_stage(
 
     try:
         if use_rep_filter:
-            ep_to_servers: dict[tuple[str, int], list[Server]] = {}
+            ep_to_servers: dict[tuple[str, int, str], list[Server]] = {}
             for s in candidates:
-                ep_to_servers.setdefault((s.server, s.server_port), []).append(s)
+                ep_to_servers.setdefault(_rep_group_key(s), []).append(s)
 
             representatives: list[Server] = []
-            siblings_map: dict[tuple[str, int], list[Server]] = {}
+            siblings_map: dict[tuple[str, int, str], list[Server]] = {}
             for ep, srvs in ep_to_servers.items():
                 first_srv, *rest_srvs = srvs
                 representatives.append(first_srv)

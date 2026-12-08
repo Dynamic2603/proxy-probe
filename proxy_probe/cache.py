@@ -59,15 +59,24 @@ def resolve_lifecycle(
 ) -> LifecycleDecision:
     """Определяет решение жизненного цикла (state, consecutive_fails, ok_count).
 
-    OCP: Живые узлы (AGY-OK и ALIVE) переводятся в STATE_ACTIVE.
-    Терминальные сбои для Gemini (AGY-BLOCK) переводят узел в STATE_DEAD без Grace Period.
-    Транзиентные сетевые сбои (DEAD) сохраняют Grace Period (DEGRADED).
+    Рейтинг ok_count начисляется строго за AGY-OK (AO).
+    При переходе в AGY-BLOCK (AB) рейтинг AO сбрасывается (ok_count=0), но туннель остаётся
+    STATE_ACTIVE для пула ALIVE. При переходе AO -> ALIVE даётся Grace Period (DEGRADED)
+    без увеличения ok_count; чистый ALIVE с ok_count=0 остаётся STATE_ACTIVE со score=0.
     """
-    if probe_result in (RESULT_OK, RESULT_ALIVE):
+    if probe_result == RESULT_OK:
         return LifecycleDecision(state=STATE_ACTIVE, consecutive_fails=0, ok_count=ok_count + 1)
 
     if probe_result in TERMINAL_FAILURES:
-        return LifecycleDecision(state=STATE_DEAD, consecutive_fails=MAX_CONSECUTIVE_FAILS, ok_count=0)
+        return LifecycleDecision(state=STATE_ACTIVE, consecutive_fails=0, ok_count=0)
+
+    if probe_result == RESULT_ALIVE:
+        if ok_count <= 0:
+            return LifecycleDecision(state=STATE_ACTIVE, consecutive_fails=0, ok_count=0)
+        new_fails = consecutive_fails + 1
+        if new_fails < MAX_CONSECUTIVE_FAILS:
+            return LifecycleDecision(state=STATE_DEGRADED, consecutive_fails=new_fails, ok_count=ok_count)
+        return LifecycleDecision(state=STATE_ACTIVE, consecutive_fails=0, ok_count=0)
 
     new_fails = consecutive_fails + 1
     if ok_count >= 1 and new_fails < MAX_CONSECUTIVE_FAILS:
@@ -79,24 +88,26 @@ def resolve_lifecycle(
 def _normalize_entry(rec: dict[str, Any]) -> dict[str, Any]:
     """Обеспечивает нормализацию записей кэша results.json."""
     res = rec.get("result", "")
-    is_alive = res in (RESULT_OK, RESULT_ALIVE)
-    rec.setdefault("state", STATE_ACTIVE if is_alive else STATE_DEAD)
-    rec.setdefault("score", 70 if is_alive else 0)
+    is_ok = res == RESULT_OK
+    is_tunnel_alive = is_alive_exportable(res)
+    rec.setdefault("state", STATE_ACTIVE if is_tunnel_alive else STATE_DEAD)
+    rec.setdefault("score", 70 if is_ok else 0)
     rec.setdefault("consecutive_fails", 0)
-    rec.setdefault("ok_count", 1 if is_alive else 0)
+    rec.setdefault("ok_count", 1 if is_ok else 0)
     rec.setdefault("check_count", 1)
     rec.setdefault("first_seen", rec.get("checked", ""))
-    rec.setdefault("last_ok", rec.get("checked", "") if res == RESULT_OK else "")
-    rec.setdefault("was_agy_ok", res == RESULT_OK or bool(rec.get("last_ok")))
+    rec.setdefault("last_ok", rec.get("checked", "") if is_ok else "")
+    rec.setdefault("was_agy_ok", is_ok or bool(rec.get("last_ok")))
     rec.setdefault("via_chain", False)
     rec.setdefault("web_status", "")
     rec.setdefault("ingress_country_code", "")
     rec.setdefault("ingress_ip", "")
 
-    if res in TERMINAL_FAILURES and rec.get("state") == STATE_DEGRADED:
-        rec["state"] = STATE_DEAD
+    if res in TERMINAL_FAILURES:
+        rec["state"] = STATE_ACTIVE
         rec["score"] = 0
-        rec["consecutive_fails"] = MAX_CONSECUTIVE_FAILS
+        rec["ok_count"] = 0
+        rec["consecutive_fails"] = 0
 
     return rec
 
@@ -152,9 +163,10 @@ def server_from_cache_entry(
     if not eng:
         eng = EngineType.XRAY if raw_obj.get("protocol") else EngineType.SINGBOX
     res = str(entry.get("result", ""))
-    is_alive = res in (RESULT_OK, RESULT_ALIVE)
-    state = str(entry.get("state", STATE_ACTIVE if is_alive else STATE_DEGRADED))
-    was_agy_ok = bool(entry.get("was_agy_ok", res == RESULT_OK or bool(entry.get("last_ok"))))
+    is_ok = res == RESULT_OK
+    is_tunnel_alive = is_alive_exportable(res)
+    state = str(entry.get("state", STATE_ACTIVE if is_tunnel_alive else STATE_DEGRADED))
+    was_agy_ok = bool(entry.get("was_agy_ok", is_ok or bool(entry.get("last_ok"))))
     return Server(
         group_id=0,
         group_name="",
@@ -174,7 +186,7 @@ def server_from_cache_entry(
         ingress_ip=str(entry.get("ingress_ip", "")),
         via_chain=bool(entry.get("via_chain", False)),
         was_agy_ok=was_agy_ok,
-        score=int(entry.get("score", 70 if is_alive else 0)),
+        score=int(entry.get("score", 70 if is_ok else 0)),
         state=state,
         consecutive_fails=int(entry.get("consecutive_fails", 0)),
         note=str(entry.get("note") or ""),
@@ -289,8 +301,8 @@ class ResultCache:
         cur_raw = self.entries.get(server.cache_key) or {}
         cur = _normalize_entry(dict(cur_raw)) if cur_raw else {}
 
-        cur_is_alive = cur.get("result") in (RESULT_OK, RESULT_ALIVE)
-        cur_ok_count = int(cur.get("ok_count", 1 if cur_is_alive else 0))
+        cur_is_ok = cur.get("result") == RESULT_OK
+        cur_ok_count = int(cur.get("ok_count", 1 if cur_is_ok else 0))
         cur_check_count = int(cur.get("check_count", 0)) + 1
         cur_fails = int(cur.get("consecutive_fails", 0))
 
@@ -316,7 +328,7 @@ class ResultCache:
             else (False if server.result in TERMINAL_FAILURES else bool(cur.get("was_agy_ok", False)))
         )
 
-        if server.result in (RESULT_OK, RESULT_ALIVE):
+        if is_alive_exportable(server.result):
             effective_via_chain = server.via_chain
         elif new_state == STATE_DEGRADED:
             effective_via_chain = server.via_chain or bool(cur.get("via_chain", False))
@@ -359,7 +371,7 @@ class ResultCache:
 
     def enrich_from_server(self, server: Server) -> bool:
         rec = self.entries.get(server.cache_key)
-        if not rec or rec.get("result") not in (RESULT_OK, RESULT_ALIVE):
+        if not rec or not is_alive_exportable(str(rec.get("result", ""))):
             return False
         changed = False
         if server.import_obj and not rec.get("import_obj"):
@@ -378,10 +390,10 @@ class ResultCache:
         return changed
 
     def enrich_geo_from_ips(self, ip_map: dict[str, GeoLocation]) -> int:
-        """Обогащает записи кэша AGY-OK/ALIVE гео-метаданными из словаря {ip: GeoLocation}."""
+        """Обогащает записи кэша живых туннелей гео-метаданными из словаря {ip: GeoLocation}."""
         changed_count = 0
         for rec in self.entries.values():
-            if rec.get("result") not in (RESULT_OK, RESULT_ALIVE):
+            if not is_alive_exportable(str(rec.get("result", ""))):
                 continue
             ip = str(rec.get("ip_out") or "").strip()
             if not ip or ip not in ip_map:

@@ -108,13 +108,18 @@ def _collect_export_candidates(
     return candidates
 
 
-def _write_single_import_file(exported_servers: list[Server], path: Path) -> ExportCounts:
+def _write_single_import_file(
+    exported_servers: list[Server],
+    path: Path,
+    *,
+    include_score: bool = True,
+) -> ExportCounts:
     sb: list[dict[str, Any]] = []
     xr: list[dict[str, Any]] = []
 
     for s in exported_servers:
         prepared = copy.deepcopy(s.import_obj)
-        prepared["tag"] = s.formatted_tag
+        prepared["tag"] = s.format_tag(include_score=include_score)
         is_xray = bool(s.engine == EngineType.XRAY or (not s.engine and s.import_obj.get("protocol")))
         prepared.pop("detour", None)
         if (
@@ -161,7 +166,7 @@ def write_import_file(
     exported_servers.sort(key=lambda s: s.export_rank, reverse=True)
     if via_chain is not None:
         exported_servers = [s for s in exported_servers if s.via_chain == via_chain]
-    return _write_single_import_file(exported_servers, path)
+    return _write_single_import_file(exported_servers, path, include_score=not alive_only)
 
 
 def write_split_import_files(
@@ -182,17 +187,21 @@ def write_split_import_files(
         ok_direct=_write_single_import_file(
             [s for s in ok_deduped if not s.via_chain],
             out_dir / OK_DIRECT_FILENAME,
+            include_score=True,
         ),
         ok_chain=_write_single_import_file(
             [s for s in ok_deduped if s.via_chain],
             out_dir / OK_CHAIN_FILENAME,
+            include_score=True,
         ),
         alive_direct=_write_single_import_file(
             [s for s in alive_deduped if not s.via_chain],
             out_dir / ALIVE_DIRECT_FILENAME,
+            include_score=False,
         ),
         alive_chain=_write_single_import_file(
             [s for s in alive_deduped if s.via_chain],
             out_dir / ALIVE_CHAIN_FILENAME,
+            include_score=False,
         ),
     )

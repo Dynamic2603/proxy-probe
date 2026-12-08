@@ -499,14 +499,40 @@ def test_write_split_import_files_separates_direct_and_chain(tmp_path: Path) -> 
     assert res.alive_direct.total == 1
     assert res.alive_chain.total == 2
 
+    s_ok_direct.score = 75
+    s_ok_chain.score = 80
+    s_warp = Server(
+        -3, "WARP", "w1", "sing-box", "162.159.192.1", 2408,
+        {
+            "type": "wireguard",
+            "address": ["172.16.0.2/32"],
+            "private_key": "SYNTHETIC_WG_PRIV_KEY_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",  # pragma: allowlist secret
+            "peers": [{"address": "162.159.192.1", "port": 2408, "public_key": "pub="}],
+        },
+        "fresh", index=5, result=RESULT_OK, via_chain=False,
+    )
+    res = write_split_import_files(
+        None,
+        tmp_path,
+        fallback_servers=[s_ok_direct, s_ok_dup_chain, s_ok_chain, s_alive_chain, s_warp],
+    )
+    assert res.ok_direct.total == 2
+    assert res.ok_chain.total == 1
+    assert res.alive_direct.total == 2
+    assert res.alive_chain.total == 2
+
     ok_d_data = json.loads((tmp_path / OK_DIRECT_FILENAME).read_text("utf-8"))
     ok_c_data = json.loads((tmp_path / OK_CHAIN_FILENAME).read_text("utf-8"))
     al_d_data = json.loads((tmp_path / ALIVE_DIRECT_FILENAME).read_text("utf-8"))
     al_c_data = json.loads((tmp_path / ALIVE_CHAIN_FILENAME).read_text("utf-8"))
-    assert [x["server"] for x in ok_d_data] == ["1.1.1.1"]
+    assert ok_d_data[0]["server"] == "1.1.1.1"
+    assert ok_d_data[0]["tag"].startswith("[75] ")
     assert [x["server"] for x in ok_c_data] == ["2.2.2.2"]
-    assert [x["server"] for x in al_d_data] == ["1.1.1.1"]
+    assert ok_c_data[0]["tag"].startswith("[80] ")
+    assert "[chain]" not in ok_c_data[0]["tag"]
+    assert all(not str(x.get("tag", "")).startswith("[") for x in al_d_data)
     assert {x["server"] for x in al_c_data} == {"2.2.2.2", "3.3.3.3"}
+    assert all(not str(x.get("tag", "")).startswith("[") for x in al_c_data)
 
     # Проверка создания валидного [] при 0 узлах
     empty_dir = tmp_path / "empty"

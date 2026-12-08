@@ -464,7 +464,8 @@ def resolve_ingress_country(host: str, timeout: float = 3.0) -> IngressGeo:
             return res
 
     geo = fetch_geo_for_ip(ip, timeout=timeout)
-    code = (geo.country_code or "").strip().upper()
+    org_lower = (geo.org or "").strip().lower()
+    code = "" if "cloudflare" in org_lower else (geo.country_code or "").strip().upper()
     resolved = IngressGeo(country_code=code, ip=ip)
     with _INGRESS_GEO_LOCK:
         _INGRESS_GEO_CACHE[h] = resolved
@@ -971,7 +972,7 @@ def _probe_open_liveness_port(
     if _is_cancelled(stop_event):
         return ProbeOutcome(result=RESULT_DEAD, note="проверка отменена", via_chain=via_chain)
 
-    geo_res = fetch_geo(port, min(tm.geo, 3.5))
+    geo_res = fetch_geo(port, tm.geo)
     ingress_country_code = ""
     ingress_ip = ""
     server_host = extract_host_port(import_obj).host.strip()

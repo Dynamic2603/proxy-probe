@@ -216,4 +216,4 @@ def test_run_liveness_and_agy_probe_split() -> None:
         s.apply_outcome(agy_out)
         assert s.result == RESULT_OK
         assert s.via_chain is True
-        assert "[chain]" in s.formatted_tag
+        assert "[chain]" not in s.formatted_tag

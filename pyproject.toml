@@ -119,6 +119,7 @@ check_untyped_defs = true
 warn_redundant_casts = true
 warn_unused_ignores = true
 
-
+[tool.deptry.package_module_name_map]
+inquirerpy = "InquirerPy"
 
 

@@ -275,7 +275,7 @@ def test_execute_probe_pool_stage3_chain_rescues_dead(tmp_path: Path) -> None:
     assert summary.interrupted is False
     assert s_direct.result == RESULT_OK and s_direct.via_chain is False
     assert s_blocked.result == RESULT_OK and s_blocked.via_chain is True
-    assert "[chain]" in s_blocked.formatted_tag
+    assert "[chain]" not in s_blocked.formatted_tag
     assert s_broken_cfg.result == RESULT_DEAD
     assert not _is_chain_retry_candidate(s_broken_cfg)
 
@@ -1222,4 +1222,84 @@ def test_run_probe_pipeline_tui_without_throne_db_skips_early_agy_health(tmp_pat
     ])
     _run_probe_pipeline(args, interactive_loop=True)
     mock_health.assert_not_called()
+
+
+def test_execute_probe_pool_representative_filter_isolates_distinct_sni(tmp_path: Path) -> None:
+    s_dead_sni = Server(
+        1,
+        "g",
+        "dead-worker",
+        "sing-box",
+        "104.21.1.1",
+        443,
+        {"type": "vless", "server": "104.21.1.1", "server_port": 443, "tls": {"server_name": "dead.workers.dev"}},
+        "fresh",
+    )
+    s_alive_sni = Server(
+        1,
+        "g",
+        "alive-worker",
+        "sing-box",
+        "104.21.1.1",
+        443,
+        {"type": "vless", "server": "104.21.1.1", "server_port": 443, "tls": {"server_name": "alive.workers.dev"}},
+        "fresh",
+    )
+
+    def fake_live(
+        _bin: str, _xr: bool, objs: list[dict[str, Any]], _tm: Any, **_kw: Any
+    ) -> list[ProbeOutcome]:
+        out: list[ProbeOutcome] = []
+        for obj in objs:
+            sni = str((obj.get("tls") or {}).get("server_name") or "")
+            if sni == "dead.workers.dev":
+                out.append(ProbeOutcome(result=RESULT_DEAD, note="preflight: сброс"))
+            else:
+                out.append(ProbeOutcome(result=RESULT_OK, country_code="DE", ip_out="1.2.3.4", latency_ms=90))
+        return out
+
+    from proxy_probe.models import Stage2Mode
+
+    ctx = make_runtime_context(
+        use_tcp_prefilter=False,
+        use_rep_filter=True,
+        chain=False,
+        out_dir=tmp_path,
+        stage2_mode=Stage2Mode.TOKENLESS,
+    )
+    with patch("proxy_probe.cli._liveness_batch_worker", side_effect=fake_live):
+        summary = _execute_probe_pool(
+            to_probe=[s_dead_sni, s_alive_sni],
+            jobs=1,
+            timeouts={"start": 1.0, "probe": 1.0, "geo": 1.0},
+            ctx=ctx,
+            print_timeout="5s",
+        )
+
+    assert summary.interrupted is False
+    assert s_dead_sni.result == RESULT_DEAD
+    assert s_alive_sni.result == RESULT_OK
+
+
+def test_build_ttl_map_env_and_cli_precedence(monkeypatch: Any) -> None:
+    from proxy_probe.cli import _build_ttl_map
+    from proxy_probe.models import DEFAULT_TTLS, RESULT_BLOCK
+
+    monkeypatch.setenv("PROXY_PROBE_TTL_OK", "10800")
+    monkeypatch.setenv("PROXY_PROBE_TTL_ALIVE", "7200")
+    monkeypatch.setenv("PROXY_PROBE_TTL_BLOCKED", "3600")
+    monkeypatch.delenv("PROXY_PROBE_TTL_DEAD", raising=False)
+
+    args_env = build_arg_parser().parse_args([])
+    ttl_env = _build_ttl_map(args_env)
+    assert ttl_env[RESULT_OK] == 10800
+    assert ttl_env[RESULT_ALIVE] == 7200
+    assert ttl_env[RESULT_BLOCK] == 3600
+    assert ttl_env[RESULT_DEAD] == DEFAULT_TTLS[RESULT_DEAD]
+
+    args_cli = build_arg_parser().parse_args(["--ttl-ok", "1800", "--ttl-dead", "0"])
+    ttl_cli = _build_ttl_map(args_cli)
+    assert ttl_cli[RESULT_OK] == 1800
+    assert ttl_cli[RESULT_ALIVE] == 7200
+    assert ttl_cli[RESULT_DEAD] == 0
 

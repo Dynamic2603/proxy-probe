@@ -28,18 +28,25 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   бэклог --- [`TODO.md`](TODO.md).
 - Конвейер проверки (`cli.py`, `prober.py`, `chain.py`): `Stage 0` (L4 TCP
   предфильтр, UDP-протоколы `hysteria2`/`tuic`/`wireguard` проходят напрямую) ->
-  `Stage 1` (пакетные in-memory песочницы `run_liveness_batch` по
-  `gstatic.com/generate_204` + скачивание `>= 64 КБ` несжатого payload против
-  обрыва ТСПУ + гео и `geo_precheck` через `curl_cffi` Chrome uTLS) -> `Stage 2`
-  (`agy` с дедупликацией по `ip_out` и защитой `QuotaCircuitBreaker` либо
-  безтокенный `tokenless`) -> `Stage 3` (`ChainBridge` `urltest` для узлов,
-  сброшенных DPI на Stage 1, и опционально `--chain-tcp-dead`).
-- Идентичность и 4-файловый экспорт (`models.py`, `cache.py`, `reporter.py`):
-  кэш `data/results.json` индексируется по `Server.cache_key` (`config_identity`
-  с учётом `fp`), а экспорт дедуплицируется по `endpoint_identity`
-  (`Server.export_rank`) в 4 файла (`proxy-ok-direct.txt`, `proxy-ok-chain.txt`,
-  `proxy-alive-direct.txt`, `proxy-alive-chain.txt`; пустые списки записываются
-  как `[]\n`).
+  `Stage 1` (пакетные in-memory песочницы `run_liveness_batch` с фильтром
+  представителей `(server, server_port, sni)` по `gstatic.com/generate_204` +
+  скачивание `>= 64 КБ` несжатого payload против обрыва ТСПУ + гео по `tm.geo` и
+  `geo_precheck` через `curl_cffi` Chrome uTLS) -> `Stage 2` (`agy` с
+  дедупликацией по `ip_out` и защитой `QuotaCircuitBreaker` либо безтокенный
+  `tokenless`) -> `Stage 3` (`ChainBridge` `urltest` для узлов, сброшенных DPI
+  на Stage 1, и опционально `--chain-tcp-dead`).
+- Идентичность, жизненный цикл и 4-файловый экспорт (`models.py`, `cache.py`,
+  `reporter.py`, `sources.py`): кэш `data/results.json` индексируется по
+  `Server.cache_key` (`config_identity` с учётом `fp`), `ok_count`/`score`
+  начисляются строго за `AGY-OK` (при `AGY-BLOCK` рейтинг `AO` сбрасывается с
+  сохранением `STATE_ACTIVE` для `proxy-alive-*` и `--include-pool`, а
+  `AO -> ALIVE` и `DEAD` дают Grace Period `STATE_DEGRADED`); TTL задаётся через
+  CLI `--ttl-*` или `PROXY_PROBE_TTL_*` (`deploy/systemd/proxy-probe.service`
+  использует `10800` с для живых статусов). Экспорт дедуплицируется по
+  `endpoint_identity` (`Server.export_rank`) в 4 файла (`proxy-ok-direct.txt` /
+  `proxy-ok-chain.txt` со скором `[score]` и `proxy-alive-direct.txt` /
+  `proxy-alive-chain.txt` без `[score]` и без `[chain]`; пустые списки
+  записываются как `[]\n`).
 - Безопасность (`security.py`): небезопасные конфигурации (открытый трафик без
   TLS, `allowInsecure` без пиннинга, потоковые шифры Shadowsocks
   `STREAM_CIPHERS`) безусловно отсеиваются на входе, при загрузке кэша и перед

@@ -19,6 +19,7 @@ from .models import (
     RESULT_OK,
     EngineType,
     Server,
+    Visibility,
     is_alive_exportable,
     is_exportable,
 )
@@ -57,6 +58,12 @@ class SplitExportResult:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class ScopedSplitExportResult:
+    private: SplitExportResult
+    public: SplitExportResult
+
+
 def deduplicate_by_endpoint(
     servers: Iterable[Server],
     *,
@@ -82,10 +89,16 @@ def _collect_export_candidates(
     fallback_servers: list[Server] | None,
     *,
     alive_only: bool,
+    visibility: Visibility | None = None,
 ) -> list[Server]:
     candidates: list[Server] = []
+    fallback_vis_by_key: dict[str, tuple[Visibility, ...]] = {}
     if fallback_servers:
         for s in fallback_servers:
+            if s.source != "cache":
+                fallback_vis_by_key[s.cache_key] = s.visibilities
+            if visibility is not None and not s.has_visibility(visibility):
+                continue
             allowed = s.is_alive_exportable if alive_only else s.is_exportable
             if allowed and s.import_obj:
                 candidates.append(s)
@@ -104,6 +117,10 @@ def _collect_export_candidates(
                 continue
             cached_srv = server_from_cache_entry(entry)
             if cached_srv is not None:
+                if entry_key in fallback_vis_by_key:
+                    cached_srv.visibilities = fallback_vis_by_key[entry_key]
+                if visibility is not None and not cached_srv.has_visibility(visibility):
+                    continue
                 candidates.append(cached_srv)
     return candidates
 
@@ -173,13 +190,25 @@ def write_split_import_files(
     cache: ResultCache | None,
     out_dir: Path,
     fallback_servers: list[Server] | None = None,
+    *,
+    visibility: Visibility | None = None,
 ) -> SplitExportResult:
     """Экспортирует 4 раздельных файла подписок: прямые и цепочечные для AGY-OK и ALIVE."""
-    ok_candidates = _collect_export_candidates(cache, fallback_servers, alive_only=False)
+    ok_candidates = _collect_export_candidates(
+        cache,
+        fallback_servers,
+        alive_only=False,
+        visibility=visibility,
+    )
     ok_deduped = deduplicate_by_endpoint(ok_candidates, alive_only=False)
     ok_deduped.sort(key=lambda s: s.export_rank, reverse=True)
 
-    alive_candidates = _collect_export_candidates(cache, fallback_servers, alive_only=True)
+    alive_candidates = _collect_export_candidates(
+        cache,
+        fallback_servers,
+        alive_only=True,
+        visibility=visibility,
+    )
     alive_deduped = deduplicate_by_endpoint(alive_candidates, alive_only=True)
     alive_deduped.sort(key=lambda s: s.export_rank, reverse=True)
 
@@ -203,5 +232,27 @@ def write_split_import_files(
             [s for s in alive_deduped if s.via_chain],
             out_dir / ALIVE_CHAIN_FILENAME,
             include_score=False,
+        ),
+    )
+
+
+def write_scoped_split_import_files(
+    cache: ResultCache | None,
+    out_dir: Path,
+    fallback_servers: list[Server] | None = None,
+) -> ScopedSplitExportResult:
+    """Экспортирует два непересекающихся комплекта 4-файловых списков в private/ и public/."""
+    return ScopedSplitExportResult(
+        private=write_split_import_files(
+            cache,
+            out_dir / Visibility.PRIVATE.value,
+            fallback_servers=fallback_servers,
+            visibility=Visibility.PRIVATE,
+        ),
+        public=write_split_import_files(
+            cache,
+            out_dir / Visibility.PUBLIC.value,
+            fallback_servers=fallback_servers,
+            visibility=Visibility.PUBLIC,
         ),
     )

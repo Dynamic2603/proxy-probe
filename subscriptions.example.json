@@ -4,6 +4,7 @@
       "id": 1001,
       "name": "Example Public Sub",
       "url": "https://example.com/subscription.txt",
+      "visibility": "public",
       "enabled": false
     }
   ]

@@ -5,10 +5,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from .gist import GistSyncResult
-    from .reporter import ExportCounts, SplitExportResult
+    from .reporter import ExportCounts, ScopedSplitExportResult, SplitExportResult
 
 from rich.console import Console
 from rich.panel import Panel
@@ -468,10 +469,10 @@ def build_summary_panel(
     elapsed_s: float,
     cached_unique_hosts: dict[str, set[str]] | None = None,
     stats: SummaryStats | None = None,
-    gist_res: GistSyncResult | None = None,
+    gist_res: GistSyncResult | Sequence[GistSyncResult] | None = None,
     alive_path: Path | None = None,
     alive_counts: ExportCounts | None = None,
-    split_export: SplitExportResult | None = None,
+    split_export: SplitExportResult | ScopedSplitExportResult | None = None,
     out_dir: Path | None = None,
     log_path: Path | None = None,
 ) -> Panel:
@@ -603,18 +604,35 @@ def build_summary_panel(
             ALIVE_DIRECT_FILENAME,
             OK_CHAIN_FILENAME,
             OK_DIRECT_FILENAME,
+            Visibility,
         )
+        from .reporter import ScopedSplitExportResult
 
-        lines.append(
-            f"[bold cyan]Живые (direct / chain):[/] "
-            f"{out_dir / ALIVE_DIRECT_FILENAME} ({split_export.alive_direct.total}) | "
-            f"{out_dir / ALIVE_CHAIN_FILENAME} ({split_export.alive_chain.total})"
-        )
-        lines.append(
-            f"[bold green]Импорт в Throne (AGY-OK direct / chain):[/] "
-            f"{out_dir / OK_DIRECT_FILENAME} ({split_export.ok_direct.total}) | "
-            f"{out_dir / OK_CHAIN_FILENAME} ({split_export.ok_chain.total})"
-        )
+        if isinstance(split_export, ScopedSplitExportResult):
+            for vis in (Visibility.PRIVATE, Visibility.PUBLIC):
+                sub_dir = out_dir / vis.value
+                sub_res = split_export.private if vis == Visibility.PRIVATE else split_export.public
+                lines.append(
+                    f"[bold cyan]Живые \\[{vis.value}] (direct / chain):[/] "
+                    f"{sub_dir / ALIVE_DIRECT_FILENAME} ({sub_res.alive_direct.total}) | "
+                    f"{sub_dir / ALIVE_CHAIN_FILENAME} ({sub_res.alive_chain.total})"
+                )
+                lines.append(
+                    f"[bold green]Импорт \\[{vis.value}] (AGY-OK direct / chain):[/] "
+                    f"{sub_dir / OK_DIRECT_FILENAME} ({sub_res.ok_direct.total}) | "
+                    f"{sub_dir / OK_CHAIN_FILENAME} ({sub_res.ok_chain.total})"
+                )
+        else:
+            lines.append(
+                f"[bold cyan]Живые (direct / chain):[/] "
+                f"{out_dir / ALIVE_DIRECT_FILENAME} ({split_export.alive_direct.total}) | "
+                f"{out_dir / ALIVE_CHAIN_FILENAME} ({split_export.alive_chain.total})"
+            )
+            lines.append(
+                f"[bold green]Импорт в Throne (AGY-OK direct / chain):[/] "
+                f"{out_dir / OK_DIRECT_FILENAME} ({split_export.ok_direct.total}) | "
+                f"{out_dir / OK_CHAIN_FILENAME} ({split_export.ok_chain.total})"
+            )
     else:
         if alive_path is not None and alive_counts is not None:
             lines.append(
@@ -625,15 +643,20 @@ def build_summary_panel(
             f"[bold green]Импорт в Throne:[/] {import_path} (рабочих в кэше: {nb + nx} — sing-box: {nb}, xray: {nx})"
         )
     if gist_res:
-        if gist_res.success:
-            for fname, masked_url in gist_res.masked_urls().items():
+        from .gist import GistSyncResult
+
+        gist_items = [gist_res] if isinstance(gist_res, GistSyncResult) else list(gist_res)
+        for gr in gist_items:
+            scope_tag = f" \\[{gr.scope}]" if gr.scope else ""
+            if gr.success:
+                for fname, masked_url in gr.masked_urls().items():
+                    lines.append(
+                        f"[bold cyan]GitHub Gist{scope_tag} ({fname}):[/] {masked_url} [bold green](обновлён)[/]"
+                    )
+            else:
                 lines.append(
-                    f"[bold cyan]GitHub Gist ({fname}):[/] {masked_url} [bold green](обновлён)[/]"
+                    f"[bold cyan]GitHub Gist{scope_tag}:[/] [bold yellow]Не удалось обновить[/] ({gr.error_message})"
                 )
-        else:
-            lines.append(
-                f"[bold cyan]GitHub Gist:[/] [bold yellow]Не удалось обновить[/] ({gist_res.error_message})"
-            )
 
     return Panel("\n".join(lines), title="[bold]Итоги проверки proxy-probe[/bold]", border_style="cyan")
 
@@ -647,10 +670,10 @@ def print_summary_panel(
     elapsed_s: float,
     cached_unique_hosts: dict[str, set[str]] | None = None,
     stats: SummaryStats | None = None,
-    gist_res: GistSyncResult | None = None,
+    gist_res: GistSyncResult | Sequence[GistSyncResult] | None = None,
     alive_path: Path | None = None,
     alive_counts: ExportCounts | None = None,
-    split_export: SplitExportResult | None = None,
+    split_export: SplitExportResult | ScopedSplitExportResult | None = None,
     out_dir: Path | None = None,
     log_path: Path | None = None,
 ) -> None:

@@ -25,6 +25,7 @@ from .models import (
     EngineType,
     Server,
     ThroneGroup,
+    Visibility,
 )
 from .parsers import extract_host_port
 from .security import is_insecure_server
@@ -43,6 +44,7 @@ class SubscriptionSpec:
     id: int
     name: str
     url: str
+    visibility: Visibility
     enabled: bool = True
 
 
@@ -53,7 +55,7 @@ class SubscriptionsConfig:
     def active_groups(self) -> list[ThroneGroup]:
         """Возвращает включённые подписки в формате ThroneGroup."""
         return [
-            ThroneGroup(id=sub.id, name=sub.name, url=sub.url)
+            ThroneGroup(id=sub.id, name=sub.name, url=sub.url, visibility=sub.visibility)
             for sub in self.subscriptions
             if sub.enabled
         ]
@@ -135,9 +137,21 @@ def parse_subscriptions_config(raw_text: str) -> SubscriptionsConfig:
             # Единый контракт ValueError для ошибок схемы JSON-конфига
             raise ValueError(f"{label}: поле 'enabled' должно быть булевым")  # noqa: TRY004
 
+        raw_vis = item.get("visibility")
+        if not isinstance(raw_vis, str) or not raw_vis.strip():
+            raise ValueError(f"{label}: отсутствует обязательное поле 'visibility' ('private' или 'public')")
+        try:
+            visibility = Visibility(raw_vis.strip().lower())
+        except ValueError as exc:
+            raise ValueError(
+                f"{label}: недопустимое значение 'visibility'={raw_vis!r} (ожидается 'private' или 'public')"
+            ) from exc
+
         raw_name = str(item.get("name") or "").strip()
         name = raw_name or f"Sub {gid}"
-        specs.append(SubscriptionSpec(id=gid, name=name, url=raw_url, enabled=raw_enabled))
+        specs.append(
+            SubscriptionSpec(id=gid, name=name, url=raw_url, visibility=visibility, enabled=raw_enabled)
+        )
 
     return SubscriptionsConfig(subscriptions=tuple(specs))
 
@@ -153,7 +167,12 @@ def load_subscriptions_file(path: Path) -> SubscriptionsConfig:
     return parse_subscriptions_config(raw_text)
 
 
-def build_cli_url_groups(urls: Sequence[str], *, start_id: int = _CLI_SUB_ID_START) -> list[ThroneGroup]:
+def build_cli_url_groups(
+    urls: Sequence[str],
+    *,
+    start_id: int = _CLI_SUB_ID_START,
+    visibility: Visibility = Visibility.PRIVATE,
+) -> list[ThroneGroup]:
     """Преобразует переданные через CLI URL подписок в ThroneGroup без утечки токенов в имени."""
     groups: list[ThroneGroup] = []
     gid = start_id
@@ -165,7 +184,14 @@ def build_cli_url_groups(urls: Sequence[str], *, start_id: int = _CLI_SUB_ID_STA
         parsed = urllib.parse.urlsplit(url)
         label_host = parsed.hostname or Path(parsed.path).name or "local"
         seq_num = len(groups) + 1
-        groups.append(ThroneGroup(id=gid, name=f"CLI #{seq_num} ({label_host})", url=url))
+        groups.append(
+            ThroneGroup(
+                id=gid,
+                name=f"CLI #{seq_num} ({label_host})",
+                url=url,
+                visibility=visibility,
+            )
+        )
         gid += 1
     return groups
 
@@ -237,6 +263,7 @@ def load_warp_source_servers(path: Path) -> WarpLoadResult:
                     server_port=hp.port,
                     import_obj=item,
                     source="fresh",
+                    visibilities=(Visibility.PRIVATE,),
                 )
             )
     return WarpLoadResult(servers=servers, warnings=warnings)

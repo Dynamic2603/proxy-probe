@@ -17,6 +17,7 @@ from proxy_probe.models import (
     STATE_ACTIVE,
     STATE_DEAD,
     STATE_DEGRADED,
+    Visibility,
 )
 from proxy_probe.sources import (
     POOL_GROUP_ID,
@@ -33,10 +34,22 @@ from proxy_probe.sources import (
 def test_parse_subscriptions_config_valid_and_disabled() -> None:
     payload = {
         "subscriptions": [
-            {"id": 101, "name": "Alpha", "url": "https://example.com/sub1", "enabled": True},
-            {"name": "Beta", "url": "http://example.org/sub2"},
-            {"id": 102, "name": "Disabled", "url": "https://example.com/off", "enabled": False},
-            {"name": "LocalFile", "url": "file:///opt/proxy-probe/local.txt"},
+            {
+                "id": 101,
+                "name": "Alpha",
+                "url": "https://example.com/sub1",
+                "visibility": "private",
+                "enabled": True,
+            },
+            {"name": "Beta", "url": "http://example.org/sub2", "visibility": "public"},
+            {
+                "id": 102,
+                "name": "Disabled",
+                "url": "https://example.com/off",
+                "visibility": "public",
+                "enabled": False,
+            },
+            {"name": "LocalFile", "url": "file:///opt/proxy-probe/local.txt", "visibility": "private"},
         ]
     }
     cfg = parse_subscriptions_config(json.dumps(payload))
@@ -44,9 +57,9 @@ def test_parse_subscriptions_config_valid_and_disabled() -> None:
     active = cfg.active_groups()
     assert [g.name for g in active] == ["Alpha", "Beta", "LocalFile"]
     first_g, second_g, third_g = active
-    assert first_g.id == 101
-    assert second_g.id == 10001
-    assert third_g.id == 10002
+    assert first_g.id == 101 and first_g.visibility == Visibility.PRIVATE
+    assert second_g.id == 10001 and second_g.visibility == Visibility.PUBLIC
+    assert third_g.id == 10002 and third_g.visibility == Visibility.PRIVATE
 
 
 @pytest.mark.parametrize(
@@ -62,10 +75,18 @@ def test_parse_subscriptions_config_valid_and_disabled() -> None:
         ('{"subscriptions": [{"id": -1, "url": "https://example.com/a"}]}', "положительным целым"),
         ('{"subscriptions": [{"id": true, "url": "https://example.com/a"}]}', "положительным целым"),
         (
-            '{"subscriptions": [{"id": 5, "url": "https://a.test/1"}, {"id": 5, "url": "https://a.test/2"}]}',
+            (
+                '{"subscriptions": [{"id": 5, "url": "https://a.test/1", "visibility": "private"}, '
+                '{"id": 5, "url": "https://a.test/2", "visibility": "public"}]}'
+            ),
             "дублирующийся id=5",
         ),
         ('{"subscriptions": [{"url": "https://a.test/1", "enabled": "yes"}]}', "булевым"),
+        ('{"subscriptions": [{"name": "NoVis", "url": "https://a.test/1"}]}', "обязательное поле 'visibility'"),
+        (
+            '{"subscriptions": [{"name": "BadVis", "url": "https://a.test/1", "visibility": "internal"}]}',
+            "недопустимое значение 'visibility'",
+        ),
     ],
 )
 def test_parse_subscriptions_config_rejects_invalid(raw_text: str, err_pattern: str) -> None:
@@ -81,11 +102,15 @@ def test_load_subscriptions_file_bom_and_missing(tmp_path: Path) -> None:
 
     sub_file = tmp_path / "subs.json"
     sub_file.write_bytes(
-        b"\xef\xbb\xbf" + json.dumps({"subscriptions": [{"name": "TestSub", "url": "https://example.com/s"}]}).encode()
+        b"\xef\xbb\xbf"
+        + json.dumps(
+            {"subscriptions": [{"name": "TestSub", "url": "https://example.com/s", "visibility": "public"}]}
+        ).encode()
     )
     cfg = load_subscriptions_file(sub_file)
     (only_group,) = cfg.active_groups()
     assert only_group.name == "TestSub"
+    assert only_group.visibility == Visibility.PUBLIC
 
 
 def test_default_subs_path_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -105,9 +130,14 @@ def test_build_cli_url_groups_sanitizes_tokens() -> None:
     assert len(groups) == 2
     first_g, second_g = groups
     assert first_g.name == "CLI #1 (sub.example.net)"
+    assert first_g.visibility == Visibility.PRIVATE
     assert "top_secret_abc" not in first_g.name
     assert "top_secret_abc" in first_g.url
     assert second_g.name == "CLI #2 (extra.txt)"
+
+    public_groups = build_cli_url_groups(["https://public.example.com/list.txt"], visibility=Visibility.PUBLIC)
+    (only_pub,) = public_groups
+    assert only_pub.visibility == Visibility.PUBLIC
 
 
 def test_extract_pool_servers_filters_lifecycle_and_security(tmp_path: Path) -> None:
@@ -171,6 +201,7 @@ def test_extract_pool_servers_filters_lifecycle_and_security(tmp_path: Path) -> 
             "engine": "sing-box",
             "import_obj": alive_tls,
             "score": 70,
+            "visibilities": ["public"],
         },
         "dead_degraded": {
             "checked": "2026-12-01T10:00:00",
@@ -211,6 +242,9 @@ def test_extract_pool_servers_filters_lifecycle_and_security(tmp_path: Path) -> 
     assert all(s.source == "cache" for s in pool)
     assert all(s.result == "" for s in pool)
     assert all(s.from_cache is False for s in pool)
+    by_ip = {s.server: s for s in pool}
+    assert by_ip["198.51.100.1"].visibilities == (Visibility.PRIVATE,)
+    assert by_ip["198.51.100.3"].visibilities == (Visibility.PUBLIC,)
 
 
 def test_load_warp_source_servers_validation_and_warnings(tmp_path: Path) -> None:

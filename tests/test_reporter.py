@@ -540,3 +540,69 @@ def test_write_split_import_files_separates_direct_and_chain(tmp_path: Path) -> 
     assert res_empty.ok_total.total == 0
     assert (empty_dir / OK_CHAIN_FILENAME).read_text("utf-8").strip() == "[]"
 
+
+def test_write_scoped_split_import_files_isolates_private_and_public(tmp_path: Path) -> None:
+    from proxy_probe.models import Visibility
+    from proxy_probe.reporter import write_scoped_split_import_files
+
+    s_priv = Server(
+        1,
+        "Priv",
+        "priv",
+        "sing-box",
+        "10.0.0.1",
+        443,
+        {"type": "vless", "server": "10.0.0.1", "server_port": 443, "uuid": "u1", "tls": {"enabled": True}},
+        "fresh",
+        index=1,
+        result=RESULT_OK,
+        visibilities=(Visibility.PRIVATE,),
+    )
+    s_pub = Server(
+        2,
+        "Pub",
+        "pub",
+        "sing-box",
+        "10.0.0.2",
+        443,
+        {"type": "vless", "server": "10.0.0.2", "server_port": 443, "uuid": "u2", "tls": {"enabled": True}},
+        "fresh",
+        index=2,
+        result=RESULT_OK,
+        via_chain=True,
+        visibilities=(Visibility.PUBLIC,),
+    )
+    s_shared = Server(
+        3,
+        "Shared",
+        "shared",
+        "sing-box",
+        "10.0.0.3",
+        443,
+        {"type": "vless", "server": "10.0.0.3", "server_port": 443, "uuid": "u3", "tls": {"enabled": True}},
+        "fresh",
+        index=3,
+        result=RESULT_ALIVE,
+        visibilities=(Visibility.PRIVATE, Visibility.PUBLIC),
+    )
+
+    scoped = write_scoped_split_import_files(
+        None,
+        tmp_path,
+        fallback_servers=[s_priv, s_pub, s_shared],
+    )
+    assert scoped.private.ok_direct.total == 1
+    assert scoped.private.ok_chain.total == 0
+    assert scoped.private.alive_direct.total == 2
+    assert scoped.public.ok_direct.total == 0
+    assert scoped.public.ok_chain.total == 1
+    assert scoped.public.alive_direct.total == 1
+    assert scoped.public.alive_chain.total == 1
+
+    priv_ok = json.loads((tmp_path / "private" / OK_DIRECT_FILENAME).read_text("utf-8"))
+    pub_ok = json.loads((tmp_path / "public" / OK_CHAIN_FILENAME).read_text("utf-8"))
+    assert [x["server"] for x in priv_ok] == ["10.0.0.1"]
+    assert [x["server"] for x in pub_ok] == ["10.0.0.2"]
+    assert (tmp_path / "private" / OK_CHAIN_FILENAME).read_text("utf-8").strip() == "[]"
+    assert (tmp_path / "public" / OK_DIRECT_FILENAME).read_text("utf-8").strip() == "[]"
+

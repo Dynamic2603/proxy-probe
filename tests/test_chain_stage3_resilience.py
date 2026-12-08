@@ -15,6 +15,7 @@ from proxy_probe.models import (
     ProbeTimeouts,
     Server,
     Stage2Mode,
+    Visibility,
 )
 
 if TYPE_CHECKING:
@@ -166,3 +167,22 @@ def test_execute_probe_pool_marks_dpi_candidates_skipped_on_bridge_start_error(t
 
     assert dpi_drop.cache_key in summary.stage3_skipped_keys
     assert direct_ok.cache_key not in summary.stage3_skipped_keys
+
+
+def test_select_chain_proxies_prefers_public_over_private_with_fallback() -> None:
+    priv_fast = _make_vless_server("10.0.0.1", latency_ms=20)
+    priv_fast.score = 95
+    priv_fast.visibilities = (Visibility.PRIVATE,)
+
+    pub_slower = _make_vless_server("10.0.0.2", latency_ms=150)
+    pub_slower.score = 70
+    pub_slower.visibilities = (Visibility.PUBLIC,)
+
+    selected_one = select_chain_proxies([priv_fast, pub_slower], top_n=1)
+    assert [s.server for s in selected_one] == ["10.0.0.2"]
+
+    selected_two = select_chain_proxies([priv_fast, pub_slower], top_n=2)
+    assert [s.server for s in selected_two] == ["10.0.0.2", "10.0.0.1"]
+
+    selected_priv_fallback = select_chain_proxies([priv_fast], top_n=2)
+    assert [s.server for s in selected_priv_fallback] == ["10.0.0.1"]

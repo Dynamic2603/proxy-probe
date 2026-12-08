@@ -678,3 +678,73 @@ def test_run_liveness_batch_tokenless_mode() -> None:
     assert o5.result == RESULT_ALIVE and "SSL error" in o5.note
     assert len(precheck_calls) == 4
     mock_agy.assert_not_called()
+
+
+def test_run_liveness_batch_tokenless_excludes_cloudflare_workers_but_keeps_warp() -> None:
+    import sys
+    from typing import Any
+    from unittest.mock import patch
+
+    objs: list[dict[str, Any]] = [
+        {
+            "type": "vless",
+            "server": "104.21.1.1",
+            "server_port": 443,
+            "tls": {"enabled": True, "server_name": "demo.pages.dev"},
+        },
+        {
+            "type": "vless",
+            "server": "104.21.1.2",
+            "server_port": 443,
+            "tls": {"enabled": True, "server_name": "custom.example.org"},
+        },
+        {
+            "type": "wireguard",
+            "private_key": "k",  # pragma: allowlist secret
+            "address": ["172.16.0.2/32"],
+            "peers": [{"address": "162.159.192.1", "port": 2408, "public_key": "p"}],  # pragma: allowlist secret
+        },
+        {
+            "type": "vless",
+            "server": "5.5.5.5",
+            "server_port": 443,
+            "tls": {"enabled": True, "server_name": "vps.example.org"},
+        },
+    ]
+    ports_seq = [30101, 30102, 30103, 30104]
+    geos_by_port = {
+        30101: GeoLocation("", "104.28.1.1", "", "", ""),
+        30102: GeoLocation("🇳🇱 Netherlands", "104.28.1.2", "NL", "Amsterdam", "Cloudflare, Inc."),
+        30103: GeoLocation("🇩🇪 Germany", "104.28.1.3", "DE", "Frankfurt", "Cloudflare, Inc."),
+        30104: GeoLocation("🇩🇪 Germany", "5.5.5.5", "DE", "Frankfurt", "Hetzner Online GmbH"),
+    }
+    precheck_calls: list[int] = []
+
+    def fake_geo_precheck(port: int, _timeout: float = 8.0) -> GeoCheckResult:
+        precheck_calls.append(port)
+        return GeoCheckResult(blocked=False, reason="регион DEU", status=GeminiGeoStatus.ALLOWED, region="DEU")
+
+    with (
+        patch("proxy_probe.prober.alloc_port", side_effect=ports_seq),
+        patch("proxy_probe.prober.wait_port", return_value=True),
+        patch("proxy_probe.prober.preflight_check", return_value=True),
+        patch("proxy_probe.prober.payload_check", return_value=PayloadCheckResult(ok=True, bytes_read=65536)),
+        patch("proxy_probe.prober.fetch_geo", side_effect=lambda p, *_a: geos_by_port[p]),
+        patch("proxy_probe.prober.geo_precheck", side_effect=fake_geo_precheck),
+    ):
+        outcomes = prober.run_liveness_batch(
+            sys.executable,
+            False,
+            objs,
+            timeouts={"start": 0.2, "geo_precheck": 8.0},
+            use_geo_precheck=True,
+            stage2_mode=Stage2Mode.TOKENLESS,
+        )
+
+    assert len(outcomes) == 4
+    cf_pages, cf_custom, warp_wg, vps = outcomes
+    assert cf_pages.result == RESULT_ALIVE and "Cloudflare Workers/Pages" in cf_pages.note
+    assert cf_custom.result == RESULT_ALIVE and "Cloudflare Workers/Pages" in cf_custom.note
+    assert warp_wg.result == RESULT_OK and "DEU" in warp_wg.note
+    assert vps.result == RESULT_OK and "DEU" in vps.note
+    assert sorted(precheck_calls) == [30103, 30104]

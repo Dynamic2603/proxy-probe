@@ -203,6 +203,41 @@ def test_build_summary_panel_split_export(tmp_path: Path) -> None:
     assert "proxy-ok-chain.txt (1)" in rendered
 
 
+def test_build_summary_panel_scoped_split_export(tmp_path: Path) -> None:
+    from proxy_probe.reporter import ExportCounts, ScopedSplitExportResult, SplitExportResult
+
+    s = Server(1, "G1", "S1", "sing-box", "1.1.1.1", 443, {}, "fresh", result=RESULT_OK)
+    scoped = ScopedSplitExportResult(
+        private=SplitExportResult(
+            ok_direct=ExportCounts(1, 0),
+            ok_chain=ExportCounts(2, 0),
+            alive_direct=ExportCounts(3, 0),
+            alive_chain=ExportCounts(4, 0),
+        ),
+        public=SplitExportResult(
+            ok_direct=ExportCounts(5, 0),
+            ok_chain=ExportCounts(6, 0),
+            alive_direct=ExportCounts(7, 0),
+            alive_chain=ExportCounts(8, 0),
+        ),
+    )
+    panel = build_summary_panel(
+        servers=[s],
+        cached_counts={},
+        import_path=tmp_path / "private" / "proxy-ok-direct.txt",
+        nb=6,
+        nx=0,
+        elapsed_s=2.0,
+        split_export=scoped,
+        out_dir=tmp_path,
+    )
+    rendered = _render_panel(panel)
+    assert "[private]" in rendered
+    assert "[public]" in rendered
+    assert "proxy-ok-direct.txt (1)" in rendered
+    assert "proxy-ok-direct.txt (5)" in rendered
+
+
 def test_select_groups_interactive_respects_default_selected(monkeypatch) -> None:
     from InquirerPy import inquirer
 

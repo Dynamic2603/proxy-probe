@@ -28,8 +28,9 @@ from .engines import (
 )
 from .gist import (
     GistSyncResult,
+    GistTargets,
     mask_gist_id,
-    resolve_gist_id,
+    resolve_gist_targets,
     sync_files_to_gist,
 )
 from .logging import (
@@ -83,10 +84,12 @@ from .models import (
     TcpProbeResult,
     ThroneGroup,
     ThroneVersions,
+    Visibility,
     WebProbeResult,
     WebStatus,
     is_alive_exportable,
     is_exportable,
+    normalize_visibilities,
 )
 from .orchestrator import (
     FilteredServers,
@@ -124,9 +127,11 @@ from .prober import (
 )
 from .reporter import (
     ExportCounts,
+    ScopedSplitExportResult,
     SplitExportResult,
     deduplicate_by_endpoint,
     write_import_file,
+    write_scoped_split_import_files,
     write_split_import_files,
 )
 from .security import (
@@ -218,6 +223,7 @@ __all__ = [
     "GeoLocation",
     "GeoStat",
     "GistSyncResult",
+    "GistTargets",
     "GroupStat",
     "HostArch",
     "HostOS",
@@ -237,6 +243,7 @@ __all__ = [
     "ProbeTimeouts",
     "ProgressCheckpointTracker",
     "ResultCache",
+    "ScopedSplitExportResult",
     "SecurityInfo",
     "SecurityLevel",
     "Server",
@@ -248,6 +255,7 @@ __all__ = [
     "TcpProbeResult",
     "ThroneGroup",
     "ThroneVersions",
+    "Visibility",
     "WarpLoadResult",
     "WebProbeResult",
     "WebStatus",
@@ -300,6 +308,7 @@ __all__ = [
     "make_progress_bar",
     "mask_gist_id",
     "mask_url_secrets",
+    "normalize_visibilities",
     "parse_gemini_app_response",
     "parse_log_level",
     "parse_outbound_doc",
@@ -312,7 +321,7 @@ __all__ = [
     "probe_tcp_via_socks5",
     "read_groups",
     "read_profiles_for_group",
-    "resolve_gist_id",
+    "resolve_gist_targets",
     "run_agy_probe",
     "run_liveness_batch",
     "run_liveness_probe",
@@ -327,6 +336,7 @@ __all__ = [
     "validate_outbound_config",
     "wait_port",
     "write_import_file",
+    "write_scoped_split_import_files",
     "write_split_import_files",
     "xray_shorthand_to_v2ray",
 ]

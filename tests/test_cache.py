@@ -411,6 +411,7 @@ def test_cache_lazy_normalization_backward_compatibility(tmp_path: Path) -> None
     assert rec_ok["consecutive_fails"] == 0
     assert rec_ok["ok_count"] == 1
     assert rec_ok["first_seen"] == "2026-10-20T12:00:00"
+    assert rec_ok["visibilities"] == ["private"]
 
     rec_dead = cache.entries["2.2.2.2:443"]
     assert rec_dead["state"] == STATE_DEAD

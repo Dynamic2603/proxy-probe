@@ -320,3 +320,24 @@ def test_dedupe_servers_priority_fresh_db_cache() -> None:
     (only_fresh,) = res_fresh
     assert only_fresh.source == "fresh"
     assert only_fresh.name == "from-fresh"
+
+
+def test_dedupe_and_gather_sources_preserve_and_merge_visibilities(monkeypatch) -> None:
+    from proxy_probe.models import Visibility
+
+    monkeypatch.setattr("proxy_probe.orchestrator.read_profiles_for_group", lambda gid, gname="": [])
+    groups = [
+        ThroneGroup(id=1, name="Priv", url="http://priv.test/sub", visibility=Visibility.PRIVATE),
+        ThroneGroup(id=2, name="Pub", url="http://pub.test/sub", visibility=Visibility.PUBLIC),
+    ]
+    shared_link = "vless://00000000-0000-0000-0000-000000000000@1.1.1.1:443?security=tls&sni=example.com#Shared"
+    pub_only = "vless://00000000-0000-0000-0000-000000000001@2.2.2.2:443?security=tls&sni=example.com#PubOnly"
+    prefetched = {
+        "http://priv.test/sub": shared_link.encode("utf-8"),
+        "http://pub.test/sub": f"{shared_link}\n{pub_only}".encode(),
+    }
+
+    gathered = gather_sources(groups, selected={1, 2}, no_fetch=False, prefetched=prefetched)
+    by_ip = {s.server: s for s in dedupe_servers(gathered.servers)}
+    assert by_ip["1.1.1.1"].visibilities == (Visibility.PRIVATE, Visibility.PUBLIC)
+    assert by_ip["2.2.2.2"].visibilities == (Visibility.PUBLIC,)

@@ -7,7 +7,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 
-from .models import Server, ThroneGroup
+from .models import Server, ThroneGroup, normalize_visibilities
 from .parsers import USER_AGENT, extract_host_port, extract_tag, parse_subscription
 from .security import is_insecure_server
 from .throne import read_profiles_for_group
@@ -82,19 +82,25 @@ def dedupe_servers(items: list[Server]) -> list[Server]:
     """Дедуплицирует серверы по их канонической конфигурации (SSOT).
 
     Приоритет источников: fresh (онлайн/конфиг) > db (БД Throne) > cache (накопительный пул).
+    При совпадении конфигурации в разных категориях видимости объединяет их в visibilities.
     """
     seen: dict[str, Server] = {}
     for it in items:
         key = it.config_identity
         if key in seen:
             cur = seen[key]
+            merged_vis = normalize_visibilities((*cur.visibilities, *it.visibilities))
             cur_prio = _SOURCE_PRIORITY.get(cur.source, 0)
             new_prio = _SOURCE_PRIORITY.get(it.source, 0)
             if new_prio > cur_prio or (
                 new_prio == cur_prio and cur.name == cur.host_port and it.name != it.host_port
             ):
+                it.visibilities = merged_vis
                 seen[key] = it
+            else:
+                cur.visibilities = merged_vis
             continue
+        it.visibilities = normalize_visibilities(it.visibilities)
         seen[key] = it
     return list(seen.values())
 
@@ -141,9 +147,14 @@ def gather_sources(
 
         if extra_group_servers is not None and gid in extra_group_servers:
             db_items = list(extra_group_servers[gid])
+            if gid >= 0:
+                for srv in db_items:
+                    srv.visibilities = (g.visibility,)
         else:
             try:
                 db_items = read_profiles_for_group(gid, gname)
+                for srv in db_items:
+                    srv.visibilities = (g.visibility,)
             except (OSError, SystemExit):
                 db_items = []
 
@@ -172,6 +183,7 @@ def gather_sources(
                             server_port=hp.port,
                             import_obj=entry.outbound,
                             source="fresh",
+                            visibilities=(g.visibility,),
                         )
                     )
                 if not online_items and not db_items:

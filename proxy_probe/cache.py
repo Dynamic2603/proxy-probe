@@ -21,6 +21,7 @@ from .models import (
     GeoLocation,
     Server,
     is_alive_exportable,
+    normalize_visibilities,
 )
 from .parsers import extract_host_port
 from .security import is_insecure_server
@@ -102,6 +103,7 @@ def _normalize_entry(rec: dict[str, Any]) -> dict[str, Any]:
     rec.setdefault("web_status", "")
     rec.setdefault("ingress_country_code", "")
     rec.setdefault("ingress_ip", "")
+    rec["visibilities"] = [v.value for v in normalize_visibilities(rec.get("visibilities"))]
 
     if res in TERMINAL_FAILURES:
         rec["state"] = STATE_ACTIVE
@@ -190,6 +192,7 @@ def server_from_cache_entry(
         state=state,
         consecutive_fails=int(entry.get("consecutive_fails", 0)),
         note=str(entry.get("note") or ""),
+        visibilities=normalize_visibilities(entry.get("visibilities")),
     )
 
 
@@ -338,8 +341,10 @@ class ResultCache:
         server.state = new_state
         server.score = new_score
         server.consecutive_fails = new_fails
+        norm_vis = normalize_visibilities(server.visibilities)
         server.was_agy_ok = was_agy_ok
         server.via_chain = effective_via_chain
+        server.visibilities = norm_vis
 
         rec: dict[str, Any] = {
             "checked": now_s,
@@ -363,6 +368,7 @@ class ResultCache:
             "check_count": cur_check_count,
             "first_seen": first_seen,
             "last_ok": last_ok,
+            "visibilities": [v.value for v in norm_vis],
         }
         if is_alive_exportable(server.result, new_state) or new_state == STATE_DEGRADED:
             rec["engine"] = server.engine or cur.get("engine", "")
@@ -371,9 +377,16 @@ class ResultCache:
 
     def enrich_from_server(self, server: Server) -> bool:
         rec = self.entries.get(server.cache_key)
-        if not rec or not is_alive_exportable(str(rec.get("result", ""))):
+        if not rec:
             return False
         changed = False
+        if server.source != "cache":
+            new_vis = [v.value for v in normalize_visibilities(server.visibilities)]
+            if rec.get("visibilities") != new_vis:
+                rec["visibilities"] = new_vis
+                changed = True
+        if not is_alive_exportable(str(rec.get("result", ""))):
+            return changed
         if server.import_obj and not rec.get("import_obj"):
             rec["engine"] = server.engine
             rec["import_obj"] = server.import_obj

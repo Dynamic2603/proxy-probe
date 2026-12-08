@@ -41,6 +41,44 @@ class Stage2Mode(StrEnum):
     TOKENLESS = "tokenless"
 
 
+class Visibility(StrEnum):
+    PRIVATE = "private"
+    PUBLIC = "public"
+
+
+def normalize_visibilities(
+    raw: Any,
+    *,
+    default: Visibility = Visibility.PRIVATE,
+) -> tuple[Visibility, ...]:
+    """Нормализует набор уровней видимости в канонический кортеж (private, public)."""
+    if isinstance(raw, (Visibility, str)):
+        items: list[Any] = [raw]
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        items = list(raw)
+    else:
+        return (default,)
+
+    found: set[Visibility] = set()
+    for item in items:
+        if isinstance(item, Visibility):
+            found.add(item)
+        elif isinstance(item, str) and item.strip():
+            with contextlib_suppress_value_error(item):
+                found.add(Visibility(item.strip().lower()))
+
+    if not found:
+        return (default,)
+    ordered = tuple(v for v in (Visibility.PRIVATE, Visibility.PUBLIC) if v in found)
+    return ordered or (default,)
+
+
+def contextlib_suppress_value_error(_item: Any) -> Any:
+    import contextlib
+
+    return contextlib.suppress(ValueError)
+
+
 class GeminiGeoStatus(StrEnum):
     ALLOWED = "allowed"
     BLOCKED = "blocked"
@@ -303,6 +341,7 @@ class ThroneGroup:
     id: int
     name: str
     url: str = ""
+    visibility: Visibility = Visibility.PRIVATE
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -447,7 +486,12 @@ class Server:
     via_chain: bool = False
     was_agy_ok: bool = True
     from_cache: bool = False
+    visibilities: tuple[Visibility, ...] = (Visibility.PRIVATE,)
     _config_identity: str | None = dataclasses.field(default=None, repr=False, compare=False)
+
+    def has_visibility(self, vis: Visibility) -> bool:
+        """Возвращает True, если сервер принадлежит указанной категории видимости."""
+        return vis in self.visibilities
     _endpoint_identity: str | None = dataclasses.field(default=None, repr=False, compare=False)
     _cache_key: str | None = dataclasses.field(default=None, repr=False, compare=False)
     _sni: str | None = dataclasses.field(default=None, repr=False, compare=False)

@@ -14,32 +14,31 @@ from proxy_probe.gist import (
     GistSyncResult,
     get_github_token,
     mask_gist_id,
-    resolve_gist_id,
+    resolve_gist_targets,
     sync_files_to_gist,
 )
 from proxy_probe.models import RESULT_OK, Server
 from proxy_probe.ui import build_summary_panel
 
 
-def test_resolve_gist_id(monkeypatch) -> None:
-    # 1. CLI arg takes highest precedence
-    monkeypatch.setenv("PROXY_PROBE_GIST_ID", "env_id_1")
-    monkeypatch.setenv("GIST_ID", "env_id_2")
-    assert resolve_gist_id("cli_id") == "cli_id"
-    assert resolve_gist_id("  cli_id_trimmed  ") == "cli_id_trimmed"
+def test_resolve_gist_targets_precedence_and_isolation(monkeypatch) -> None:
+    monkeypatch.setenv("PROXY_PROBE_GIST_ID", "legacy_ignored")
+    monkeypatch.setenv("PROXY_PROBE_GIST_PRIVATE_ID", "priv_env")
+    monkeypatch.setenv("PROXY_PROBE_GIST_PUBLIC_ID", "pub_env")
 
-    # 2. PROXY_PROBE_GIST_ID takes precedence over GIST_ID
-    assert resolve_gist_id(None) == "env_id_1"
-    assert resolve_gist_id("") == "env_id_1"
+    targets_env = resolve_gist_targets()
+    assert targets_env.private_id == "priv_env"
+    assert targets_env.public_id == "pub_env"
 
-    # 3. Fallback to GIST_ID
-    monkeypatch.delenv("PROXY_PROBE_GIST_ID")
-    assert resolve_gist_id(None) == "env_id_2"
+    targets_cli = resolve_gist_targets("  priv_cli  ", "pub_cli")
+    assert targets_cli.private_id == "priv_cli"
+    assert targets_cli.public_id == "pub_cli"
 
-    # 4. Neither set
-    monkeypatch.delenv("GIST_ID")
-    assert resolve_gist_id(None) is None
-    assert resolve_gist_id("   ") is None
+    monkeypatch.delenv("PROXY_PROBE_GIST_PRIVATE_ID")
+    monkeypatch.delenv("PROXY_PROBE_GIST_PUBLIC_ID")
+    targets_empty = resolve_gist_targets()
+    assert targets_empty.private_id is None
+    assert targets_empty.public_id is None
 
 
 def test_mask_gist_id() -> None:
@@ -88,10 +87,12 @@ def test_sync_files_to_gist_success_and_prune_legacy(tmp_path: Path) -> None:
             gist_id="gist_abc_123",
             token="gho_test_token",
             remove_filenames=("proxy-ok.txt", "proxy-alive.txt"),
+            scope="private",
         )
 
         assert res.success is True
         assert res.gist_id == "gist_abc_123"
+        assert res.scope == "private"
         assert res.raw_urls["proxy-ok-direct.txt"] == (
             "https://gist.githubusercontent.com/testuser/gist_abc_123/raw/proxy-ok-direct.txt"
         )
@@ -182,6 +183,7 @@ def test_ui_summary_panel_renders_gist(tmp_path: Path) -> None:
             "proxy-ok-direct.txt": f"https://gist.githubusercontent.com/user/{secret_id}/raw/proxy-ok-direct.txt",
             "proxy-alive-direct.txt": f"https://gist.githubusercontent.com/user/{secret_id}/raw/proxy-alive-direct.txt",
         },
+        scope="private",
     )
     panel_ok = build_summary_panel(
         servers=[s],
@@ -190,9 +192,10 @@ def test_ui_summary_panel_renders_gist(tmp_path: Path) -> None:
         nb=1,
         nx=0,
         elapsed_s=1.0,
-        gist_res=success_res,
+        gist_res=[success_res],
     )
     rendered_ok = _render(panel_ok)
+    assert "GitHub Gist [private]" in rendered_ok
     assert "https://gist.githubusercontent.com/user/ae7c...e53f/raw/proxy-ok-direct.txt" in rendered_ok
     assert "https://gist.githubusercontent.com/user/ae7c...e53f/raw/proxy-alive-direct.txt" in rendered_ok
     assert secret_id not in rendered_ok

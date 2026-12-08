@@ -27,7 +27,7 @@ from .cache import ResultCache, default_cache_path
 from .chain import DEFAULT_CHAIN_TOP, ChainBridge, select_chain_proxies
 from .conf import LOCAL_CONF_GROUP_ID, default_conf_dir, load_conf_servers
 from .engines import alloc_port, default_data_dir, ensure_binaries
-from .gist import mask_gist_id, resolve_gist_id, sync_files_to_gist
+from .gist import GistSyncResult, mask_gist_id, resolve_gist_targets, sync_files_to_gist
 from .logging import (
     ProgressCheckpointTracker,
     configure_logging,
@@ -54,6 +54,7 @@ from .models import (
     Server,
     Stage2Mode,
     ThroneGroup,
+    Visibility,
 )
 from .orchestrator import (
     dedupe_servers,
@@ -75,7 +76,11 @@ from .prober import (
     run_agy_probe,
     run_liveness_batch,
 )
-from .reporter import SplitExportResult, write_split_import_files
+from .reporter import (
+    ExportCounts,
+    ScopedSplitExportResult,
+    write_scoped_split_import_files,
+)
 from .security import is_private_host
 from .sources import (
     POOL_GROUP_ID,
@@ -371,7 +376,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--sub-url",
         action="append",
         default=[],
-        help="дополнительный URL подписки (можно указывать многократно)",
+        help="дополнительный URL приватной подписки (visibility=private, можно указывать многократно)",
+    )
+    ap.add_argument(
+        "--sub-url-public",
+        action="append",
+        default=[],
+        help="дополнительный URL публичной подписки (visibility=public, можно указывать многократно)",
     )
     ap.add_argument(
         "--include-pool",
@@ -460,11 +471,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="максимальное число строк в итоговой таблице консоли (0 = без ограничений, по умолчанию 20)",
     )
     ap.add_argument(
-        "--gist",
-        dest="gist_id",
+        "--gist-private",
+        dest="gist_private",
         metavar="ID",
         default=None,
-        help="ID GitHub Secret Gist для автоматической публикации proxy-ok.txt (или переменная PROXY_PROBE_GIST_ID)",
+        help="ID GitHub Secret Gist для приватных списков (или переменная PROXY_PROBE_GIST_PRIVATE_ID)",
+    )
+    ap.add_argument(
+        "--gist-public",
+        dest="gist_public",
+        metavar="ID",
+        default=None,
+        help="ID GitHub Secret Gist для публичных списков (или переменная PROXY_PROBE_GIST_PUBLIC_ID)",
     )
     ap.add_argument("--no-pause", action="store_true", help="не ждать нажатия Enter перед выходом")
     ap.add_argument(
@@ -539,7 +557,8 @@ class RuntimeContext:
     chain_tcp_dead: bool = False
     table_mode: str = "ok"
     table_limit: int = 20
-    gist_id: str | None = None
+    gist_private_id: str | None = None
+    gist_public_id: str | None = None
     out_dir: Path = dataclasses.field(default_factory=Path.cwd)
     stage2_mode: Stage2Mode = Stage2Mode.AGY
     batch_size: int = LIVENESS_BATCH_SIZE
@@ -648,8 +667,8 @@ def _setup_environment(
                     "Квота agy исчерпана, проверка пойдёт в режиме Liveness/Geo"
                 )
 
-    import_path = out_dir / OK_DIRECT_FILENAME
-    alive_path = out_dir / ALIVE_DIRECT_FILENAME
+    import_path = out_dir / Visibility.PRIVATE.value / OK_DIRECT_FILENAME
+    alive_path = out_dir / Visibility.PRIVATE.value / ALIVE_DIRECT_FILENAME
 
     versions = detect_throne_versions(default_throne_dir())
     binaries = ensure_binaries(versions.singbox, versions.xray, force=False)
@@ -660,9 +679,18 @@ def _setup_environment(
         xray_bin=str(binaries.xray),
     ).info("Движки подготовлены")
 
-    gist_id = resolve_gist_id(getattr(args, "gist_id", None))
-    if gist_id:
-        logger.bind(gist_id=mask_gist_id(gist_id)).info("Синхронизация Gist включена")
+    gist_targets = resolve_gist_targets(
+        getattr(args, "gist_private", None),
+        getattr(args, "gist_public", None),
+    )
+    if gist_targets.private_id:
+        logger.bind(scope="private", gist_id=mask_gist_id(gist_targets.private_id)).info(
+            "Синхронизация private Gist включена"
+        )
+    if gist_targets.public_id:
+        logger.bind(scope="public", gist_id=mask_gist_id(gist_targets.public_id)).info(
+            "Синхронизация public Gist включена"
+        )
 
     warp_awg_arg = getattr(args, "warp_awg_file", None)
     warp_awg_file = Path(warp_awg_arg) if warp_awg_arg else (out_dir / WARP_OUTPUT_FILENAME)
@@ -697,7 +725,8 @@ def _setup_environment(
         chain_tcp_dead=bool(getattr(args, "chain_tcp_dead", False)),
         table_mode=str(getattr(args, "table", "ok")),
         table_limit=int(getattr(args, "table_limit", 20)),
-        gist_id=gist_id,
+        gist_private_id=gist_targets.private_id,
+        gist_public_id=gist_targets.public_id,
         out_dir=out_dir,
         stage2_mode=stage2_mode,
         batch_size=max(1, int(getattr(args, "batch_size", LIVENESS_BATCH_SIZE))),
@@ -1484,7 +1513,7 @@ def _execute_probe_pool(
     # Сначала сбрасываем живые прокси Stage 1 на диск, чтобы --auto-warp мог опираться на них
     if alive_direct:
         with contextlib.suppress(OSError):
-            write_split_import_files(ctx.cache, ctx.out_dir, fallback_servers=pool_for_export)
+            write_scoped_split_import_files(ctx.cache, ctx.out_dir, fallback_servers=pool_for_export)
 
     chain_enabled = bool(getattr(ctx, "chain", True))
     chain_tcp = bool(getattr(ctx, "chain_tcp_dead", False))
@@ -1576,7 +1605,7 @@ def _execute_probe_pool(
 
     if added_warp_exportable:
         with contextlib.suppress(OSError):
-            write_split_import_files(ctx.cache, ctx.out_dir, fallback_servers=pool_for_export)
+            write_scoped_split_import_files(ctx.cache, ctx.out_dir, fallback_servers=pool_for_export)
         if ctx.cache is not None and new_warp_to_cache:
             _sync_and_save_cache(
                 ctx,
@@ -1605,7 +1634,7 @@ def _execute_probe_pool(
         if interrupted:
             return PoolProbeSummary(completed=completed_count, interrupted=True)
         with contextlib.suppress(OSError):
-            write_split_import_files(ctx.cache, ctx.out_dir, fallback_servers=pool_for_export)
+            write_scoped_split_import_files(ctx.cache, ctx.out_dir, fallback_servers=pool_for_export)
         if ctx.cache is not None:
             _sync_and_save_cache(
                 ctx,
@@ -1818,46 +1847,67 @@ def _finalize_and_report(
         logger.warning(warn_msg)
 
     stats = compute_summary_stats(servers)
-    split_export: SplitExportResult = write_split_import_files(
+    scoped_export: ScopedSplitExportResult = write_scoped_split_import_files(
         ctx.cache,
         ctx.out_dir,
         fallback_servers=servers,
     )
-    ok_counts = split_export.ok_total
-    alive_counts = split_export.alive_total
+    ok_counts = ExportCounts(
+        singbox=scoped_export.private.ok_total.singbox + scoped_export.public.ok_total.singbox,
+        xray=scoped_export.private.ok_total.xray + scoped_export.public.ok_total.xray,
+    )
+    alive_counts = ExportCounts(
+        singbox=scoped_export.private.alive_total.singbox + scoped_export.public.alive_total.singbox,
+        xray=scoped_export.private.alive_total.xray + scoped_export.public.alive_total.xray,
+    )
 
-    gist_res = None
-    if ctx.gist_id:
+    gist_results: list[GistSyncResult] = []
+    legacy_prune = ("proxy-ok.txt", "proxy-alive.txt") if getattr(ctx, "gist_prune_legacy", False) else ()
+    for vis, target_id in (
+        (Visibility.PRIVATE, ctx.gist_private_id),
+        (Visibility.PUBLIC, ctx.gist_public_id),
+    ):
+        if not target_id:
+            continue
+        scope_dir = ctx.out_dir / vis.value
         export_files = [
-            ctx.out_dir / OK_DIRECT_FILENAME,
-            ctx.out_dir / OK_CHAIN_FILENAME,
-            ctx.out_dir / ALIVE_DIRECT_FILENAME,
-            ctx.out_dir / ALIVE_CHAIN_FILENAME,
+            scope_dir / OK_DIRECT_FILENAME,
+            scope_dir / OK_CHAIN_FILENAME,
+            scope_dir / ALIVE_DIRECT_FILENAME,
+            scope_dir / ALIVE_CHAIN_FILENAME,
         ]
-        legacy_prune = ("proxy-ok.txt", "proxy-alive.txt") if getattr(ctx, "gist_prune_legacy", False) else ()
-        gist_res = sync_files_to_gist(
+        gr = sync_files_to_gist(
             export_files,
-            ctx.gist_id,
+            target_id,
             remove_filenames=legacy_prune,
+            scope=vis.value,
         )
-        if gist_res.success:
+        gist_results.append(gr)
+        if gr.success:
             logger.bind(
-                gist_id=mask_gist_id(ctx.gist_id),
-                files=list(gist_res.masked_urls().values()),
+                scope=vis.value,
+                gist_id=mask_gist_id(target_id),
+                files=list(gr.masked_urls().values()),
             ).info("GitHub Gist обновлён")
         else:
-            logger.bind(gist_id=mask_gist_id(ctx.gist_id), error=gist_res.error_message).warning(
-                "Не удалось обновить GitHub Gist"
-            )
+            logger.bind(
+                scope=vis.value,
+                gist_id=mask_gist_id(target_id),
+                error=gr.error_message,
+            ).warning("Не удалось обновить GitHub Gist")
 
     logger.bind(
         total=stats.total,
         tested=stats.tested,
         counts=stats.counts,
-        ok_direct=split_export.ok_direct.total,
-        ok_chain=split_export.ok_chain.total,
-        alive_direct=split_export.alive_direct.total,
-        alive_chain=split_export.alive_chain.total,
+        private_ok_direct=scoped_export.private.ok_direct.total,
+        private_ok_chain=scoped_export.private.ok_chain.total,
+        private_alive_direct=scoped_export.private.alive_direct.total,
+        private_alive_chain=scoped_export.private.alive_chain.total,
+        public_ok_direct=scoped_export.public.ok_direct.total,
+        public_ok_chain=scoped_export.public.ok_chain.total,
+        public_alive_direct=scoped_export.public.alive_direct.total,
+        public_alive_chain=scoped_export.public.alive_chain.total,
         duration_s=round(dt, 1),
     ).info("Проверка пула завершена")
 
@@ -1871,10 +1921,10 @@ def _finalize_and_report(
         dt,
         cached_unique_hosts=cached_unique_hosts,
         stats=stats,
-        gist_res=gist_res,
+        gist_res=gist_results or None,
         alive_path=ctx.alive_path,
         alive_counts=alive_counts,
-        split_export=split_export,
+        split_export=scoped_export,
         out_dir=ctx.out_dir,
         log_path=ctx.log_path,
     )
@@ -2014,12 +2064,18 @@ def _run_probe_pipeline(args: argparse.Namespace, *, interactive_loop: bool = Fa
                 used_gids.add(sub_grp.id)
 
     cli_sub_urls = list(getattr(run_args, "sub_url", None) or ())
-    if cli_sub_urls:
+    cli_sub_public_urls = list(getattr(run_args, "sub_url_public", None) or ())
+    if cli_sub_urls or cli_sub_public_urls:
         try:
-            cli_groups = build_cli_url_groups(cli_sub_urls)
+            cli_groups = build_cli_url_groups(cli_sub_urls, visibility=Visibility.PRIVATE)
+            cli_public_groups = build_cli_url_groups(
+                cli_sub_public_urls,
+                start_id=20001 + len(cli_groups),
+                visibility=Visibility.PUBLIC,
+            )
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
-        for cli_grp in cli_groups:
+        for cli_grp in (*cli_groups, *cli_public_groups):
             if cli_grp.id not in used_gids:
                 groups.append(cli_grp)
                 used_gids.add(cli_grp.id)
@@ -2142,6 +2198,7 @@ def _has_direct_cli_mode(args: argparse.Namespace, raw_argv: list[str]) -> bool:
         or getattr(args, "refresh_blocked", False)
         or getattr(args, "subs_file", None) is not None
         or bool(getattr(args, "sub_url", None))
+        or bool(getattr(args, "sub_url_public", None))
         or getattr(args, "include_pool", False)
         or getattr(args, "auto_warp", False)
         or getattr(args, "stage2_mode", Stage2Mode.AGY.value) == Stage2Mode.TOKENLESS.value

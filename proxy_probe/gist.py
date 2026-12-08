@@ -21,6 +21,7 @@ class GistSyncResult:
     gist_id: str
     raw_urls: dict[str, str] = field(default_factory=dict)
     error_message: str = ""
+    scope: str = ""
 
     def masked_urls(self) -> dict[str, str]:
         """Возвращает словарь URL загруженных файлов с замаскированным ID гиста."""
@@ -30,15 +31,30 @@ class GistSyncResult:
         return {name: url.replace(self.gist_id, masked) for name, url in self.raw_urls.items()}
 
 
-def resolve_gist_id(cli_arg: str | None = None) -> str | None:
-    """Определяет ID гиста из переданного CLI-аргумента или переменных окружения."""
+@dataclass(frozen=True, slots=True)
+class GistTargets:
+    private_id: str | None = None
+    public_id: str | None = None
+
+
+def _resolve_single_target(cli_arg: str | None, env_var: str) -> str | None:
     if cli_arg and cli_arg.strip():
         return cli_arg.strip()
-    for var in ("PROXY_PROBE_GIST_ID", "GIST_ID"):
-        val = os.environ.get(var)
-        if val and val.strip():
-            return val.strip()
+    val = os.environ.get(env_var)
+    if val and val.strip():
+        return val.strip()
     return None
+
+
+def resolve_gist_targets(
+    private_cli: str | None = None,
+    public_cli: str | None = None,
+) -> GistTargets:
+    """Определяет независимые ID приватного и публичного GitHub Gist."""
+    return GistTargets(
+        private_id=_resolve_single_target(private_cli, "PROXY_PROBE_GIST_PRIVATE_ID"),
+        public_id=_resolve_single_target(public_cli, "PROXY_PROBE_GIST_PUBLIC_ID"),
+    )
 
 
 def mask_gist_id(gist_id: str | None) -> str:
@@ -92,6 +108,7 @@ def sync_files_to_gist(
     description: str | None = None,
     timeout: float = 15.0,
     remove_filenames: Sequence[str] = (),
+    scope: str = "",
 ) -> GistSyncResult:
     """Отправляет набор файлов подписок в Secret Gist единым PATCH-запросом."""
     clean_id = gist_id.strip()
@@ -101,6 +118,7 @@ def sync_files_to_gist(
             success=False,
             gist_id=clean_id,
             error_message="Список файлов для публикации пуст",
+            scope=scope,
         )
 
     auth_token = (token or get_github_token() or "").strip()
@@ -109,6 +127,7 @@ def sync_files_to_gist(
             success=False,
             gist_id=clean_id,
             error_message="GitHub токен не найден (задайте GITHUB_TOKEN в .env или окружении)",
+            scope=scope,
         )
 
     files_dict: dict[str, dict[str, str] | None] = {}
@@ -120,6 +139,7 @@ def sync_files_to_gist(
                 success=False,
                 gist_id=clean_id,
                 error_message=f"Файл не найден: {path}",
+                scope=scope,
             )
         try:
             content = path.read_text(encoding="utf-8")
@@ -128,6 +148,7 @@ def sync_files_to_gist(
                 success=False,
                 gist_id=clean_id,
                 error_message=f"Ошибка чтения файла {path.name}: {exc}",
+                scope=scope,
             )
         normalized = content if content.strip() else "[]\n"
         files_dict[path.name] = {"content": normalized}
@@ -152,6 +173,7 @@ def sync_files_to_gist(
                 success=False,
                 gist_id=clean_id,
                 error_message=f"HTTP {exc.code}: {safe_body}",
+                scope=scope,
             )
         except Exception as exc:
             err_text = str(exc).replace(clean_id, masked) if clean_id else str(exc)
@@ -159,6 +181,7 @@ def sync_files_to_gist(
                 success=False,
                 gist_id=clean_id,
                 error_message=err_text,
+                scope=scope,
             )
         for legacy_name in clean_legacy_names:
             if legacy_name in existing_names:
@@ -193,6 +216,7 @@ def sync_files_to_gist(
                 success=True,
                 gist_id=clean_id,
                 raw_urls=raw_urls,
+                scope=scope,
             )
     except urllib.error.HTTPError as exc:
         body = (exc.read() or b"").decode("utf-8", "replace")
@@ -201,6 +225,7 @@ def sync_files_to_gist(
             success=False,
             gist_id=clean_id,
             error_message=f"HTTP {exc.code}: {safe_body}",
+            scope=scope,
         )
     except Exception as exc:
         err_text = str(exc).replace(clean_id, masked) if clean_id else str(exc)
@@ -208,4 +233,5 @@ def sync_files_to_gist(
             success=False,
             gist_id=clean_id,
             error_message=err_text,
+            scope=scope,
         )

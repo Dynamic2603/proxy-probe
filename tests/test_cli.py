@@ -88,8 +88,9 @@ def test_execute_probe_pool_success_with_cached_counts(tmp_path: Path) -> None:
     assert summary.interrupted is False
     assert summary.completed == 1
     assert s1.result == RESULT_OK
-    assert (tmp_path / "proxy-alive-direct.txt").is_file()
-    assert (tmp_path / "proxy-ok-direct.txt").is_file()
+    assert (tmp_path / "private" / "proxy-alive-direct.txt").is_file()
+    assert (tmp_path / "private" / "proxy-ok-direct.txt").is_file()
+    assert (tmp_path / "public" / "proxy-ok-direct.txt").is_file()
 
 
 def test_execute_probe_pool_stage0_dead_filtered() -> None:
@@ -960,7 +961,18 @@ def test_run_probe_pipeline_autonomous_without_throne_db(tmp_path: Path, monkeyp
 
     subs_file = tmp_path / "subs.json"
     subs_file.write_text(
-        json.dumps({"subscriptions": [{"id": 1001, "name": "TestSub", "url": "https://example.com/sub"}]}),
+        json.dumps(
+            {
+                "subscriptions": [
+                    {
+                        "id": 1001,
+                        "name": "TestSub",
+                        "url": "https://example.com/sub",
+                        "visibility": "public",
+                    }
+                ]
+            }
+        ),
         encoding="utf-8",
     )
     conf_dir = tmp_path / "conf"
@@ -998,10 +1010,11 @@ def test_run_probe_pipeline_autonomous_without_throne_db(tmp_path: Path, monkeyp
     _run_probe_pipeline(args, interactive_loop=False)
 
     assert 1001 in captured_groups
-    assert (tmp_path / "proxy-ok-direct.txt").is_file()
-    assert (tmp_path / "proxy-ok-chain.txt").is_file()
-    assert (tmp_path / "proxy-alive-direct.txt").is_file()
-    assert (tmp_path / "proxy-alive-chain.txt").is_file()
+    for vis_sub in ("private", "public"):
+        assert (tmp_path / vis_sub / "proxy-ok-direct.txt").is_file()
+        assert (tmp_path / vis_sub / "proxy-ok-chain.txt").is_file()
+        assert (tmp_path / vis_sub / "proxy-alive-direct.txt").is_file()
+        assert (tmp_path / vis_sub / "proxy-alive-chain.txt").is_file()
     assert (tmp_path / "proxy-probe.jsonl").is_file()
     assert not (tmp_path / "report.md").exists()
 
@@ -1050,7 +1063,7 @@ def test_execute_probe_pool_runs_auto_warp_when_to_probe_empty(tmp_path: Path) -
     assert summary.completed == 1
     mock_warp.assert_called_once()
     assert warp_file.is_file()
-    assert (tmp_path / "proxy-ok-direct.txt").is_file()
+    assert (tmp_path / "private" / "proxy-ok-direct.txt").is_file()
 
 
 def test_execute_probe_pool_exports_and_checkpoints_before_auto_warp_and_stage3(tmp_path: Path) -> None:
@@ -1115,7 +1128,7 @@ def test_execute_probe_pool_exports_and_checkpoints_before_auto_warp_and_stage3(
         return out
 
     def fake_warp(**_kw: Any) -> list[Server]:
-        ok_txt = tmp_path / "proxy-ok-direct.txt"
+        ok_txt = tmp_path / "private" / "proxy-ok-direct.txt"
         observed_during_warp["ok_direct_exists"] = ok_txt.is_file()
         observed_during_warp["ok_direct_content"] = ok_txt.read_text(encoding="utf-8") if ok_txt.is_file() else ""
         observed_during_warp["cache_exists"] = cache_file.is_file()
@@ -1193,7 +1206,18 @@ def test_run_probe_pipeline_tui_without_throne_db_skips_early_agy_health(tmp_pat
 
     subs_file = tmp_path / "subs.json"
     subs_file.write_text(
-        json.dumps({"subscriptions": [{"id": 1001, "name": "TestSub", "url": "https://example.com/sub"}]}),
+        json.dumps(
+            {
+                "subscriptions": [
+                    {
+                        "id": 1001,
+                        "name": "TestSub",
+                        "url": "https://example.com/sub",
+                        "visibility": "public",
+                    }
+                ]
+            }
+        ),
         encoding="utf-8",
     )
     conf_dir = tmp_path / "conf"
@@ -1302,4 +1326,64 @@ def test_build_ttl_map_env_and_cli_precedence(monkeypatch: Any) -> None:
     assert ttl_cli[RESULT_OK] == 1800
     assert ttl_cli[RESULT_ALIVE] == 7200
     assert ttl_cli[RESULT_DEAD] == 0
+
+
+def test_cli_gist_private_public_and_sub_url_public(tmp_path: Path) -> None:
+    from proxy_probe.cli import _finalize_and_report, _has_direct_cli_mode
+    from proxy_probe.gist import GistSyncResult
+    from proxy_probe.models import Visibility
+
+    parser = build_arg_parser()
+    args = parser.parse_args([
+        "--sub-url",
+        "https://priv.example.com/s",
+        "--sub-url-public",
+        "https://pub.example.com/s",
+        "--gist-private",
+        "priv_gist_1",
+        "--gist-public",
+        "pub_gist_2",
+    ])
+    assert args.sub_url == ["https://priv.example.com/s"]
+    assert args.sub_url_public == ["https://pub.example.com/s"]
+    assert args.gist_private == "priv_gist_1"
+    assert args.gist_public == "pub_gist_2"
+    assert _has_direct_cli_mode(parser.parse_args(["--sub-url-public", "https://pub.example.com/s"]), []) is True
+
+    s_priv = Server(
+        1, "Priv", "p1", "sing-box", "10.0.0.1", 443,
+        {"type": "vless", "server": "10.0.0.1", "server_port": 443, "uuid": "u1", "tls": {"enabled": True}},
+        "fresh", index=1, result=RESULT_OK, visibilities=(Visibility.PRIVATE,),
+    )
+    s_pub = Server(
+        2, "Pub", "p2", "sing-box", "10.0.0.2", 443,
+        {"type": "vless", "server": "10.0.0.2", "server_port": 443, "uuid": "u2", "tls": {"enabled": True}},
+        "fresh", index=2, result=RESULT_OK, visibilities=(Visibility.PUBLIC,),
+    )
+    ctx = make_runtime_context(
+        out_dir=tmp_path,
+        gist_private_id="priv_gist_1",
+        gist_public_id="pub_gist_2",
+        table_mode="none",
+    )
+    calls: list[tuple[str, str, list[str]]] = []
+
+    def fake_sync(file_paths: Any, gist_id: str, **kw: Any) -> GistSyncResult:
+        calls.append((kw.get("scope", ""), gist_id, [Path(p).parent.name for p in file_paths]))
+        return GistSyncResult(success=True, gist_id=gist_id, scope=kw.get("scope", ""))
+
+    with patch("proxy_probe.cli.sync_files_to_gist", side_effect=fake_sync):
+        _finalize_and_report(
+            ctx=ctx,
+            servers=[s_priv, s_pub],
+            to_probe=[s_priv, s_pub],
+            warnings=[],
+            dt=1.0,
+            cached_counts={},
+        )
+
+    assert calls == [
+        ("private", "priv_gist_1", ["private", "private", "private", "private"]),
+        ("public", "pub_gist_2", ["public", "public", "public", "public"]),
+    ]
 

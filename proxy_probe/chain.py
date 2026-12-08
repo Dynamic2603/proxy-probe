@@ -25,6 +25,7 @@ from .models import (
     EngineType,
     Server,
     TcpProbeResult,
+    Visibility,
 )
 
 DEFAULT_CHAIN_TOP: int = 5
@@ -107,12 +108,13 @@ def select_chain_proxies(
     if not direct_alive:
         return []
 
-    def _rank_key(srv: Server) -> tuple[int, int, int, int, int]:
+    def _rank_key(srv: Server) -> tuple[int, int, int, int, int, int]:
+        public_prio = 1 if srv.has_visibility(Visibility.PUBLIC) else 0
         fresh_prio = 0 if getattr(srv, "from_cache", False) else 1
         ok_prio = 2 if srv.result == RESULT_OK else (1 if srv.result == RESULT_ALIVE else 0)
         state_prio = 1 if srv.state == STATE_ACTIVE else 0
         lat_prio = -(srv.latency_ms if srv.latency_ms > 0 else 999999)
-        return (fresh_prio, ok_prio, state_prio, srv.score, lat_prio)
+        return (public_prio, fresh_prio, ok_prio, state_prio, srv.score, lat_prio)
 
     sb_candidates = [s for s in direct_alive if s.engine == EngineType.SINGBOX]
     if sb_candidates:

@@ -13,9 +13,10 @@ payload transfer via `http://www.gstatic.com/generate_204` inside in-memory
 `sing-box` / `Xray` sandboxes (Stage 1); validates Gemini regional availability
 via `agy` or tokenless Chrome uTLS `--stage2-mode tokenless` (Stage 2); re-tests
 DPI/IP-blocked (`DEAD`) nodes through a `urltest` proxy chain bridge (Stage 3);
-exports split direct/chain lists (`proxy-ok-direct.txt`, `proxy-ok-chain.txt`,
-`proxy-alive-direct.txt`, `proxy-alive-chain.txt`), syncs to GitHub Secret Gist,
-and writes structured JSONL logs (`data/proxy-probe.jsonl`).
+exports split direct/chain lists into `data/private/` and `data/public/`
+(`proxy-ok-direct.txt`, `proxy-ok-chain.txt`, `proxy-alive-direct.txt`,
+`proxy-alive-chain.txt`), syncs each scope to its own GitHub Secret Gist, and
+writes structured JSONL logs (`data/proxy-probe.jsonl`).
 
 --------------------------------------------------------------------------------
 
@@ -66,11 +67,11 @@ uv run pxp --refresh-cache
 # Generate and probe Cloudflare WARP (AWG 3.1) configs -> warp-awg.txt (add --warp-agy for Gemini check)
 uv run pxp --gen-warp --warp-count 12 --warp-agy
 
-# Automatically publish all 4 split lists to a GitHub Secret Gist (pass --gist-prune-legacy once to drop old proxy-ok.txt / proxy-alive.txt)
-uv run pxp --gist <GIST_ID>
+# Publish split lists independently to private and public GitHub Secret Gists (pass --gist-prune-legacy once to drop old proxy-ok.txt / proxy-alive.txt)
+uv run pxp --gist-private <PRIVATE_GIST_ID> --gist-public <PUBLIC_GIST_ID>
 
 # Autonomous headless/Linux run without throne.db or agy (tokenless Gemini region check, pool re-probing, auto WARP refill; reference units in deploy/systemd/)
-uv run pxp --all-groups --stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --batch-size 16 --jobs 2 --out data --cache data/results.json --lock-file data/.pxp.lock --table none --no-pause --gist <GIST_ID>
+uv run pxp --all-groups --stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --batch-size 16 --jobs 2 --out data --cache data/results.json --lock-file data/.pxp.lock --table none --no-pause --gist-private <PRIVATE_GIST_ID> --gist-public <PUBLIC_GIST_ID>
 ```
 
 --------------------------------------------------------------------------------
@@ -84,10 +85,12 @@ copy .env.example .env
 ```
 Supported variables:
 
-- `PROXY_PROBE_GIST_ID`: GitHub Secret Gist ID for automatic remote subscription
-  delivery.
+- `PROXY_PROBE_GIST_PRIVATE_ID`: GitHub Secret Gist ID for private subscription
+  lists (`data/private/`).
+- `PROXY_PROBE_GIST_PUBLIC_ID`: GitHub Secret Gist ID for public subscription
+  lists (`data/public/`).
 - `GITHUB_TOKEN`: GitHub Personal Access Token (with `gist` scope; required when
-  `--gist` or `PROXY_PROBE_GIST_ID` is used).
+  `--gist-private`/`--gist-public` or `PROXY_PROBE_GIST_*_ID` is used).
 - `AGY_BIN`: Path to `agy.exe`.
 - `AGY_MODEL`: Specific Gemini model preference (e.g. `gemini-2.5-flash-lite`).
 - `THRONE_DIR`: Custom path to Throne data directory.
@@ -157,26 +160,33 @@ Supported variables:
      clean tags without `[score]` or redundant `[chain]` prefixes; ingress
      arrows (`➔`) are rendered only when the entry country differs from the exit
      country (suppressing HQ-only Anycast entries such as Cloudflare).
-   - **Strict 4-File Split Export, Lifecycle, and Mandatory Security
-     Filtering**: exports are split into `proxy-ok-direct.txt`,
+   - **Scoped (`private` / `public`) 4-File Split Export, Lifecycle, and
+     Mandatory Security Filtering**: exports are written separately into
+     `data/private/` and `data/public/` as `proxy-ok-direct.txt`,
      `proxy-ok-chain.txt` (`AGY-OK` only) and `proxy-alive-direct.txt`,
-     `proxy-alive-chain.txt` (`AGY-OK`, `ALIVE`, `AGY-BLOCK`). Empty lists write
-     valid `[]` JSON arrays so Gist subscriptions never break. Insecure
-     configurations (plaintext/raw traffic, `allowInsecure` TLS without pinning,
-     legacy Shadowsocks stream ciphers) are unconditionally filtered across
-     subscription ingestion, cache loading (`results.json`), and export. Network
-     failures (`DEAD`) and `AGY-OK -> ALIVE` transitions preserve `ok_count` in
-     `STATE_DEGRADED` for up to 3 runs before reset, whereas `AGY-BLOCK` resets
-     `ok_count`/`score` to `0` while keeping the live tunnel `STATE_ACTIVE` for
-     `proxy-alive-*` and `--include-pool`.
-   - **Accumulating Pool & Standalone Subscriptions (`--subs-file`, `--sub-url`,
-     `--include-pool`)**: `pxp` works without `throne.db` using
-     `subscriptions.json` (template: `subscriptions.example.json`) and/or
-     `--sub-url`. Passing `--include-pool` re-probes previously active nodes
+     `proxy-alive-chain.txt` (`AGY-OK`, `ALIVE`, `AGY-BLOCK`), with independent
+     endpoint deduplication per scope. Empty lists write valid `[]` JSON arrays
+     so Gist subscriptions never break. Insecure configurations (plaintext/raw
+     traffic, `allowInsecure` TLS without pinning, legacy Shadowsocks stream
+     ciphers) are unconditionally filtered across subscription ingestion, cache
+     loading (`results.json`), and export. Network failures (`DEAD`) and
+     `AGY-OK -> ALIVE` transitions preserve `ok_count` in `STATE_DEGRADED` for
+     up to 3 runs before reset, whereas `AGY-BLOCK` resets `ok_count`/`score` to
+     `0` while keeping the live tunnel `STATE_ACTIVE` for `proxy-alive-*` and
+     `--include-pool`.
+   - **Accumulating Pool & Scoped Subscriptions (`--subs-file`, `--sub-url`,
+     `--sub-url-public`, `--include-pool`)**: `pxp` works without `throne.db`
+     using `subscriptions.json` (template: `subscriptions.example.json`, where
+     each subscription must specify `"visibility": "private" | "public"`),
+     `--sub-url` (`private` by default), and `--sub-url-public` (`public`);
+     local `conf/` and `warp-awg.txt` are always `private`. `results.json`
+     tracks `visibilities` (defaulting legacy entries to `["private"]`). Passing
+     `--include-pool` re-probes previously active nodes
      (`STATE_ACTIVE`/`STATE_DEGRADED`, including live `AGY-BLOCK` tunnels) from
      `results.json` after TTL expiry even after upstream subscriptions drop
      them. Expired final `STATE_DEAD` entries are automatically pruned
-     (`prune_expired_dead()`) during normal cache saves.
+     (`prune_expired_dead()`) during normal cache saves. Subscriptions are
+     fetched over HTTP/HTTPS via `curl_cffi` (`User-Agent: Throne/1.4.6`).
    - **Local Network Outage Guard & Overlap Lock (`--lock-file`)**: if at least
      5 servers are probed in a run and 100% return `DEAD`, `consecutive_fails`
      penalties and expired-dead pruning are suppressed. `--lock-file` enforces
@@ -237,9 +247,10 @@ Supported variables:
      classified as `AGY-BLOCK` without invoking `agy`.
    - Under `--stage2-mode agy` (default), `ALLOWED`, `CAPTCHA`
      (`429`/`/sorry/`), and `INDETERMINATE` nodes proceed to `agy`; under
-     `--stage2-mode tokenless`, `ALLOWED` becomes `AGY-OK`, while `CAPTCHA`
-     (`[captcha]`) and TLS/indeterminate responses remain `ALIVE` in
-     `proxy-alive-*`.
+     `--stage2-mode tokenless`, `ALLOWED` becomes `AGY-OK`, while Cloudflare
+     Workers/Pages proxies (except WireGuard/WARP, due to rotating shared egress
+     IPs), `CAPTCHA` (`[captcha]`), and TLS/indeterminate responses remain
+     `ALIVE` in `proxy-alive-*`.
    - Control flags: `--no-geo-precheck`, `--geo-precheck-timeout` (default `8.0`
      s), `--stage2-mode {agy,tokenless}`, `--check-web`.
 
@@ -254,9 +265,14 @@ Supported variables:
      (`Stage 3a: Chain TCP`) to rescue VPS nodes blocked by TSPU at the
      IP/subnet level.
    - `ChainBridge` launches a single in-memory `sing-box` instance with a native
-     `urltest` group over the top-5 fastest freshly verified direct proxies
-     (`--chain-top 5`, or explicit selection via
-     `--chain-proxy <index|host:port|name>`).
+     `urltest` group over the top-5 fastest freshly verified direct
+     non-WireGuard proxies (`--chain-top 5`, prioritizing `public` hops over
+     `private` to preserve private quotas, or explicit selection via
+     `--chain-proxy <index|host:port|name>`). If the bridge fails to start or no
+     entry hop is available, `dpi_candidates` are protected from being cached as
+     `DEAD`.
+   - `VLESS` links with `security=reality` or `type=xhttp` are routed to `Xray`,
+     while `VLESS + TLS` stays on `sing-box`.
    - Stage 3a verifies `gstatic.com/generate_204` (`proxy-alive-chain.txt`, and
      `proxy-ok-chain.txt` directly in `tokenless` mode) using batch
      multi-inbound sandboxes and endpoint representative filtering through the
@@ -308,9 +324,9 @@ auto-updating local subscriptions (without setting up a local web server):
    - **Name**: `PROXY-OK-DIRECT` (or `PROXY-OK-CHAIN`)
    - **Type**: `Subscription`
    - **Subscription URL**:
-     `file:///C:/path/to/proxy-probe/data/proxy-ok-direct.txt` *(replace with
-     your system's absolute path; note the three slashes `file:///` before drive
-     letter on Windows)*.
+     `file:///C:/path/to/proxy-probe/data/private/proxy-ok-direct.txt` *(or
+     `data/public/proxy-ok-direct.txt`; replace with your system's absolute path
+     and keep three slashes `file:///` before the drive letter on Windows)*.
 3. Clicking **Update** prompts Throne to read the local file via Qt's file
    engine (`QNetworkReplyFileImpl`) and automatically synchronize profiles
    (pruning invalid nodes and adding working ones).
@@ -327,12 +343,14 @@ running web servers:
    *(GitHub CLI creates an unlisted Secret Gist with a 128-bit hash ID, e.g.
    `5b0e0062eb8e9654adad7bb1d81cc75f`).*
 
-2. **Configure auto-sync**: Set `PROXY_PROBE_GIST_ID=<GIST_ID>` in `.env` (or
-   pass `--gist <GIST_ID>`). Every `pxp` run will automatically push all four
-   split files (`proxy-ok-direct.txt`, `proxy-ok-chain.txt`,
-   `proxy-alive-direct.txt`, `proxy-alive-chain.txt`) in one `PATCH` request
-   (masking the secret Gist ID in terminal output; pass `--gist-prune-legacy`
-   once to delete old `proxy-ok.txt` and `proxy-alive.txt`).
+2. **Configure auto-sync**: Set `PROXY_PROBE_GIST_PRIVATE_ID=<PRIV_ID>` and/or
+   `PROXY_PROBE_GIST_PUBLIC_ID=<PUB_ID>` in `.env` (or pass `--gist-private` /
+   `--gist-public`). Every `pxp` run will automatically push all four split
+   files (`proxy-ok-direct.txt`, `proxy-ok-chain.txt`, `proxy-alive-direct.txt`,
+   `proxy-alive-chain.txt`) for each configured scope in a separate `PATCH`
+   request (masking secret Gist IDs in terminal output; pass
+   `--gist-prune-legacy` once to delete old `proxy-ok.txt` and
+   `proxy-alive.txt`).
 
 3. **In Throne on any device**:
    - **Gemini OK (Direct)**:

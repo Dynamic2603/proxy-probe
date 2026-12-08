@@ -10,7 +10,8 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
 - Интерактивный TUI-режим: `run.cmd` или `uv run pxp` (без аргументов).
 - Прямой CLI-прогон пула: `uv run pxp --group <id[,id...]> / --all-groups`
   (автономный headless-режим без `throne.db` и `agy`:
-  `--stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --lock-file data/.pxp.lock --table none --no-pause`).
+  `--stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --lock-file data/.pxp.lock --table none --no-pause`,
+  опционально `--sub-url-public`, `--gist-private`, `--gist-public`).
 - Генерация WARP (AWG 3.1):
   `uv run pxp --gen-warp [--warp-count N] [--warp-agy]`; очистка `DEAD` из кэша:
   `uv run pxp --clear-dead`.
@@ -35,18 +36,28 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   дедупликацией по `ip_out` и защитой `QuotaCircuitBreaker` либо безтокенный
   `tokenless`) -> `Stage 3` (`ChainBridge` `urltest` для узлов, сброшенных DPI
   на Stage 1, и опционально `--chain-tcp-dead`).
-- Идентичность, жизненный цикл и 4-файловый экспорт (`models.py`, `cache.py`,
-  `reporter.py`, `sources.py`): кэш `data/results.json` индексируется по
-  `Server.cache_key` (`config_identity` с учётом `fp`), `ok_count`/`score`
-  начисляются строго за `AGY-OK` (при `AGY-BLOCK` рейтинг `AO` сбрасывается с
-  сохранением `STATE_ACTIVE` для `proxy-alive-*` и `--include-pool`, а
-  `AO -> ALIVE` и `DEAD` дают Grace Period `STATE_DEGRADED`); TTL задаётся через
-  CLI `--ttl-*` или `PROXY_PROBE_TTL_*` (`deploy/systemd/proxy-probe.service`
-  использует `10800` с для живых статусов). Экспорт дедуплицируется по
-  `endpoint_identity` (`Server.export_rank`) в 4 файла (`proxy-ok-direct.txt` /
-  `proxy-ok-chain.txt` со скором `[score]` и `proxy-alive-direct.txt` /
-  `proxy-alive-chain.txt` без `[score]` и без `[chain]`; пустые списки
-  записываются как `[]\n`).
+- Парсинг и оркестрация (`parsers.py`, `orchestrator.py`): онлайн-подписки
+  загружаются через `curl_cffi` (`impersonate="chrome"`,
+  `User-Agent: Throne/1.4.6`, для `file://` сохраняется `urllib`); `vless://` с
+  `type=xhttp` или `security=reality` направляются в `EngineType.XRAY`, а
+  `vless + tls` остаётся на `sing-box` для совместимости с `urltest` в
+  `ChainBridge`. В режиме `tokenless` узлы Cloudflare Workers/Pages (кроме
+  `wireguard`) не повышаются до `AGY-OK` и удерживаются в `ALIVE`; при
+  сбое/пропуске старта моста Stage 3 кэш `results.json` защищается от записи
+  `DEAD` для `dpi_candidates`.
+- Идентичность, жизненный цикл и раздельный экспорт (`models.py`, `cache.py`,
+  `reporter.py`, `sources.py`): `subscriptions.json` требует обязательного поля
+  `"visibility": "private" | "public"` (`conf/`, `warp-awg.txt` и `--sub-url`
+  всегда `private`, `--sub-url-public` --- `public`), в `results.json` хранится
+  `visibilities` (по умолчанию `["private"]`). Экспорт выполняется независимой
+  дедупликацией по `endpoint_identity` (`Server.export_rank`) в два подкаталога
+  `data/private/` и `data/public/` (по 4 файла в каждом: `proxy-ok-direct.txt`,
+  `proxy-ok-chain.txt`, `proxy-alive-direct.txt`, `proxy-alive-chain.txt`;
+  пустые списки пишутся как `[]\n`), с независимой синхронизацией в
+  `PROXY_PROBE_GIST_PRIVATE_ID` / `PROXY_PROBE_GIST_PUBLIC_ID`.
+  `ok_count`/`score` начисляются строго за `AGY-OK`; TTL задаётся через
+  `--ttl-*` или `PROXY_PROBE_TTL_*` (`deploy/systemd/proxy-probe.service`
+  использует `10800` с для живых статусов).
 - Безопасность (`security.py`): небезопасные конфигурации (открытый трафик без
   TLS, `allowInsecure` без пиннинга, потоковые шифры Shadowsocks
   `STREAM_CIPHERS`) безусловно отсеиваются на входе, при загрузке кэша и перед
@@ -58,8 +69,10 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   `SagerNet/sing-box` не поддерживает секцию `amnezia_wg`; маркер
   `"singbox_fork": "throneproj"` в `bin/current.json` защищает кастомный
   бинарник `bin/sing-box` от перезаписи при `force=False`. Профили `wireguard` в
-  `sing-box 1.13+` размещаются в `endpoints[]` (с `allowed_ips`) и изолируются
-  по одному процессу на профиль.
+  `sing-box 1.13+` размещаются в `endpoints[]` (с `allowed_ips`), исключаются из
+  автовыбора моста `ChainBridge` и изолируются по одному процессу на профиль (в
+  `ChainBridge` при автовыборе приоритет отдаётся прямым `public`-хопам с
+  фоллбэком на `private`).
 - **Ограничение ТСПУ для WARP (`warp.py`):** в `pick_warp_endpoints` отбирается
   не более 1 порта на уникальный IP за прогон, чтобы не сбрасывать
   40--600-секундные таймеры блокировки ТСПУ на паре `(src_ip, dst_ip)`.

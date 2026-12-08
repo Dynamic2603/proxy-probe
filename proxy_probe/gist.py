@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
-import subprocess
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -54,25 +52,11 @@ def mask_gist_id(gist_id: str | None) -> str:
 
 
 def get_github_token() -> str | None:
-    """Извлекает GitHub токен из ENV или через утилиту gh (gh auth token)."""
+    """Извлекает GitHub токен из переменных окружения GITHUB_TOKEN / GH_TOKEN."""
     for var in ("GITHUB_TOKEN", "GH_TOKEN"):
         tok = os.environ.get(var)
         if tok and tok.strip():
             return tok.strip()
-
-    if gh_bin := shutil.which("gh"):
-        try:
-            res = subprocess.run(
-                [gh_bin, "auth", "token"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                return res.stdout.strip()
-        except Exception:
-            pass
     return None
 
 
@@ -124,7 +108,7 @@ def sync_files_to_gist(
         return GistSyncResult(
             success=False,
             gist_id=clean_id,
-            error_message="GitHub токен не найден (задайте GITHUB_TOKEN или авторизуйтесь через 'gh auth login')",
+            error_message="GitHub токен не найден (задайте GITHUB_TOKEN в .env или окружении)",
         )
 
     files_dict: dict[str, dict[str, str] | None] = {}

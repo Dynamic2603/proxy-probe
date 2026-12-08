@@ -82,7 +82,7 @@ ignore = [
     "FBT003",  # boolean-positional-value-in-call: устоявшиеся вызовы с булевыми флагами внутри пакета
     # Специфика сетевого и процессного профиля proxy-probe
     "S310",    # suspicious-url-open-usage: штатное чтение подписок, гео-API и Gist через urllib
-    "S603",    # subprocess-without-shell-equals-true: штатный запуск бинарников sing-box/xray/agy/gh
+    "S603",    # subprocess-without-shell-equals-true: штатный запуск бинарников sing-box/xray/agy
     "S311",    # suspicious-non-cryptographic-random-usage: некриптографическая рандомизация заголовков/портов WARP
     "ANN401",  # any-type: произвольные JSON-словари конфигов Xray/sing-box
     "BLE001",  # blind-except: изоляция сбоев на границах сетевых и фоновых воркеров

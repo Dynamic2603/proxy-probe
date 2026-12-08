@@ -455,6 +455,7 @@ def test_formatted_tag_with_score_badges() -> None:
     s.ingress_country_code = "DE"
     assert s.formatted_tag == "[95⭐] 🇩🇪 DE, Frankfurt | Hetzner"
 
-    # Форматирование для группы alive (include_score=False) -> без бейджа скора
+    # Форматирование для группы alive (include_score=False) -> без бейджа скора и без [captcha]
     s.ingress_country_code = "RU"
+    s.web_status = "captcha"
     assert s.format_tag(include_score=False) == "🇷🇺 RU ➔ 🇩🇪 DE, Frankfurt | Hetzner"

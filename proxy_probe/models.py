@@ -612,8 +612,6 @@ class Server:
             badge = self.score_badge
             if badge:
                 head = f"{badge} {head}"
-        elif self.web_status == WEB_STATUS_CAPTCHA:
-            head = f"[captcha] {head}"
 
         return head
 

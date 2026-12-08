@@ -88,8 +88,8 @@ copy .env.example .env
 
 - `PROXY_PROBE_GIST_ID`: ID секретного гиста GitHub для автоматической удалённой
   доставки подписки.
-- `GITHUB_TOKEN`: Personal Access Token GitHub (опционально; по умолчанию токен
-  запрашивается из `gh auth token` утилиты GitHub CLI).
+- `GITHUB_TOKEN`: Personal Access Token GitHub (с правом `gist`; обязателен при
+  использовании `--gist` или `PROXY_PROBE_GIST_ID`).
 - `AGY_BIN`: путь к исполняемому файлу `agy.exe`.
 - `AGY_MODEL`: предпочтительная Flash-модель Gemini (например,
   `gemini-2.5-flash-lite`).

@@ -86,8 +86,8 @@ Supported variables:
 
 - `PROXY_PROBE_GIST_ID`: GitHub Secret Gist ID for automatic remote subscription
   delivery.
-- `GITHUB_TOKEN`: GitHub Personal Access Token (optional; defaults to
-  `gh auth token` from GitHub CLI).
+- `GITHUB_TOKEN`: GitHub Personal Access Token (with `gist` scope; required when
+  `--gist` or `PROXY_PROBE_GIST_ID` is used).
 - `AGY_BIN`: Path to `agy.exe`.
 - `AGY_MODEL`: Specific Gemini model preference (e.g. `gemini-2.5-flash-lite`).
 - `THRONE_DIR`: Custom path to Throne data directory.

@@ -61,18 +61,10 @@ def test_get_github_token_from_env(monkeypatch) -> None:
     assert get_github_token() == "token_gh_alt"
 
 
-def test_get_github_token_from_gh_cli(monkeypatch) -> None:
+def test_get_github_token_returns_none_when_env_unset(monkeypatch) -> None:
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("GH_TOKEN", raising=False)
-
-    with patch("shutil.which", return_value="C:\\path\\gh.exe"):
-        mock_proc = MagicMock(returncode=0, stdout="gho_cli_token_123\n")
-        with patch("subprocess.run", return_value=mock_proc):
-            assert get_github_token() == "gho_cli_token_123"
-
-        mock_failed_proc = MagicMock(returncode=1, stdout="")
-        with patch("subprocess.run", return_value=mock_failed_proc):
-            assert get_github_token() is None
+    assert get_github_token() is None
 
 
 def test_sync_files_to_gist_success_and_prune_legacy(tmp_path: Path) -> None:

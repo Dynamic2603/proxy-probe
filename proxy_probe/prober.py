@@ -835,6 +835,15 @@ def _normalize_timeouts(timeouts: ProbeTimeouts | dict[str, float] | None) -> Pr
     return ProbeTimeouts()
 
 
+def _format_engine_tail(buf: deque[str] | None, limit: int = 5) -> str:
+    if not buf:
+        return ""
+    for _ in range(2):
+        with contextlib.suppress(RuntimeError):
+            return " | ".join(list(buf)[-limit:])
+    return ""
+
+
 @contextlib.contextmanager
 def sandbox_engine(
     engine_bin: str,
@@ -846,6 +855,7 @@ def sandbox_engine(
     registry: ProcessRegistry | None = None,
     extra_outbounds: list[dict[str, Any]] | None = None,
     chain_port: int | None = None,
+    log_buffer: deque[str] | None = None,
 ) -> Any:
     target_obj = import_obj
     combined_extra = list(extra_outbounds) if extra_outbounds else []
@@ -863,7 +873,7 @@ def sandbox_engine(
         cmd = [engine_bin, "run", "-c", "stdin"]
 
     cfg_bytes = json.dumps(cfg, ensure_ascii=False).encode("utf-8")
-    log_buffer: deque[str] = deque(maxlen=30)
+    active_log_buffer = log_buffer if log_buffer is not None else deque(maxlen=30)
     drain_thread: threading.Thread | None = None
     proc: subprocess.Popen[bytes] | None = None
     try:
@@ -878,7 +888,11 @@ def sandbox_engine(
             proc.stdin.write(cfg_bytes)
             proc.stdin.close()
         if proc.stdout is not None:
-            drain_thread = threading.Thread(target=_drain_output, args=(proc.stdout, log_buffer), daemon=True)
+            drain_thread = threading.Thread(
+                target=_drain_output,
+                args=(proc.stdout, active_log_buffer),
+                daemon=True,
+            )
             drain_thread.start()
         if registry is not None:
             registry.register(proc)
@@ -891,7 +905,7 @@ def sandbox_engine(
             if _is_cancelled(stop_event):
                 yield False, "проверка отменена"
             else:
-                note = "\n".join(log_buffer).strip()
+                note = "\n".join(active_log_buffer).strip()
                 yield False, f"движок не поднял порт: {note[:200]}"
             return
 
@@ -978,6 +992,7 @@ def _probe_open_liveness_port(
     use_payload_check: bool = True,
     stage2_mode: Stage2Mode = Stage2Mode.AGY,
     geo_cache: IpGeoCheckCache | None = None,
+    engine_logs: deque[str] | None = None,
 ) -> ProbeOutcome:
     """Проверяет открытый порт песочницы: generate_204, payload >= 64 КБ, гео и (опционально) geo_precheck."""
     if _is_cancelled(stop_event):
@@ -986,7 +1001,12 @@ def _probe_open_liveness_port(
     t_pf0 = time.perf_counter()
     if not preflight_check(port, timeout=tm.preflight):
         lat_ms = int((time.perf_counter() - t_pf0) * 1000)
-        logger.bind(stage="liveness", via_chain=via_chain, latency_ms=lat_ms).debug("Сбой preflight туннеля")
+        logger.bind(
+            stage="liveness",
+            via_chain=via_chain,
+            latency_ms=lat_ms,
+            engine_tail=_format_engine_tail(engine_logs),
+        ).debug("Сбой preflight туннеля")
         return ProbeOutcome(
             result=RESULT_DEAD,
             latency_ms=lat_ms,
@@ -1007,6 +1027,7 @@ def _probe_open_liveness_port(
                 via_chain=via_chain,
                 bytes_read=pl.bytes_read,
                 detail=pl.detail,
+                engine_tail=_format_engine_tail(engine_logs),
             ).debug("Обрыв payload туннеля")
             return ProbeOutcome(
                 result=RESULT_DEAD,
@@ -1173,6 +1194,7 @@ def run_liveness_probe(
         return ProbeOutcome(result=RESULT_DEAD, note="проверка отменена", via_chain=via_chain)
 
     tm = _normalize_timeouts(timeouts)
+    eng_logs: deque[str] = deque(maxlen=30)
     with sandbox_engine(
         engine_bin=engine_bin,
         is_xray=is_xray,
@@ -1183,6 +1205,7 @@ def run_liveness_probe(
         registry=registry,
         extra_outbounds=extra_outbounds,
         chain_port=chain_port,
+        log_buffer=eng_logs,
     ) as sandbox_state:
         started, err_note = sandbox_state
         if not started:
@@ -1197,6 +1220,7 @@ def run_liveness_probe(
             use_payload_check=use_payload_check,
             stage2_mode=stage2_mode,
             geo_cache=geo_cache,
+            engine_logs=eng_logs,
         )
 
 
@@ -1321,6 +1345,7 @@ def run_liveness_batch(
                         use_payload_check=use_payload_check,
                         stage2_mode=stage2_mode,
                         geo_cache=geo_cache,
+                        engine_logs=log_buffer,
                     ): orig_idx
                     for orig_idx, item, orig_obj in zip(valid_indices, batch_items, valid_objs, strict=True)
                 }
@@ -1637,6 +1662,7 @@ def run_probe(
 
     tm = _normalize_timeouts(timeouts)
     resolved_agy_bin = agy_bin or get_default_agy_bin()
+    eng_logs: deque[str] = deque(maxlen=30)
     with sandbox_engine(
         engine_bin=engine_bin,
         is_xray=is_xray,
@@ -1647,6 +1673,7 @@ def run_probe(
         registry=registry,
         extra_outbounds=extra_outbounds,
         chain_port=chain_port,
+        log_buffer=eng_logs,
     ) as sandbox_state:
         started, err_note = sandbox_state
         if not started:
@@ -1659,6 +1686,7 @@ def run_probe(
             stop_event,
             via_chain,
             use_payload_check=use_payload_check,
+            engine_logs=eng_logs,
         )
         if base.result != RESULT_ALIVE:
             return base

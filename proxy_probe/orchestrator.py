@@ -7,8 +7,10 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 
+from curl_cffi import requests as cffi_requests
+
 from .models import Server, ThroneGroup, normalize_visibilities
-from .parsers import USER_AGENT, extract_host_port, extract_tag, parse_subscription
+from .parsers import SUBSCRIPTION_USER_AGENT, extract_host_port, extract_tag, parse_subscription
 from .security import is_insecure_server
 from .throne import read_profiles_for_group
 from .ui import select_groups_interactive
@@ -45,11 +47,24 @@ def pause_on_exit(no_pause: bool = False) -> None:
 
 
 def fetch_subscription(url: str, timeout: float = 25.0) -> bytes | None:
+    if url.strip().lower().startswith("file://"):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": SUBSCRIPTION_USER_AGENT, "Accept": "*/*"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except (OSError, urllib.error.URLError, ValueError):
+            return None
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.read()
-    except (OSError, urllib.error.URLError, ValueError):
+        resp = cffi_requests.get(
+            url,
+            impersonate="chrome",
+            headers={"User-Agent": SUBSCRIPTION_USER_AGENT, "Accept": "*/*"},
+            timeout=timeout,
+        )
+        if int(resp.status_code) >= 400:
+            return None
+        return bytes(resp.content or b"")
+    except (cffi_requests.RequestsError, OSError, ValueError):
         return None
 
 

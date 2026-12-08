@@ -724,6 +724,7 @@ class ServerSelection:
 class PoolProbeSummary:
     completed: int
     interrupted: bool
+    stage3_skipped_keys: frozenset[str] = frozenset()
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -1621,6 +1622,7 @@ def _execute_probe_pool(
         if chain_tcp
         else []
     )
+    stage3_skipped_keys: set[str] = set()
     if chain_enabled and (dpi_candidates or tcp_dead_candidates) and not stop_event.is_set():
         chain_proxies = _resolve_chain_proxies(
             ctx,
@@ -1690,9 +1692,19 @@ def _execute_probe_pool(
                             )
                             interrupted = stage3b_res.interrupted
             except (OSError, RuntimeError, ValueError) as exc:
+                stage3_skipped_keys.update(s.cache_key for s in dpi_candidates)
                 logger.bind(stage="stage3", error=str(exc)).warning("Stage 3 пропущен: не удалось запустить мост")
+        elif dpi_candidates:
+            stage3_skipped_keys.update(s.cache_key for s in dpi_candidates)
+            logger.bind(stage="stage3", dpi_candidates=len(dpi_candidates)).warning(
+                "Stage 3 пропущен: нет живых входных прокси для моста"
+            )
 
-    return PoolProbeSummary(completed=completed_count, interrupted=interrupted)
+    return PoolProbeSummary(
+        completed=completed_count,
+        interrupted=interrupted,
+        stage3_skipped_keys=frozenset(stage3_skipped_keys),
+    )
 
 
 MIN_PROBED_FOR_OUTAGE_GUARD: int = 5
@@ -1716,6 +1728,7 @@ def _sync_and_save_cache(
     label: str = "",
     *,
     checkpointed_results: dict[str, str] | None = None,
+    skip_dead_keys: frozenset[str] | set[str] | None = None,
 ) -> bool:
     """Синхронизирует и сохраняет кэш. Возвращает True, если сработал предохранитель сбоя сети."""
     if not ctx.cache:
@@ -1733,6 +1746,8 @@ def _sync_and_save_cache(
         if not s.result:
             continue
         if checkpointed_results is not None and checkpointed_results.get(s.cache_key) == s.result:
+            continue
+        if skip_dead_keys and s.result == RESULT_DEAD and s.cache_key in skip_dead_keys:
             continue
         if outage_detected and s.result == RESULT_DEAD:
             cur = ctx.cache.entries.get(s.cache_key)
@@ -1766,6 +1781,7 @@ def _finalize_and_report(
     interrupted: bool = False,
     circuit_breaker: QuotaCircuitBreaker | None = None,
     cached_unique_hosts: dict[str, set[str]] | None = None,
+    skip_dead_keys: frozenset[str] | set[str] | None = None,
 ) -> None:
     if interrupted:
         warnings = list(warnings)
@@ -1778,11 +1794,18 @@ def _finalize_and_report(
             f"Последующие проверки agy пропущены, живые туннели сохранены в proxy-alive.txt."
         )
 
+    if skip_dead_keys:
+        warnings = list(warnings)
+        warnings.append(
+            f"Stage 3 не выполнился: сохранение статуса DEAD в кэш пропущено для {len(skip_dead_keys)} кандидатов."
+        )
+
     outage_detected = _sync_and_save_cache(
         ctx,
         servers,
         to_probe,
         checkpointed_results=getattr(ctx, "checkpointed_results", None),
+        skip_dead_keys=skip_dead_keys,
     )
     if outage_detected:
         warnings = list(warnings)
@@ -2093,6 +2116,7 @@ def _run_probe_pipeline(args: argparse.Namespace, *, interactive_loop: bool = Fa
         interrupted=summary.interrupted,
         circuit_breaker=circuit_breaker,
         cached_unique_hosts=cached_unique_hosts,
+        skip_dead_keys=summary.stage3_skipped_keys,
     )
 
     if summary.interrupted:

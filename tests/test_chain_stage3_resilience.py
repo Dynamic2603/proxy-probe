@@ -1,0 +1,168 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
+
+from proxy_probe.cache import ResultCache
+from proxy_probe.chain import build_chain_bridge_config, select_chain_proxies
+from proxy_probe.cli import RuntimeContext, _execute_probe_pool, _sync_and_save_cache
+from proxy_probe.models import (
+    RESULT_DEAD,
+    RESULT_OK,
+    STATE_ACTIVE,
+    EngineType,
+    ProbeOutcome,
+    ProbeTimeouts,
+    Server,
+    Stage2Mode,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def _make_vless_server(host: str, port: int = 443, *, latency_ms: int = 120, result: str = RESULT_OK) -> Server:
+    return Server(
+        group_id=1,
+        group_name="g1",
+        name=f"vless-{host}",
+        engine=EngineType.SINGBOX,
+        server=host,
+        server_port=port,
+        import_obj={
+            "type": "vless",
+            "server": host,
+            "server_port": port,
+            "uuid": "00000000-0000-0000-0000-000000000001",  # pragma: allowlist secret
+            "tls": {"enabled": True, "server_name": "example.com"},
+        },
+        source="fresh",
+        result=result,
+        latency_ms=latency_ms,
+        score=75,
+        state=STATE_ACTIVE,
+    )
+
+
+def _make_wg_server(host: str = "162.159.195.56", port: int = 1701) -> Server:
+    return Server(
+        group_id=-3,
+        group_name="WARP",
+        name="WARP AWG",
+        engine=EngineType.SINGBOX,
+        server=host,
+        server_port=port,
+        import_obj={
+            "type": "wireguard",
+            "address": ["172.16.0.2/32"],
+            "private_key": "fake-private-key",  # pragma: allowlist secret
+            "peers": [{"address": host, "port": port, "public_key": "fake-public-key"}],  # pragma: allowlist secret
+        },
+        source="fresh",
+        result=RESULT_OK,
+        latency_ms=50,
+        score=90,
+        state=STATE_ACTIVE,
+    )
+
+
+def test_select_chain_proxies_skips_wireguard_on_auto_but_allows_explicit_query() -> None:
+    wg = _make_wg_server()
+    vless = _make_vless_server("10.0.0.10", latency_ms=200)
+
+    selected_auto = select_chain_proxies([wg, vless], top_n=5)
+    assert [s.server for s in selected_auto] == ["10.0.0.10"]
+
+    selected_explicit = select_chain_proxies([wg, vless], query="162.159.195.56:1701")
+    assert [s.server for s in selected_explicit] == ["162.159.195.56"]
+
+
+def test_build_chain_bridge_config_places_wireguard_in_endpoints() -> None:
+    wg = _make_wg_server()
+    bridge_cfg = build_chain_bridge_config([wg], listen_port=21000)
+
+    assert bridge_cfg.engine == EngineType.SINGBOX
+    cfg = bridge_cfg.config
+    assert all(ob.get("type") != "wireguard" for ob in cfg["outbounds"])
+    endpoints: list[dict[str, Any]] = cfg["endpoints"]
+    assert len(endpoints) == 1
+    (wg_ep,) = endpoints
+    assert wg_ep["type"] == "wireguard"
+    assert wg_ep["tag"] == "chain-1"
+    (peer,) = wg_ep["peers"]
+    assert peer["allowed_ips"] == ["0.0.0.0/0", "::/0"]
+    assert cfg["route"]["final"] == "chain-1"
+
+
+def test_sync_and_save_cache_skips_dead_keys_when_stage3_failed(tmp_path: Path) -> None:
+    cache_path = tmp_path / "results.json"
+    cache = ResultCache(path=cache_path)
+    srv = _make_vless_server("20.0.0.1", result=RESULT_OK)
+    cache.update_from_server(srv)
+    assert cache.entries[srv.cache_key]["result"] == RESULT_OK
+
+    srv.result = RESULT_DEAD
+    srv.note = "preflight: туннель не пропускает трафик"
+    ctx = RuntimeContext(
+        agy_bin="",
+        agy_model=None,
+        agy_concurrency=1,
+        initial_circuit_breaker=None,
+        cache=cache,
+        cache_path=cache_path,
+        ttl_map=cache.ttl_map,
+        import_path=tmp_path / "proxy-ok-direct.txt",
+        ver_sb="1.15.0",
+        ver_xr="26.11.9",
+        sb_exe=tmp_path / "sing-box",
+        xr_exe=tmp_path / "xray",
+        out_dir=tmp_path,
+        stage2_mode=Stage2Mode.TOKENLESS,
+    )
+
+    _sync_and_save_cache(ctx, [srv], [srv], skip_dead_keys=frozenset({srv.cache_key}))
+    assert cache.entries[srv.cache_key]["result"] == RESULT_OK
+
+
+def test_execute_probe_pool_marks_dpi_candidates_skipped_on_bridge_start_error(tmp_path: Path) -> None:
+    direct_ok = _make_vless_server("30.0.0.1", result="")
+    dpi_drop = _make_vless_server("30.0.0.2", result="")
+    ctx = RuntimeContext(
+        agy_bin="",
+        agy_model=None,
+        agy_concurrency=1,
+        initial_circuit_breaker=None,
+        cache=None,
+        cache_path=tmp_path / "results.json",
+        ttl_map={},
+        import_path=tmp_path / "proxy-ok-direct.txt",
+        ver_sb="1.15.0",
+        ver_xr="26.11.9",
+        sb_exe=tmp_path / "sing-box",
+        xr_exe=tmp_path / "xray",
+        out_dir=tmp_path,
+        use_tcp_prefilter=False,
+        use_rep_filter=False,
+        stage2_mode=Stage2Mode.TOKENLESS,
+        chain=True,
+    )
+
+    outcomes = [
+        ProbeOutcome(result=RESULT_OK, latency_ms=100, note="gemini-utls (DEU)"),
+        ProbeOutcome(result=RESULT_DEAD, latency_ms=5000, note="preflight: туннель не пропускает трафик"),
+    ]
+    with (
+        patch("proxy_probe.cli._liveness_batch_worker", return_value=outcomes),
+        patch("proxy_probe.cli.ChainBridge", side_effect=RuntimeError("bridge failed")),
+    ):
+        summary = _execute_probe_pool(
+            to_probe=[direct_ok, dpi_drop],
+            jobs=2,
+            timeouts=ProbeTimeouts(),
+            ctx=ctx,
+            print_timeout="30s",
+            all_servers=[direct_ok, dpi_drop],
+        )
+
+    assert dpi_drop.cache_key in summary.stage3_skipped_keys
+    assert direct_ok.cache_key not in summary.stage3_skipped_keys

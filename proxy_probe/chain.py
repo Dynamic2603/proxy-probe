@@ -99,7 +99,10 @@ def select_chain_proxies(
     direct_alive = [
         s
         for s in servers
-        if s.result in alive_results and not s.via_chain and s.import_obj
+        if s.result in alive_results
+        and not s.via_chain
+        and s.import_obj
+        and str(s.import_obj.get("type") or s.import_obj.get("protocol") or "").strip().lower() != "wireguard"
     ]
     if not direct_alive:
         return []
@@ -169,13 +172,22 @@ def build_chain_bridge_config(proxies: list[Server], listen_port: int) -> Bridge
         return BridgeConfig(engine=EngineType.XRAY, config=cfg_xr)
 
     outbounds: list[dict[str, Any]] = []
+    endpoints: list[dict[str, Any]] = []
     member_tags: list[str] = []
     for idx, srv in enumerate(sb_proxies, 1):
         tag = f"chain-{idx}"
         ob = copy.deepcopy(srv.import_obj)
         ob["tag"] = tag
         ob.pop("detour", None)
-        outbounds.append(ob)
+        if str(ob.get("type") or "").strip().lower() == "wireguard":
+            raw_peers = ob.get("peers")
+            if isinstance(raw_peers, list):
+                for peer in raw_peers:
+                    if isinstance(peer, dict) and not peer.get("allowed_ips"):
+                        peer["allowed_ips"] = ["0.0.0.0/0", "::/0"]
+            endpoints.append(ob)
+        else:
+            outbounds.append(ob)
         member_tags.append(tag)
 
     if len(member_tags) > 1:
@@ -206,6 +218,8 @@ def build_chain_bridge_config(proxies: list[Server], listen_port: int) -> Bridge
         "outbounds": outbounds,
         "route": {"final": final_tag},
     }
+    if endpoints:
+        cfg_sb["endpoints"] = endpoints
     return BridgeConfig(engine=EngineType.SINGBOX, config=cfg_sb)
 
 

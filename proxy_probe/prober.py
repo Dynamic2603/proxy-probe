@@ -921,6 +921,52 @@ def sandbox_engine(
                 drain_thread.join(timeout=0.2)
 
 
+_CF_WORKER_SUFFIXES: tuple[str, ...] = (".workers.dev", ".pages.dev")
+_CF_WORKER_DOMAINS: frozenset[str] = frozenset({"workers.dev", "pages.dev"})
+
+
+def _is_cloudflare_worker_host(host: str) -> bool:
+    clean = host.strip().lower().rstrip(".")
+    return bool(clean) and (clean in _CF_WORKER_DOMAINS or clean.endswith(_CF_WORKER_SUFFIXES))
+
+
+def _is_cloudflare_worker_proxy(import_obj: dict[str, Any], org: str) -> bool:
+    """Определяет прокси на базе Cloudflare Workers/Pages (кроме WireGuard/WARP)."""
+    ptype = str(import_obj.get("type") or import_obj.get("protocol") or "").strip().lower()
+    if ptype == "wireguard":
+        return False
+    if "cloudflare" in (org or "").strip().lower():
+        return True
+
+    hosts: list[str] = []
+    if server_host := extract_host_port(import_obj).host:
+        hosts.append(server_host)
+    if isinstance(tls := import_obj.get("tls"), dict) and (sn := tls.get("server_name")):
+        hosts.append(str(sn))
+    if isinstance(tr := import_obj.get("transport"), dict):
+        tr_host = tr.get("host")
+        if isinstance(tr_host, str):
+            hosts.append(tr_host)
+        elif isinstance(tr_host, list):
+            hosts.extend(str(item) for item in tr_host if isinstance(item, str))
+        if isinstance(headers := tr.get("headers"), dict):
+            hosts.extend(str(v) for k, v in headers.items() if str(k).lower() == "host" and isinstance(v, str))
+    if isinstance(ss := import_obj.get("streamSettings"), dict):
+        hosts.extend(
+            str(sn)
+            for sk in ("tlsSettings", "realitySettings")
+            if isinstance(sub := ss.get(sk), dict) and (sn := sub.get("serverName"))
+        )
+        for tk in ("wsSettings", "xhttpSettings", "httpSettings"):
+            if isinstance(sub := ss.get(tk), dict):
+                if isinstance(th := sub.get("host"), str):
+                    hosts.append(th)
+                if isinstance(headers := sub.get("headers"), dict):
+                    hosts.extend(str(v) for k, v in headers.items() if str(k).lower() == "host" and isinstance(v, str))
+
+    return any(_is_cloudflare_worker_host(h) for h in hosts)
+
+
 def _probe_open_liveness_port(
     port: int,
     import_obj: dict[str, Any],
@@ -982,6 +1028,27 @@ def _probe_open_liveness_port(
         ingress_ip = ingress_geo.ip
 
     if use_geo_precheck:
+        if stage2_mode == Stage2Mode.TOKENLESS and _is_cloudflare_worker_proxy(import_obj, geo_res.org):
+            logger.bind(
+                stage="tokenless",
+                ip_out=geo_res.ip_out,
+                org=geo_res.org,
+                via_chain=via_chain,
+            ).debug("Пропуск tokenless AGY-OK для Cloudflare Workers/Pages")
+            return ProbeOutcome(
+                result=RESULT_ALIVE,
+                note="туннель жив (нестабильный egress Cloudflare Workers/Pages)",
+                latency_ms=tunnel_latency_ms,
+                country=geo_res.country,
+                ip_out=geo_res.ip_out,
+                country_code=geo_res.country_code,
+                city=geo_res.city,
+                org=geo_res.org,
+                ingress_country_code=ingress_country_code,
+                ingress_ip=ingress_ip,
+                via_chain=via_chain,
+            )
+
         if geo_cache is not None and geo_res.ip_out:
             pre = geo_cache.get_or_probe(
                 geo_res.ip_out,

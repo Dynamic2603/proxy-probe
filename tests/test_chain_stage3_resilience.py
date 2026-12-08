@@ -186,3 +186,56 @@ def test_select_chain_proxies_prefers_public_over_private_with_fallback() -> Non
 
     selected_priv_fallback = select_chain_proxies([priv_fast], top_n=2)
     assert [s.server for s in selected_priv_fallback] == ["10.0.0.1"]
+
+
+def test_probe_open_liveness_port_logs_engine_tail_on_preflight_and_payload_fail() -> None:
+    from collections import deque
+
+    from loguru import logger
+
+    from proxy_probe.models import PayloadCheckResult
+    from proxy_probe.prober import _probe_open_liveness_port
+
+    captured: list[tuple[str, dict[str, Any]]] = []
+    sink_id = logger.add(
+        lambda msg: captured.append((msg.record["message"], dict(msg.record["extra"]))),
+        level="DEBUG",
+    )
+    try:
+        logs = deque(["info line", "reality verification failed | unexpected EOF"], maxlen=30)
+        with patch("proxy_probe.prober.preflight_check", return_value=False):
+            out_pf = _probe_open_liveness_port(
+                31001,
+                {"type": "vless"},
+                ProbeTimeouts(),
+                None,
+                False,
+                engine_logs=logs,
+            )
+        assert out_pf.result == RESULT_DEAD
+
+        with (
+            patch("proxy_probe.prober.preflight_check", return_value=True),
+            patch(
+                "proxy_probe.prober.payload_check",
+                return_value=PayloadCheckResult(ok=False, bytes_read=1024, detail="EOF"),
+            ),
+        ):
+            out_pl = _probe_open_liveness_port(
+                31002,
+                {"type": "vless"},
+                ProbeTimeouts(),
+                None,
+                False,
+                engine_logs=None,
+            )
+        assert out_pl.result == RESULT_DEAD
+    finally:
+        logger.remove(sink_id)
+
+    pf_entries = [extra for msg, extra in captured if msg == "Сбой preflight туннеля"]
+    pl_entries = [extra for msg, extra in captured if msg == "Обрыв payload туннеля"]
+    assert len(pf_entries) == 1
+    assert "reality verification failed" in pf_entries[0]["engine_tail"]
+    assert len(pl_entries) == 1
+    assert pl_entries[0]["engine_tail"] == ""

@@ -142,6 +142,34 @@ def _singbox_tls(sec: str, host: str, q: dict[str, str]) -> dict[str, Any] | Non
     return None
 
 
+def _apply_xray_transport(ss: dict[str, Any], net: str, q: dict[str, str]) -> None:
+    host_param = q.get("host") or q.get("authority")
+    path = q.get("path") or "/"
+    if net == "xhttp":
+        xh: dict[str, Any] = {"path": path, "mode": q.get("mode") or "auto"}
+        if host_param:
+            xh["host"] = host_param
+        ss["xhttpSettings"] = xh
+    elif net == "ws":
+        ws: dict[str, Any] = {"path": path}
+        if host_param:
+            ws["headers"] = {"Host": host_param}
+        ss["wsSettings"] = ws
+    elif net == "grpc":
+        ss["grpcSettings"] = {"serviceName": q.get("serviceName") or q.get("path") or ""}
+    elif net == "httpupgrade":
+        hu: dict[str, Any] = {"path": path}
+        if host_param:
+            hu["host"] = host_param
+        ss["httpupgradeSettings"] = hu
+    elif net == "h2":
+        ss["network"] = "h2"
+        h2: dict[str, Any] = {"path": path}
+        if host_param:
+            h2["host"] = [host_param]
+        ss["httpSettings"] = h2
+
+
 def parse_vless(link: str) -> OutboundEntry:
     uri = _parse_uri(link)
     uuid, host, port, q, name = uri.user, uri.host, uri.port, uri.query, uri.tag
@@ -151,23 +179,20 @@ def parse_vless(link: str) -> OutboundEntry:
     if net in ("raw", "none"):
         net = "tcp"
     sec = q.get("security", "none")
-    # flow (XTLS Vision) применим только к TCP-потокам sing-box; в xhttp ветке намеренно опускается
     flow = q.get("flow", "")
 
-    if net == "xhttp":
+    if net == "xhttp" or sec == "reality":
         sec = sec or "none"
         ss: dict[str, Any] = {
-            "network": "xhttp",
+            "network": net,
             "security": sec,
-            "xhttpSettings": {"path": q.get("path") or "/", "mode": q.get("mode") or "auto"},
         }
-        if host_param := (q.get("host") or q.get("authority")):
-            ss["xhttpSettings"]["host"] = host_param
+        _apply_xray_transport(ss, net, q)
         if sec == "reality":
             rs = {
                 "serverName": q.get("sni") or host,
-                "fingerprint": q.get("fp") or "chrome",
-                "password": q.get("pbk") or "",
+                "fingerprint": q.get("fp") or q.get("utls") or "chrome",
+                "password": q.get("pbk") or q.get("password") or "",
                 "spiderX": q.get("spx") or "/",
             }
             if sid := q.get("sid"):
@@ -182,11 +207,20 @@ def parse_vless(link: str) -> OutboundEntry:
             if _is_true(q.get("allowInsecure") or q.get("insecure")):
                 ts["allowInsecure"] = True
             ss["tlsSettings"] = ts
+        xr_flow = ""
+        if net == "tcp" and flow and flow != "none":
+            xr_flow = "xtls-rprx-vision" if "vision" in flow.lower() else flow
         return OutboundEntry(
             EngineType.XRAY,
             {
                 "protocol": "vless",
-                "settings": {"address": host, "port": port, "id": uuid, "encryption": "none", "flow": ""},
+                "settings": {
+                    "address": host,
+                    "port": port,
+                    "id": uuid,
+                    "encryption": q.get("encryption") or "none",
+                    "flow": xr_flow,
+                },
                 "streamSettings": ss,
                 "tag": name or f"{host}:{port}",
             },

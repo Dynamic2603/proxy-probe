@@ -27,15 +27,34 @@ def test_extract_tag() -> None:
 
 
 def test_link_to_outbound_vless() -> None:
-    link = "vless://uuid-123@example.com:443?security=reality&pbk=key123#MyServer"
+    link = "vless://uuid-123@example.com:443?security=reality&pbk=key123&fp=firefox#MyServer"
     res = link_to_outbound(link)
     eng, obj = res.engine, res.outbound
-    assert eng == "sing-box"
-    assert obj["server"] == "example.com"
-    assert obj["server_port"] == 443
-    assert obj["uuid"] == "uuid-123"
+    assert eng == "xray"
+    assert obj["protocol"] == "vless"
+    assert obj["settings"]["address"] == "example.com"
+    assert obj["settings"]["port"] == 443
+    assert obj["settings"]["id"] == "uuid-123"
     assert obj["tag"] == "MyServer"
-    assert obj["tls"]["reality"]["public_key"] == "key123"
+    assert obj["streamSettings"]["security"] == "reality"
+    assert obj["streamSettings"]["realitySettings"]["password"] == "key123"  # pragma: allowlist secret
+    assert obj["streamSettings"]["realitySettings"]["fingerprint"] == "firefox"
+
+    tls_link = "vless://uuid-456@example.org:443?security=tls&sni=cdn.example.org&fp=chrome#TlsServer"
+    tls_res = link_to_outbound(tls_link)
+    assert tls_res.engine == "sing-box"
+    assert tls_res.outbound["server"] == "example.org"
+    assert tls_res.outbound["tls"]["server_name"] == "cdn.example.org"
+
+    ws_reality = (
+        "vless://uuid-789@example.net:8443?type=ws&path=/vws&host=edge.net"
+        "&security=reality&pbk=key789#WsReality"
+    )
+    ws_res = link_to_outbound(ws_reality)
+    assert ws_res.engine == "xray"
+    assert ws_res.outbound["streamSettings"]["network"] == "ws"
+    assert ws_res.outbound["streamSettings"]["wsSettings"]["path"] == "/vws"
+    assert ws_res.outbound["streamSettings"]["wsSettings"]["headers"]["Host"] == "edge.net"
 
 
 def test_link_to_outbound_hysteria2() -> None:
@@ -133,8 +152,13 @@ def test_parse_shadowsocks_formats() -> None:
 def test_link_to_outbound_vless_flow_normalization() -> None:
     link = "vless://uuid-1@1.2.3.4:443?security=reality&flow=xtls-rprx-vision-udp443#NormFlow"
     res = link_to_outbound(link)
-    assert res.engine == "sing-box"
-    assert res.outbound["flow"] == "xtls-rprx-vision"
+    assert res.engine == "xray"
+    assert res.outbound["settings"]["flow"] == "xtls-rprx-vision"
+
+    tls_link = "vless://uuid-1@1.2.3.4:443?security=tls&flow=xtls-rprx-vision-udp443#NormTlsFlow"
+    tls_res = link_to_outbound(tls_link)
+    assert tls_res.engine == "sing-box"
+    assert tls_res.outbound["flow"] == "xtls-rprx-vision"
 
 
 def test_decode_body_urlsafe_base64() -> None:
@@ -229,5 +253,6 @@ def test_parse_subscription_mixed_corrupt_and_valid() -> None:
     first_entry, second_entry = res
     assert first_entry.outbound["tag"] == "ValidTrojan"
     assert first_entry.outbound["password"] == "p[ass]word"  # pragma: allowlist secret
+    assert second_entry.engine == "xray"
     assert second_entry.outbound["tag"] == "ValidVless"
-    assert second_entry.outbound["server"] == "1.2.3.4"
+    assert second_entry.outbound["settings"]["address"] == "1.2.3.4"

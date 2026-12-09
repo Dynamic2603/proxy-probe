@@ -1387,3 +1387,70 @@ def test_cli_gist_private_public_and_sub_url_public(tmp_path: Path) -> None:
         ("public", "pub_gist_2", ["public", "public", "public", "public"]),
     ]
 
+
+def test_cli_private_include_public_flag_and_env(tmp_path: Path, monkeypatch: Any) -> None:
+    import json
+
+    import pytest
+
+    from proxy_probe.cli import _finalize_and_report, _resolve_bool_option
+    from proxy_probe.models import Visibility
+
+    parser = build_arg_parser()
+    monkeypatch.delenv("PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC", raising=False)
+    assert (
+        _resolve_bool_option(
+            parser.parse_args([]).private_include_public,
+            "PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC",
+        )
+        is False
+    )
+
+    monkeypatch.setenv("PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC", "true")
+    assert (
+        _resolve_bool_option(
+            parser.parse_args([]).private_include_public,
+            "PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC",
+        )
+        is True
+    )
+    assert (
+        _resolve_bool_option(
+            parser.parse_args(["--no-private-include-public"]).private_include_public,
+            "PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC",
+        )
+        is False
+    )
+
+    monkeypatch.setenv("PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC", "maybe")
+    with pytest.raises(SystemExit, match="PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC"):
+        _resolve_bool_option(None, "PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC")
+
+    s_priv = Server(
+        1, "Priv", "p1", "sing-box", "10.0.0.1", 443,
+        {"type": "vless", "server": "10.0.0.1", "server_port": 443, "uuid": "u1", "tls": {"enabled": True}},
+        "fresh", index=1, result=RESULT_OK, score=70, latency_ms=250, visibilities=(Visibility.PRIVATE,),
+    )
+    s_pub = Server(
+        2, "Pub", "p2", "sing-box", "10.0.0.2", 443,
+        {"type": "vless", "server": "10.0.0.2", "server_port": 443, "uuid": "u2", "tls": {"enabled": True}},
+        "fresh", index=2, result=RESULT_OK, score=95, latency_ms=50, visibilities=(Visibility.PUBLIC,),
+    )
+    ctx = make_runtime_context(
+        out_dir=tmp_path,
+        private_include_public=True,
+        table_mode="none",
+    )
+    _finalize_and_report(
+        ctx=ctx,
+        servers=[s_pub, s_priv],
+        to_probe=[s_pub, s_priv],
+        warnings=[],
+        dt=1.0,
+        cached_counts={},
+    )
+    priv_ok = json.loads((tmp_path / "private" / "proxy-ok-direct.txt").read_text("utf-8"))
+    pub_ok = json.loads((tmp_path / "public" / "proxy-ok-direct.txt").read_text("utf-8"))
+    assert [x["server"] for x in priv_ok] == ["10.0.0.1", "10.0.0.2"]
+    assert [x["server"] for x in pub_ok] == ["10.0.0.2"]
+

@@ -606,3 +606,88 @@ def test_write_scoped_split_import_files_isolates_private_and_public(tmp_path: P
     assert (tmp_path / "private" / OK_CHAIN_FILENAME).read_text("utf-8").strip() == "[]"
     assert (tmp_path / "public" / OK_DIRECT_FILENAME).read_text("utf-8").strip() == "[]"
 
+
+def test_write_scoped_split_import_files_private_include_public_prioritizes_private(
+    tmp_path: Path,
+) -> None:
+    from proxy_probe.models import Visibility
+    from proxy_probe.reporter import write_scoped_split_import_files
+
+    s_priv_slow = Server(
+        1,
+        "Priv",
+        "priv-slow",
+        "sing-box",
+        "10.0.0.1",
+        443,
+        {"type": "vless", "server": "10.0.0.1", "server_port": 443, "uuid": "u1", "tls": {"enabled": True}},
+        "fresh",
+        index=1,
+        result=RESULT_OK,
+        score=70,
+        latency_ms=300,
+        visibilities=(Visibility.PRIVATE,),
+    )
+    s_pub_fast = Server(
+        2,
+        "Pub",
+        "pub-fast",
+        "sing-box",
+        "10.0.0.2",
+        443,
+        {"type": "vless", "server": "10.0.0.2", "server_port": 443, "uuid": "u2", "tls": {"enabled": True}},
+        "fresh",
+        index=2,
+        result=RESULT_OK,
+        score=95,
+        latency_ms=40,
+        visibilities=(Visibility.PUBLIC,),
+    )
+    s_priv_alive = Server(
+        3,
+        "Priv",
+        "priv-alive",
+        "sing-box",
+        "10.0.0.3",
+        443,
+        {"type": "vless", "server": "10.0.0.3", "server_port": 443, "uuid": "u3", "tls": {"enabled": True}},
+        "fresh",
+        index=3,
+        result=RESULT_ALIVE,
+        latency_ms=400,
+        visibilities=(Visibility.PRIVATE,),
+    )
+    s_pub_alive = Server(
+        4,
+        "Pub",
+        "pub-alive",
+        "sing-box",
+        "10.0.0.4",
+        443,
+        {"type": "vless", "server": "10.0.0.4", "server_port": 443, "uuid": "u4", "tls": {"enabled": True}},
+        "fresh",
+        index=4,
+        result=RESULT_ALIVE,
+        latency_ms=30,
+        visibilities=(Visibility.PUBLIC,),
+    )
+
+    scoped = write_scoped_split_import_files(
+        None,
+        tmp_path,
+        fallback_servers=[s_pub_fast, s_priv_slow, s_pub_alive, s_priv_alive],
+        private_include_public=True,
+    )
+    assert scoped.private.ok_direct.total == 2
+    assert scoped.private.alive_direct.total == 4
+    assert scoped.public.ok_direct.total == 1
+    assert scoped.public.alive_direct.total == 2
+
+    priv_ok = json.loads((tmp_path / "private" / OK_DIRECT_FILENAME).read_text("utf-8"))
+    priv_alive = json.loads((tmp_path / "private" / ALIVE_DIRECT_FILENAME).read_text("utf-8"))
+    pub_ok = json.loads((tmp_path / "public" / OK_DIRECT_FILENAME).read_text("utf-8"))
+
+    assert [x["server"] for x in priv_ok] == ["10.0.0.1", "10.0.0.2"]
+    assert [x["server"] for x in priv_alive] == ["10.0.0.1", "10.0.0.3", "10.0.0.2", "10.0.0.4"]
+    assert [x["server"] for x in pub_ok] == ["10.0.0.2"]
+

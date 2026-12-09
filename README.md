@@ -354,10 +354,12 @@ running web servers:
    `PROXY_PROBE_GIST_PUBLIC_ID=<PUB_ID>` in `.env` (or pass `--gist-private` /
    `--gist-public`). Every `pxp` run will automatically push all four split
    files (`proxy-ok-direct.txt`, `proxy-ok-chain.txt`, `proxy-alive-direct.txt`,
-   `proxy-alive-chain.txt`) for each configured scope in a separate `PATCH`
-   request (masking secret Gist IDs in terminal output; pass
-   `--gist-prune-legacy` once to delete old `proxy-ok.txt` and
-   `proxy-alive.txt`).
+   `proxy-alive-chain.txt`) together with an auto-generated `README.md`
+   (profile counts, permanent `raw/` URLs without commit SHA, and hybrid QR
+   codes: local Unicode QR via `segno` for `private` Gists and PNG via
+   `api.qrserver.com` for `public` Gists) in a single `PATCH` request per scope
+   (masking secret Gist IDs in terminal output; pass `--gist-prune-legacy` once
+   to delete old `proxy-ok.txt` and `proxy-alive.txt`).
 
 3. **In Throne on any device**:
    - **Gemini OK (Direct)**:

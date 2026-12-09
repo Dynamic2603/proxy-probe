@@ -1,18 +1,29 @@
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
 GITHUB_API_BASE = "https://api.github.com"
 GITHUB_RAW_BASE = "https://gist.githubusercontent.com"
+GIST_README_FILENAME = "README.md"
+QR_API_BASE = "https://api.qrserver.com/v1/create-qr-code/"
+
+_LIST_META: dict[str, tuple[str, str]] = {
+    "proxy-ok-direct.txt": ("Gemini OK (Direct)", "Working Gemini / Antigravity nodes (direct)"),
+    "proxy-ok-chain.txt": ("Gemini OK (Chain)", "Working Gemini / Antigravity nodes (via chain)"),
+    "proxy-alive-direct.txt": ("All Alive (Direct)", "All live tunnels (direct)"),
+    "proxy-alive-chain.txt": ("All Alive (Chain)", "All live tunnels (via chain)"),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,13 +87,19 @@ def get_github_token() -> str | None:
     return None
 
 
-def _fetch_existing_gist_filenames(
+@dataclass(frozen=True, slots=True)
+class _GistMetadata:
+    owner: str
+    filenames: frozenset[str]
+
+
+def _fetch_gist_metadata(
     gist_id: str,
     token: str,
     *,
     timeout: float = 15.0,
-) -> set[str]:
-    """Возвращает множество имён файлов, реально присутствующих сейчас в Gist."""
+) -> _GistMetadata:
+    """Возвращает владельца и множество имён файлов, присутствующих сейчас в Gist."""
     req = urllib.request.Request(
         f"{GITHUB_API_BASE}/gists/{gist_id}",
         headers={
@@ -94,10 +111,128 @@ def _fetch_existing_gist_filenames(
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-        files = data.get("files") if isinstance(data, dict) else None
-        if isinstance(files, dict):
-            return {str(k) for k in files}
-    return set()
+        if not isinstance(data, dict):
+            return _GistMetadata(owner="gist", filenames=frozenset())
+        owner_obj = data.get("owner")
+        owner = str(owner_obj.get("login") or "gist") if isinstance(owner_obj, dict) else "gist"
+        files = data.get("files")
+        filenames = frozenset(str(k) for k in files) if isinstance(files, dict) else frozenset()
+        return _GistMetadata(owner=owner, filenames=filenames)
+
+
+def _count_profiles_in_content(content: str) -> int:
+    total = 0
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, list):
+            total += len(parsed)
+        elif isinstance(parsed, dict):
+            total += 1
+    return total
+
+
+def render_unicode_qr(data: str) -> str:
+    """Генерирует компактный локальный Unicode QR-код (полублоки) без внешних сервисов."""
+    import segno
+
+    qr = segno.make(data, error="l")
+    rows = [list(row) for row in qr.matrix_iter(border=2)]
+    if not rows:
+        return ""
+    if len(rows) % 2 == 1:
+        first_row, *_ = rows
+        rows.append([0] * len(first_row))
+
+    lines: list[str] = []
+    for idx in range(0, len(rows), 2):
+        top_row = rows[idx]
+        bot_row = rows[idx + 1]
+        chars: list[str] = []
+        for top_bit, bot_bit in zip(top_row, bot_row, strict=True):
+            if top_bit and bot_bit:
+                chars.append("█")
+            elif top_bit:
+                chars.append("▀")
+            elif bot_bit:
+                chars.append("▄")
+            else:
+                chars.append(" ")
+        lines.append("".join(chars))
+    return "\n".join(lines)
+
+
+def build_gist_readme(
+    owner: str,
+    gist_id: str,
+    file_counts: Mapping[str, int],
+    *,
+    scope: str = "",
+    private_include_public: bool = False,
+    updated_at: _dt.datetime | None = None,
+) -> str:
+    """Формирует README.md гиста со сводкой, вечными raw-ссылками и гибридными QR-кодами."""
+    clean_scope = scope.strip().lower()
+    if clean_scope == "public":
+        heading = "# Proxy Pool (Public)"
+    elif clean_scope == "private":
+        heading = "# Proxy Pool (Private)"
+    else:
+        heading = "# Proxy Pool"
+
+    ts = updated_at if updated_at is not None else _dt.datetime.now(_dt.UTC)
+    ts_str = ts.strftime("%Y-%m-%d %H:%M UTC")
+
+    lines: list[str] = [heading, ""]
+    if clean_scope == "private" and private_include_public:
+        lines.append("> Includes public nodes (private servers are ordered first).")
+        lines.append("")
+    lines.append(f"Updated: `{ts_str}`")
+    lines.append("")
+    lines.append("| List | Profiles | Description |")
+    lines.append("| --- | ---: | --- |")
+    for fname, count in file_counts.items():
+        _title, desc = _LIST_META.get(fname, (fname, "Proxy subscription list"))
+        lines.append(f"| `{fname}` | {count} | {desc} |")
+
+    lines.append("")
+    lines.append("## Subscription URLs & QR Codes")
+    lines.append("")
+    lines.append(
+        "> Always use the permanent `raw/` URLs below (without a commit SHA) so clients auto-update."
+    )
+    lines.append("")
+
+    for fname, count in file_counts.items():
+        title, _desc = _LIST_META.get(fname, (fname, ""))
+        raw_url = f"{GITHUB_RAW_BASE}/{owner}/{gist_id}/raw/{fname}"
+        lines.append(f"### {title} (`{fname}` — {count} profiles)")
+        lines.append("")
+        lines.append("```text")
+        lines.append(raw_url)
+        lines.append("```")
+        lines.append("")
+        if clean_scope == "public":
+            encoded = urllib.parse.quote(raw_url, safe="")
+            qr_url = f"{QR_API_BASE}?size=220x220&margin=2&data={encoded}"
+            lines.append(f"![QR: {fname}]({qr_url})")
+        else:
+            lines.append("<details open>")
+            lines.append("<summary>QR code (local Unicode)</summary>")
+            lines.append("")
+            lines.append("```text")
+            lines.append(render_unicode_qr(raw_url))
+            lines.append("```")
+            lines.append("")
+            lines.append("</details>")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def sync_files_to_gist(
@@ -109,6 +244,8 @@ def sync_files_to_gist(
     timeout: float = 15.0,
     remove_filenames: Sequence[str] = (),
     scope: str = "",
+    include_readme: bool = True,
+    private_include_public: bool = False,
 ) -> GistSyncResult:
     """Отправляет набор файлов подписок в Secret Gist единым PATCH-запросом."""
     clean_id = gist_id.strip()
@@ -132,6 +269,7 @@ def sync_files_to_gist(
 
     files_dict: dict[str, dict[str, str] | None] = {}
     uploaded_names: list[str] = []
+    file_counts: dict[str, int] = {}
     for fp in file_paths:
         path = Path(fp)
         if not path.is_file():
@@ -153,15 +291,16 @@ def sync_files_to_gist(
         normalized = content if content.strip() else "[]\n"
         files_dict[path.name] = {"content": normalized}
         uploaded_names.append(path.name)
+        file_counts[path.name] = _count_profiles_in_content(normalized)
 
     clean_legacy_names = [
         clean_name
         for legacy_name in remove_filenames
         if (clean_name := legacy_name.strip()) and clean_name not in files_dict
     ]
-    if clean_legacy_names:
+    if include_readme or clean_legacy_names:
         try:
-            existing_names = _fetch_existing_gist_filenames(
+            meta = _fetch_gist_metadata(
                 clean_id,
                 auth_token,
                 timeout=timeout,
@@ -184,8 +323,17 @@ def sync_files_to_gist(
                 scope=scope,
             )
         for legacy_name in clean_legacy_names:
-            if legacy_name in existing_names:
+            if legacy_name in meta.filenames:
                 files_dict[legacy_name] = None
+        if include_readme and GIST_README_FILENAME not in files_dict:
+            readme_content = build_gist_readme(
+                meta.owner,
+                clean_id,
+                file_counts,
+                scope=scope,
+                private_include_public=private_include_public,
+            )
+            files_dict[GIST_README_FILENAME] = {"content": readme_content}
 
     payload: dict[str, Any] = {"files": files_dict}
     if description:

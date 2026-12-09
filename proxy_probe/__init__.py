@@ -29,7 +29,9 @@ from .engines import (
 from .gist import (
     GistSyncResult,
     GistTargets,
+    build_gist_readme,
     mask_gist_id,
+    render_unicode_qr,
     resolve_gist_targets,
     sync_files_to_gist,
 )
@@ -263,6 +265,7 @@ __all__ = [
     "apply_chain_detour",
     "build_chain_bridge_config",
     "build_cli_url_groups",
+    "build_gist_readme",
     "build_results_table",
     "build_singbox_batch_config",
     "build_singbox_config",
@@ -321,6 +324,7 @@ __all__ = [
     "probe_tcp_via_socks5",
     "read_groups",
     "read_profiles_for_group",
+    "render_unicode_qr",
     "resolve_gist_targets",
     "run_agy_probe",
     "run_liveness_batch",

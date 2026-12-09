@@ -10,10 +10,14 @@ from unittest.mock import MagicMock, patch
 if TYPE_CHECKING:
     from pathlib import Path
 
+import datetime as _dt
+
 from proxy_probe.gist import (
     GistSyncResult,
+    build_gist_readme,
     get_github_token,
     mask_gist_id,
+    render_unicode_qr,
     resolve_gist_targets,
     sync_files_to_gist,
 )
@@ -78,7 +82,9 @@ def test_sync_files_to_gist_success_and_prune_legacy(tmp_path: Path) -> None:
         resp.__enter__.return_value = resp
         return resp
 
-    get_resp = _make_resp({"id": "gist_abc_123", "files": {"README.md": {}, "proxy-ok.txt": {}}})
+    get_resp = _make_resp(
+        {"id": "gist_abc_123", "owner": {"login": "testuser"}, "files": {"README.md": {}, "proxy-ok.txt": {}}}
+    )
     patch_resp = _make_resp({"id": "gist_abc_123", "owner": {"login": "testuser"}, "files": {}})
 
     with patch("urllib.request.urlopen", side_effect=[get_resp, patch_resp]) as mock_urlopen:
@@ -88,6 +94,7 @@ def test_sync_files_to_gist_success_and_prune_legacy(tmp_path: Path) -> None:
             token="gho_test_token",
             remove_filenames=("proxy-ok.txt", "proxy-alive.txt"),
             scope="private",
+            private_include_public=True,
         )
 
         assert res.success is True
@@ -111,8 +118,18 @@ def test_sync_files_to_gist_success_and_prune_legacy(tmp_path: Path) -> None:
         assert sent_payload["files"]["proxy-ok-chain.txt"]["content"] == "[]\n"
         assert sent_payload["files"]["proxy-ok.txt"] is None
         assert "proxy-alive.txt" not in sent_payload["files"]
+        readme_text = sent_payload["files"]["README.md"]["content"]
+        assert "# Proxy Pool (Private)" in readme_text
+        assert "Includes public nodes" in readme_text
+        assert "https://gist.githubusercontent.com/testuser/gist_abc_123/raw/proxy-ok-direct.txt" in readme_text
+        assert "| `proxy-ok-direct.txt` | 1 |" in readme_text
+        assert "| `proxy-ok-chain.txt` | 0 |" in readme_text
+        assert "api.qrserver.com" not in readme_text
+        assert any(ch in readme_text for ch in ("█", "▀", "▄"))
 
-    get_empty_resp = _make_resp({"id": "gist_abc_123", "files": {"README.md": {}}})
+    get_empty_resp = _make_resp(
+        {"id": "gist_abc_123", "owner": {"login": "testuser"}, "files": {"README.md": {}}}
+    )
     patch_empty_resp = _make_resp({"id": "gist_abc_123", "owner": {"login": "testuser"}, "files": {}})
     with patch("urllib.request.urlopen", side_effect=[get_empty_resp, patch_empty_resp]) as mock_urlopen2:
         res2 = sync_files_to_gist(
@@ -124,7 +141,47 @@ def test_sync_files_to_gist_success_and_prune_legacy(tmp_path: Path) -> None:
         assert res2.success is True
         patch_req2 = mock_urlopen2.call_args_list[1][0][0]
         sent_payload2 = json.loads(patch_req2.data.decode("utf-8"))
-        assert list(sent_payload2["files"].keys()) == ["proxy-ok-direct.txt"]
+        assert list(sent_payload2["files"].keys()) == ["proxy-ok-direct.txt", "README.md"]
+
+
+def test_build_gist_readme_hybrid_private_unicode_and_public_png() -> None:
+    ts = _dt.datetime(2026, 12, 9, 10, 30, tzinfo=_dt.UTC)
+    counts = {
+        "proxy-ok-direct.txt": 13,
+        "proxy-ok-chain.txt": 40,
+    }
+
+    priv_md = build_gist_readme(
+        "alice",
+        "priv_gist_123",
+        counts,
+        scope="private",
+        private_include_public=True,
+        updated_at=ts,
+    )
+    assert "# Proxy Pool (Private)" in priv_md
+    assert "Updated: `2026-12-09 10:30 UTC`" in priv_md
+    assert "https://gist.githubusercontent.com/alice/priv_gist_123/raw/proxy-ok-direct.txt" in priv_md
+    assert "api.qrserver.com" not in priv_md
+    assert render_unicode_qr(
+        "https://gist.githubusercontent.com/alice/priv_gist_123/raw/proxy-ok-direct.txt"
+    ) in priv_md
+
+    pub_md = build_gist_readme(
+        "alice",
+        "pub_gist_456",
+        counts,
+        scope="public",
+        updated_at=ts,
+    )
+    assert "# Proxy Pool (Public)" in pub_md
+    assert "Includes public nodes" not in pub_md
+    assert "https://gist.githubusercontent.com/alice/pub_gist_456/raw/proxy-ok-chain.txt" in pub_md
+    expected_qr_prefix = (
+        "![QR: proxy-ok-direct.txt](https://api.qrserver.com/v1/create-qr-code/?size=220x220&margin=2&data="
+    )
+    assert expected_qr_prefix in pub_md
+    assert "<details open>" not in pub_md
 
 
 def test_sync_files_to_gist_missing_file(tmp_path: Path) -> None:

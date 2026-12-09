@@ -1931,6 +1931,7 @@ def _finalize_and_report(
             target_id,
             remove_filenames=legacy_prune,
             scope=vis.value,
+            private_include_public=ctx.private_include_public,
         )
         gist_results.append(gr)
         if gr.success:

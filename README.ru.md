@@ -361,12 +361,15 @@ copy .env.example .env
 
 2. **Настройте автообновление**: Укажите `PROXY_PROBE_GIST_PRIVATE_ID=<PRIV_ID>`
    и/или `PROXY_PROBE_GIST_PUBLIC_ID=<PUB_ID>` в `.env` (или передавайте флаги
-   `--gist-private` / `--gist-public`). Каждый запуск `pxp` будет автоматически
-   актуализировать в каждом настроенном гисте свои 4 файла ---
+   `--gist-private` / `--gist-public`). Каждый запуск `pxp` будет
+   автоматически актуализировать в каждом настроенном гисте свои 4 файла ---
    `proxy-ok-direct.txt`, `proxy-ok-chain.txt`, `proxy-alive-direct.txt` и
-   `proxy-alive-chain.txt` --- отдельным запросом `PATCH` (маскируя секретные ID
-   гистов в выводе терминала; флаг `--gist-prune-legacy` разово удалит старые
-   `proxy-ok.txt` и `proxy-alive.txt`).
+   `proxy-alive-chain.txt` --- вместе с автогенерируемым `README.md` (сводка со
+   счётчиками, вечные `raw/`-ссылки без commit SHA и гибридные QR-коды:
+   локальный Unicode QR через `segno` для `private` и PNG через
+   `api.qrserver.com` для `public`) единым запросом `PATCH` на каждый гист
+   (маскируя секретные ID гистов в выводе терминала; флаг `--gist-prune-legacy`
+   разово удалит старые `proxy-ok.txt` и `proxy-alive.txt`).
 
 3. **В Throne на любом устройстве**:
    - **Gemini OK (Direct)**:

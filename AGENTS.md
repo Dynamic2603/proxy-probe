@@ -1,8 +1,8 @@
 # Проектное дополнение: proxy-probe (`pxp`)
 
 Кроссплатформенный (`Windows` / `Linux`, Python 3.11+, `uv`, `curl-cffi`,
-`Rich`, `InquirerPy`, `loguru`, `tqdm`) многоступенчатый пробер и селектор
-прокси-пулов на базе `sing-box` и `Xray` с поддержкой Proxy Chaining, генерации
+`Rich`, `InquirerPy`, `loguru`, `tqdm`, `segno`) многоступенчатый пробер и
+селектор прокси-пулов на базе `sing-box` и `Xray` с поддержкой Proxy Chaining, генерации
 Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в GitHub Secret Gist.
 
 ## Команды запуска, сборки и проверок
@@ -57,7 +57,10 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   пустые списки пишутся как `[]\n`; при `--private-include-public` /
   `PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC=true` в `data/private/` дополнительно
   включаются `public`-узлы после `private`-узлов), с независимой синхронизацией
-  в `PROXY_PROBE_GIST_PRIVATE_ID` / `PROXY_PROBE_GIST_PUBLIC_ID`. При сбоях
+  в `PROXY_PROBE_GIST_PRIVATE_ID` / `PROXY_PROBE_GIST_PUBLIC_ID` и автогенерацией
+  `README.md` в каждом Gist (вечные `raw/`-ссылки без commit SHA, счётчики
+  профилей и гибридные QR-коды: локальный Unicode QR через `segno` для
+  `private`, PNG `api.qrserver.com` для `public`). При сбоях
   `preflight`/`payload` в `DEBUG`-лог записывается хвост `stderr` движка
   (`engine_tail`). `ok_count`/`score` начисляются строго за `AGY-OK`; TTL
   задаётся через `--ttl-*` или `PROXY_PROBE_TTL_*`

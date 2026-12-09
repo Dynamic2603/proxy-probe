@@ -484,6 +484,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="ID GitHub Secret Gist для публичных списков (или переменная PROXY_PROBE_GIST_PUBLIC_ID)",
     )
+    ap.add_argument(
+        "--private-include-public",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "включать public-результаты в приватные выгрузки data/private/ "
+            "(или переменная PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC)"
+        ),
+    )
     ap.add_argument("--no-pause", action="store_true", help="не ждать нажатия Enter перед выходом")
     ap.add_argument(
         "--gen-warp",
@@ -559,6 +568,7 @@ class RuntimeContext:
     table_limit: int = 20
     gist_private_id: str | None = None
     gist_public_id: str | None = None
+    private_include_public: bool = False
     out_dir: Path = dataclasses.field(default_factory=Path.cwd)
     stage2_mode: Stage2Mode = Stage2Mode.AGY
     batch_size: int = LIVENESS_BATCH_SIZE
@@ -597,6 +607,20 @@ def _resolve_ttl_value(cli_val: int | None, env_var: str, default_val: int) -> i
         except ValueError as exc:
             raise SystemExit(f"Некорректное значение {env_var}={raw_env!r}: ожидается целое число >= 0") from exc
     return default_val
+
+
+def _resolve_bool_option(cli_val: bool | None, env_var: str, default: bool = False) -> bool:
+    if cli_val is not None:
+        return bool(cli_val)
+    raw_env = os.environ.get(env_var)
+    if raw_env is not None and raw_env.strip():
+        norm = raw_env.strip().lower()
+        if norm in {"1", "true", "yes", "on"}:
+            return True
+        if norm in {"0", "false", "no", "off"}:
+            return False
+        raise SystemExit(f"Некорректное значение {env_var}={raw_env!r}: ожидается true/false или 1/0")
+    return default
 
 
 def _build_ttl_map(args: argparse.Namespace) -> dict[str, int]:
@@ -692,6 +716,15 @@ def _setup_environment(
             "Синхронизация public Gist включена"
         )
 
+    private_include_public = _resolve_bool_option(
+        getattr(args, "private_include_public", None),
+        "PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC",
+    )
+    if private_include_public:
+        logger.bind(private_include_public=True).info(
+            "Включено добавление public-результатов в private-выгрузку"
+        )
+
     warp_awg_arg = getattr(args, "warp_awg_file", None)
     warp_awg_file = Path(warp_awg_arg) if warp_awg_arg else (out_dir / WARP_OUTPUT_FILENAME)
 
@@ -727,6 +760,7 @@ def _setup_environment(
         table_limit=int(getattr(args, "table_limit", 20)),
         gist_private_id=gist_targets.private_id,
         gist_public_id=gist_targets.public_id,
+        private_include_public=private_include_public,
         out_dir=out_dir,
         stage2_mode=stage2_mode,
         batch_size=max(1, int(getattr(args, "batch_size", LIVENESS_BATCH_SIZE))),
@@ -1513,7 +1547,12 @@ def _execute_probe_pool(
     # Сначала сбрасываем живые прокси Stage 1 на диск, чтобы --auto-warp мог опираться на них
     if alive_direct:
         with contextlib.suppress(OSError):
-            write_scoped_split_import_files(ctx.cache, ctx.out_dir, fallback_servers=pool_for_export)
+            write_scoped_split_import_files(
+                ctx.cache,
+                ctx.out_dir,
+                fallback_servers=pool_for_export,
+                private_include_public=ctx.private_include_public,
+            )
 
     chain_enabled = bool(getattr(ctx, "chain", True))
     chain_tcp = bool(getattr(ctx, "chain_tcp_dead", False))
@@ -1605,7 +1644,12 @@ def _execute_probe_pool(
 
     if added_warp_exportable:
         with contextlib.suppress(OSError):
-            write_scoped_split_import_files(ctx.cache, ctx.out_dir, fallback_servers=pool_for_export)
+            write_scoped_split_import_files(
+                ctx.cache,
+                ctx.out_dir,
+                fallback_servers=pool_for_export,
+                private_include_public=ctx.private_include_public,
+            )
         if ctx.cache is not None and new_warp_to_cache:
             _sync_and_save_cache(
                 ctx,
@@ -1634,7 +1678,12 @@ def _execute_probe_pool(
         if interrupted:
             return PoolProbeSummary(completed=completed_count, interrupted=True)
         with contextlib.suppress(OSError):
-            write_scoped_split_import_files(ctx.cache, ctx.out_dir, fallback_servers=pool_for_export)
+            write_scoped_split_import_files(
+                ctx.cache,
+                ctx.out_dir,
+                fallback_servers=pool_for_export,
+                private_include_public=ctx.private_include_public,
+            )
         if ctx.cache is not None:
             _sync_and_save_cache(
                 ctx,
@@ -1851,6 +1900,7 @@ def _finalize_and_report(
         ctx.cache,
         ctx.out_dir,
         fallback_servers=servers,
+        private_include_public=ctx.private_include_public,
     )
     ok_counts = ExportCounts(
         singbox=scoped_export.private.ok_total.singbox + scoped_export.public.ok_total.singbox,
@@ -1908,6 +1958,7 @@ def _finalize_and_report(
         public_ok_chain=scoped_export.public.ok_chain.total,
         public_alive_direct=scoped_export.public.alive_direct.total,
         public_alive_chain=scoped_export.public.alive_chain.total,
+        private_include_public=ctx.private_include_public,
         duration_s=round(dt, 1),
     ).info("Проверка пула завершена")
 

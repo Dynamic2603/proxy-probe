@@ -192,6 +192,7 @@ def write_split_import_files(
     fallback_servers: list[Server] | None = None,
     *,
     visibility: Visibility | None = None,
+    prioritize_private: bool = False,
 ) -> SplitExportResult:
     """Экспортирует 4 раздельных файла подписок: прямые и цепочечные для AGY-OK и ALIVE."""
     ok_candidates = _collect_export_candidates(
@@ -201,7 +202,10 @@ def write_split_import_files(
         visibility=visibility,
     )
     ok_deduped = deduplicate_by_endpoint(ok_candidates, alive_only=False)
-    ok_deduped.sort(key=lambda s: s.export_rank, reverse=True)
+    ok_deduped.sort(
+        key=lambda s: (s.has_visibility(Visibility.PRIVATE) if prioritize_private else False, s.export_rank),
+        reverse=True,
+    )
 
     alive_candidates = _collect_export_candidates(
         cache,
@@ -210,7 +214,10 @@ def write_split_import_files(
         visibility=visibility,
     )
     alive_deduped = deduplicate_by_endpoint(alive_candidates, alive_only=True)
-    alive_deduped.sort(key=lambda s: s.export_rank, reverse=True)
+    alive_deduped.sort(
+        key=lambda s: (s.has_visibility(Visibility.PRIVATE) if prioritize_private else False, s.export_rank),
+        reverse=True,
+    )
 
     return SplitExportResult(
         ok_direct=_write_single_import_file(
@@ -240,14 +247,17 @@ def write_scoped_split_import_files(
     cache: ResultCache | None,
     out_dir: Path,
     fallback_servers: list[Server] | None = None,
+    *,
+    private_include_public: bool = False,
 ) -> ScopedSplitExportResult:
-    """Экспортирует два непересекающихся комплекта 4-файловых списков в private/ и public/."""
+    """Экспортирует комплекты 4-файловых списков в private/ и public/."""
     return ScopedSplitExportResult(
         private=write_split_import_files(
             cache,
             out_dir / Visibility.PRIVATE.value,
             fallback_servers=fallback_servers,
-            visibility=Visibility.PRIVATE,
+            visibility=None if private_include_public else Visibility.PRIVATE,
+            prioritize_private=private_include_public,
         ),
         public=write_split_import_files(
             cache,

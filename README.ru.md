@@ -90,6 +90,10 @@ copy .env.example .env
   списков (`data/private/`).
 - `PROXY_PROBE_GIST_PUBLIC_ID`: ID секретного гиста GitHub для публичных списков
   (`data/public/`).
+- `PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC`: при значении `true`/`1` включает
+  `public`-результаты в выгрузку `data/private/` (приватные серверы всегда идут
+  в начале списка; переопределяется CLI `--private-include-public` /
+  `--no-private-include-public`, по умолчанию `false`).
 - `GITHUB_TOKEN`: Personal Access Token GitHub (с правом `gist`; обязателен при
   использовании `--gist-private`/`--gist-public` или `PROXY_PROBE_GIST_*_ID`).
 - `AGY_BIN`: путь к исполняемому файлу `agy.exe`.
@@ -168,14 +172,17 @@ copy .env.example .env
      `data/public/` (по 4 файла: `proxy-ok-direct.txt`, `proxy-ok-chain.txt`
      строго `AGY-OK`, а также `proxy-alive-direct.txt`, `proxy-alive-chain.txt`
      для `AGY-OK`, `ALIVE`, `AGY-BLOCK`) с независимой дедупликацией эндпоинтов
-     внутри каждой категории. Пустые списки сохраняются как валидный JSON `[]`,
-     чтобы не ломать подписки Gist. Небезопасные конфигурации (открытый трафик
-     без TLS, `allowInsecure` без пиннинга, устаревшие потоковые шифры
-     Shadowsocks) безусловно отсеиваются на всех границах. При `DEAD` и при
-     переходе `AGY-OK -> ALIVE` история `ok_count` сохраняется в
-     `STATE_DEGRADED` до 3 циклов, а при `AGY-BLOCK` рейтинг `AO`
-     (`ok_count`/`score`) обнуляется с сохранением живого туннеля в
-     `STATE_ACTIVE` для `proxy-alive-*` и `--include-pool`.
+     внутри каждой категории. При включении `--private-include-public` (или
+     `PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC=true`) в `data/private/` после
+     приватных серверов добавляются публичные узлы, а `data/public/` остаётся
+     строго публичным. Пустые списки сохраняются как валидный JSON `[]`, чтобы
+     не ломать подписки Gist. Небезопасные конфигурации (открытый трафик без
+     TLS, `allowInsecure` без пиннинга, устаревшие потоковые шифры Shadowsocks)
+     безусловно отсеиваются на всех границах. При `DEAD` и при переходе
+     `AGY-OK -> ALIVE` история `ok_count` сохраняется в `STATE_DEGRADED` до 3
+     циклов, а при `AGY-BLOCK` рейтинг `AO` (`ok_count`/`score`) обнуляется с
+     сохранением живого туннеля в `STATE_ACTIVE` для `proxy-alive-*` и
+     `--include-pool`.
    - **Автономные подписки и накопительный пул (`--subs-file`, `--sub-url`,
      `--sub-url-public`, `--include-pool`)**: `pxp` умеет работать без
      `throne.db` по конфигу `subscriptions.json` (шаблон

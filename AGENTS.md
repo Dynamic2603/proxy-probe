@@ -11,7 +11,8 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
 - Прямой CLI-прогон пула: `uv run pxp --group <id[,id...]> / --all-groups`
   (автономный headless-режим без `throne.db` и `agy`:
   `--stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --lock-file data/.pxp.lock --table none --no-pause`,
-  опционально `--sub-url-public`, `--gist-private`, `--gist-public`).
+  опционально `--sub-url-public`, `--gist-private`, `--gist-public`,
+  `--private-include-public`).
 - Генерация WARP (AWG 3.1):
   `uv run pxp --gen-warp [--warp-count N] [--warp-agy]`; очистка `DEAD` из кэша:
   `uv run pxp --clear-dead`.
@@ -53,11 +54,15 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   дедупликацией по `endpoint_identity` (`Server.export_rank`) в два подкаталога
   `data/private/` и `data/public/` (по 4 файла в каждом: `proxy-ok-direct.txt`,
   `proxy-ok-chain.txt`, `proxy-alive-direct.txt`, `proxy-alive-chain.txt`;
-  пустые списки пишутся как `[]\n`), с независимой синхронизацией в
-  `PROXY_PROBE_GIST_PRIVATE_ID` / `PROXY_PROBE_GIST_PUBLIC_ID`.
-  `ok_count`/`score` начисляются строго за `AGY-OK`; TTL задаётся через
-  `--ttl-*` или `PROXY_PROBE_TTL_*` (`deploy/systemd/proxy-probe.service`
-  использует `10800` с для живых статусов).
+  пустые списки пишутся как `[]\n`; при `--private-include-public` /
+  `PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC=true` в `data/private/` дополнительно
+  включаются `public`-узлы после `private`-узлов), с независимой синхронизацией
+  в `PROXY_PROBE_GIST_PRIVATE_ID` / `PROXY_PROBE_GIST_PUBLIC_ID`. При сбоях
+  `preflight`/`payload` в `DEBUG`-лог записывается хвост `stderr` движка
+  (`engine_tail`). `ok_count`/`score` начисляются строго за `AGY-OK`; TTL
+  задаётся через `--ttl-*` или `PROXY_PROBE_TTL_*`
+  (`deploy/systemd/proxy-probe.service` использует `10800` с для живых
+  статусов).
 - Безопасность (`security.py`): небезопасные конфигурации (открытый трафик без
   TLS, `allowInsecure` без пиннинга, потоковые шифры Shadowsocks
   `STREAM_CIPHERS`) безусловно отсеиваются на входе, при загрузке кэша и перед

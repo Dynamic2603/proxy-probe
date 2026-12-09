@@ -89,6 +89,10 @@ Supported variables:
   lists (`data/private/`).
 - `PROXY_PROBE_GIST_PUBLIC_ID`: GitHub Secret Gist ID for public subscription
   lists (`data/public/`).
+- `PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC`: Set to `true`/`1` to include `public`
+  results inside `data/private/` exports (private servers are always ordered
+  first; overridden by CLI `--private-include-public` /
+  `--no-private-include-public`, default: `false`).
 - `GITHUB_TOKEN`: GitHub Personal Access Token (with `gist` scope; required when
   `--gist-private`/`--gist-public` or `PROXY_PROBE_GIST_*_ID` is used).
 - `AGY_BIN`: Path to `agy.exe`.
@@ -165,11 +169,14 @@ Supported variables:
      `data/private/` and `data/public/` as `proxy-ok-direct.txt`,
      `proxy-ok-chain.txt` (`AGY-OK` only) and `proxy-alive-direct.txt`,
      `proxy-alive-chain.txt` (`AGY-OK`, `ALIVE`, `AGY-BLOCK`), with independent
-     endpoint deduplication per scope. Empty lists write valid `[]` JSON arrays
-     so Gist subscriptions never break. Insecure configurations (plaintext/raw
-     traffic, `allowInsecure` TLS without pinning, legacy Shadowsocks stream
-     ciphers) are unconditionally filtered across subscription ingestion, cache
-     loading (`results.json`), and export. Network failures (`DEAD`) and
+     endpoint deduplication per scope. Passing `--private-include-public` (or
+     `PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC=true`) appends `public` nodes to
+     `data/private/` after `private` nodes while keeping `data/public/` strictly
+     public. Empty lists write valid `[]` JSON arrays so Gist subscriptions
+     never break. Insecure configurations (plaintext/raw traffic,
+     `allowInsecure` TLS without pinning, legacy Shadowsocks stream ciphers) are
+     unconditionally filtered across subscription ingestion, cache loading
+     (`results.json`), and export. Network failures (`DEAD`) and
      `AGY-OK -> ALIVE` transitions preserve `ok_count` in `STATE_DEGRADED` for
      up to 3 runs before reset, whereas `AGY-BLOCK` resets `ok_count`/`score` to
      `0` while keeping the live tunnel `STATE_ACTIVE` for `proxy-alive-*` and

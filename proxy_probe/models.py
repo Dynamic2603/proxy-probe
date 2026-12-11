@@ -629,8 +629,13 @@ class Server:
         self._fingerprint = res
         return res
 
-    def format_tag(self, *, include_score: bool = True) -> str:
-        """Формирует собственное каноническое имя узла (со скором для AO или без скора для ALIVE)."""
+    def format_tag(
+        self,
+        *,
+        include_score: bool = True,
+        include_private_badge: bool = False,
+    ) -> str:
+        """Формирует каноническое имя узла с опциональными бейджами скора и приватности."""
         main_geo = self.route_geo
         org_str = normalize_org_name(self.org)
 
@@ -656,6 +661,9 @@ class Server:
             badge = self.score_badge
             if badge:
                 head = f"{badge} {head}"
+
+        if include_private_badge and self.has_visibility(Visibility.PRIVATE):
+            head = f"[🔒] {head}"
 
         return head
 

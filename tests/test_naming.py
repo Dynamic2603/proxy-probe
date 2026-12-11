@@ -459,3 +459,44 @@ def test_formatted_tag_with_score_badges() -> None:
     s.ingress_country_code = "RU"
     s.web_status = "captcha"
     assert s.format_tag(include_score=False) == "🇷🇺 RU ➔ 🇩🇪 DE, Frankfurt | Hetzner"
+
+
+def test_formatted_tag_with_private_badge() -> None:
+    from proxy_probe.models import STATE_ACTIVE, Server, Visibility
+
+    s_priv = Server(
+        group_id=1,
+        group_name="Hanmew",
+        name="p1",
+        engine="xray",
+        server="1.2.3.4",
+        server_port=443,
+        import_obj={},
+        source="fresh",
+        country_code="PL",
+        org="Hosting",
+        score=75,
+        state=STATE_ACTIVE,
+        visibilities=(Visibility.PRIVATE,),
+    )
+    assert s_priv.format_tag(include_score=True, include_private_badge=True) == "[🔒] [75] 🇵🇱 PL | Hosting"
+    assert s_priv.format_tag(include_score=False, include_private_badge=True) == "[🔒] 🇵🇱 PL | Hosting"
+    assert s_priv.format_tag(include_score=False, include_private_badge=False) == "🇵🇱 PL | Hosting"
+
+    s_pub = Server(
+        group_id=2,
+        group_name="Pub",
+        name="p2",
+        engine="sing-box",
+        server="5.6.7.8",
+        server_port=443,
+        import_obj={},
+        source="fresh",
+        country_code="DE",
+        org="Hetzner",
+        score=95,
+        state=STATE_ACTIVE,
+        visibilities=(Visibility.PUBLIC,),
+    )
+    assert s_pub.format_tag(include_score=True, include_private_badge=True) == "[95⭐] 🇩🇪 DE | Hetzner"
+    assert s_pub.format_tag(include_score=False, include_private_badge=False) == "🇩🇪 DE | Hetzner"

@@ -13,6 +13,7 @@ from proxy_probe.models import (
     GeoLocation,
     HttpTunnelResponse,
     PayloadCheckResult,
+    ProbeTimeouts,
     Stage2Mode,
     WebProbeResult,
 )
@@ -748,3 +749,62 @@ def test_run_liveness_batch_tokenless_excludes_cloudflare_workers_but_keeps_warp
     assert warp_wg.result == RESULT_OK and "DEU" in warp_wg.note
     assert vps.result == RESULT_OK and "DEU" in vps.note
     assert sorted(precheck_calls) == [30103, 30104]
+
+
+def test_scale_chain_timeouts_direct_vs_chain() -> None:
+    base = ProbeTimeouts()
+    assert prober.scale_chain_timeouts(base, via_chain=False) == base
+
+    scaled = prober.scale_chain_timeouts(base, via_chain=True)
+    assert scaled.preflight == 7.5
+    assert scaled.payload == 16.0
+    assert scaled.geo_precheck == 20.0
+    assert scaled.geo == 12.0
+    assert scaled.start == base.start
+    assert scaled.probe == base.probe
+
+
+def test_probe_open_liveness_port_uses_scaled_timeouts_for_chain() -> None:
+    from unittest.mock import patch
+
+    seen_timeouts: dict[str, float] = {}
+
+    def fake_preflight(_port: int, timeout: float = 4.0) -> bool:
+        seen_timeouts["preflight"] = timeout
+        return True
+
+    def fake_payload(_port: int, timeout: float = 8.0) -> PayloadCheckResult:
+        seen_timeouts["payload"] = timeout
+        return PayloadCheckResult(ok=True, bytes_read=65536)
+
+    def fake_geo(_port: int, timeout: float = 8.0) -> GeoLocation:
+        seen_timeouts["geo"] = timeout
+        return GeoLocation("🇩🇪 Germany", "5.5.5.5", "DE", "Frankfurt", "Hetzner")
+
+    def fake_geo_precheck(_port: int, timeout: float = 8.0) -> GeoCheckResult:
+        seen_timeouts["geo_precheck"] = timeout
+        return GeoCheckResult(blocked=False, reason="регион DEU", status=GeminiGeoStatus.ALLOWED, region="DEU")
+
+    with (
+        patch("proxy_probe.prober.preflight_check", side_effect=fake_preflight),
+        patch("proxy_probe.prober.payload_check", side_effect=fake_payload),
+        patch("proxy_probe.prober.fetch_geo", side_effect=fake_geo),
+        patch("proxy_probe.prober.geo_precheck", side_effect=fake_geo_precheck),
+    ):
+        out = prober._probe_open_liveness_port(
+            port=31050,
+            import_obj={"type": "vless", "server": "5.5.5.5", "server_port": 443},
+            tm=ProbeTimeouts(),
+            stop_event=None,
+            via_chain=True,
+            use_geo_precheck=True,
+            stage2_mode=Stage2Mode.TOKENLESS,
+        )
+
+    assert out.result == RESULT_OK
+    assert seen_timeouts == {
+        "preflight": 7.5,
+        "payload": 16.0,
+        "geo": 12.0,
+        "geo_precheck": 20.0,
+    }

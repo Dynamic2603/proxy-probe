@@ -35,8 +35,9 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   скачивание `>= 64 КБ` несжатого payload против обрыва ТСПУ + гео по `tm.geo` и
   `geo_precheck` через `curl_cffi` Chrome uTLS) -> `Stage 2` (`agy` с
   дедупликацией по `ip_out` и защитой `QuotaCircuitBreaker` либо безтокенный
-  `tokenless`) -> `Stage 3` (`ChainBridge` `urltest` для узлов, сброшенных DPI
-  на Stage 1, и опционально `--chain-tcp-dead`).
+  `tokenless`) -> `Stage 3` (`ChainBridge` для узлов, сброшенных DPI на Stage 1,
+  и опционально `--chain-tcp-dead`, с масштабированием сетевых таймаутов через
+  `scale_chain_timeouts` под двойную цепочку).
 - Парсинг и оркестрация (`parsers.py`, `orchestrator.py`): онлайн-подписки
   загружаются через `curl_cffi` (`impersonate="chrome"`,
   `User-Agent: Throne/1.4.6`, для `file://` сохраняется `urllib`); `vless://` с
@@ -63,9 +64,10 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   `private`, PNG `api.qrserver.com` для `public`). При сбоях
   `preflight`/`payload` в `DEBUG`-лог записывается хвост `stderr` движка
   (`engine_tail`). `ok_count`/`score` начисляются строго за `AGY-OK`; TTL
-  задаётся через `--ttl-*` или `PROXY_PROBE_TTL_*`
-  (`deploy/systemd/proxy-probe.service` использует `10800` с для живых
-  статусов).
+  задаётся через `--ttl-*` или `PROXY_PROBE_TTL_*` (`STATE_DEGRADED` со статусом
+  `DEAD` наследует короткий `ttl_alive` при `ttl_alive > 0`,
+  `deploy/systemd/proxy-probe.service` использует `10800` с для живых
+  статусов, `--batch-size 8` и `--chain-tcp-dead`).
 - Безопасность (`security.py`): небезопасные конфигурации (открытый трафик без
   TLS, `allowInsecure` без пиннинга, потоковые шифры Shadowsocks
   `STREAM_CIPHERS`) безусловно отсеиваются на входе, при загрузке кэша и перед
@@ -79,8 +81,10 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   бинарник `bin/sing-box` от перезаписи при `force=False`. Профили `wireguard` в
   `sing-box 1.13+` размещаются в `endpoints[]` (с `allowed_ips`), исключаются из
   автовыбора моста `ChainBridge` и изолируются по одному процессу на профиль (в
-  `ChainBridge` при автовыборе приоритет отдаётся прямым `public`-хопам с
-  фоллбэком на `private`).
+  `ChainBridge` при автовыборе исключаются `STATE_DEGRADED` и `AGY-BLOCK` при
+  наличии `ACTIVE`-узлов, приоритет отдаётся `ACTIVE` `sing-box` `AGY-OK` с
+  сортировкой по качеству/задержке выше `public`, а при их отсутствии
+  допускается `ACTIVE` `Xray` `AGY-OK`).
 - **Ограничение ТСПУ для WARP (`warp.py`):** в `pick_warp_endpoints` отбирается
   не более 1 порта на уникальный IP за прогон, чтобы не сбрасывать
   40--600-секундные таймеры блокировки ТСПУ на паре `(src_ip, dst_ip)`.

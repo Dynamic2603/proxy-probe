@@ -207,9 +207,12 @@ copy .env.example .env
      `AGY-BLOCK`.
    - TTL по типу: OK --- 3 дня, ALIVE --- 3 дня, BLOCK --- 3 дня, DEAD --- 1
      день (`--ttl-ok`, `--ttl-alive`, `--ttl-blocked`, `--ttl-dead` либо
-     `PROXY_PROBE_TTL_{OK,ALIVE,BLOCKED,DEAD}`; 0 = не устаревает; эталонный
-     юнит `deploy/systemd/proxy-probe.service` передаёт `10800` с = 3 ч для
-     живых статусов под 4-часовой таймер для накопления `ok_count`). Статусы
+     `PROXY_PROBE_TTL_{OK,ALIVE,BLOCKED,DEAD}`; 0 = не устаревает; для записей
+     `STATE_DEGRADED` со статусом `DEAD` применяется короткий `ttl_alive` при
+     значении `> 0`, чтобы временный сбой моста не замораживал бывшие `AGY-OK`
+     узлы на сутки; эталонный юнит `deploy/systemd/proxy-probe.service` передаёт
+     `10800` с = 3 ч для живых статусов под 4-часовой таймер для накопления
+     `ok_count`). Статусы
      `AGY-OK` / `AGY-BLOCK` отражают именно **внутреннюю геолокацию и репутацию
      egress IP у Google для Gemini**, тогда как проходимость канала от клиента
      до прокси сквозь ТСПУ проверяется отдельно payload-тестом Stage 1 и
@@ -277,19 +280,24 @@ copy .env.example .env
      дополнительно проверяет через мост серверы с L4 TCP-отказом Stage 0
      (`probe_tcp_via_socks5`, `Stage 3a: Chain TCP`), позволяя спасать VPS,
      заблокированные ТСПУ по IP или подсети.
-   - Мост `ChainBridge` поднимает один локальный in-memory процесс `sing-box` с
-     группой автовыбора `urltest` из топ-5 самых быстрых свежепроверенных прямых
-     не-WireGuard прокси (`--chain-top 5`, с приоритетом `public`-хопов над
-     `private` для экономии лимитов приватных подписок, либо явный выбор узла
-     через `--chain-proxy <индекс|host:port|имя>`). При сбое старта моста или
-     отсутствии входных прокси `dpi_candidates` не записываются в кэш со
-     статусом `DEAD`.
+   - Мост `ChainBridge` поднимает локальный in-memory процесс `sing-box` с
+     группой автовыбора `urltest` до 5 прямых не-WireGuard прокси
+     (`--chain-top 5`) либо явный узел (`--chain-proxy <индекс|host:port|имя>`).
+     Автовыбор исключает `STATE_DEGRADED` и `AGY-BLOCK` при наличии `ACTIVE`
+     кандидатов, ставит `ACTIVE` `AGY-OK`, скор надёжности и задержку выше
+     признака `public` (используя `public` лишь как тай-брейкер) и переходит на
+     `ACTIVE` `Xray` `AGY-OK` при отсутствии `ACTIVE` `sing-box` `AGY-OK`. При
+     сбое старта моста или отсутствии входных прокси `dpi_candidates` не
+     записываются в кэш со статусом `DEAD`.
    - Ссылки `VLESS` с `security=reality` или `type=xhttp` маршрутизируются на
      движок `Xray`, тогда как `VLESS + TLS` остаётся на `sing-box`.
    - В Stage 3a кандидаты проверяются через мост пакетными мультипортовыми
      песочницами (`run_liveness_batch` с фильтром представителей эндпоинтов) по
-     `gstatic.com/generate_204` (пополняя `proxy-alive-chain.txt`, а в режиме
-     `tokenless` сразу и `proxy-ok-chain.txt`); в режиме `agy` выжившие
+     `gstatic.com/generate_204`, передаче `>= 64 КБ` payload и проверке
+     региона `gemini.google.com` с масштабированными таймаутами двойной цепочки
+     (`preflight >= 1.5x / 7.5 с`, `payload >= 2x / 12 с`,
+     `geo_precheck >= 2.5x / 20 с`), пополняя `proxy-alive-chain.txt`, а в
+     режиме `tokenless` сразу и `proxy-ok-chain.txt`; в режиме `agy` выжившие
      дополнительно проверяются в Stage 3b через `agy` (`proxy-ok-chain.txt`).
    - Спасённые через цепочку серверы выгружаются в `proxy-ok-chain.txt` /
      `proxy-alive-chain.txt` (`via_chain=True`); если в последующем запуске

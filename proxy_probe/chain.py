@@ -108,21 +108,20 @@ def select_chain_proxies(
     if not direct_alive:
         return []
 
-    def _rank_key(srv: Server) -> tuple[int, int, int, int, int, int]:
-        public_prio = 1 if srv.has_visibility(Visibility.PUBLIC) else 0
-        fresh_prio = 0 if getattr(srv, "from_cache", False) else 1
-        ok_prio = 2 if srv.result == RESULT_OK else (1 if srv.result == RESULT_ALIVE else 0)
+    def _rank_key(srv: Server) -> tuple[int, int, int, int, int, int, int]:
         state_prio = 1 if srv.state == STATE_ACTIVE else 0
+        ok_prio = 2 if srv.result == RESULT_OK else (1 if srv.result == RESULT_ALIVE else 0)
+        fresh_prio = 0 if getattr(srv, "from_cache", False) else 1
         lat_prio = -(srv.latency_ms if srv.latency_ms > 0 else 999999)
-        return (public_prio, fresh_prio, ok_prio, state_prio, srv.score, lat_prio)
+        public_prio = 1 if srv.has_visibility(Visibility.PUBLIC) else 0
+        return (state_prio, ok_prio, fresh_prio, srv.score, lat_prio, public_prio, -srv.index)
 
-    sb_candidates = [s for s in direct_alive if s.engine == EngineType.SINGBOX]
-    if sb_candidates:
-        sb_candidates.sort(key=_rank_key, reverse=True)
+    def _pick_unique_singbox(candidates: list[Server]) -> list[Server]:
+        ordered = sorted(candidates, key=_rank_key, reverse=True)
         selected: list[Server] = []
         seen_hosts: set[str] = set()
         seen_ips: set[str] = set()
-        for s in sb_candidates:
+        for s in ordered:
             h_key = s.host_port.lower()
             ip_key = (s.ip_out or "").strip().lower()
             if h_key in seen_hosts or (ip_key and ip_key in seen_ips):
@@ -135,7 +134,23 @@ def select_chain_proxies(
                 break
         return selected
 
-    xr_candidates = [s for s in direct_alive if s.engine == EngineType.XRAY]
+    healthy_active = [s for s in direct_alive if s.state == STATE_ACTIVE and s.result != RESULT_BLOCK]
+    sb_active_ok = [s for s in healthy_active if s.engine == EngineType.SINGBOX and s.result == RESULT_OK]
+    if sb_active_ok:
+        return _pick_unique_singbox(sb_active_ok)
+
+    xr_active_ok = [s for s in healthy_active if s.engine == EngineType.XRAY and s.result == RESULT_OK]
+    if xr_active_ok:
+        xr_active_ok.sort(key=_rank_key, reverse=True)
+        best_xr, *_ = xr_active_ok
+        return [best_xr]
+
+    active_pool = healthy_active or [s for s in direct_alive if s.state == STATE_ACTIVE] or direct_alive
+    sb_candidates = [s for s in active_pool if s.engine == EngineType.SINGBOX]
+    if sb_candidates:
+        return _pick_unique_singbox(sb_candidates)
+
+    xr_candidates = [s for s in active_pool if s.engine == EngineType.XRAY]
     if xr_candidates:
         xr_candidates.sort(key=_rank_key, reverse=True)
         best_xr, *_ = xr_candidates

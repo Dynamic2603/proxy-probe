@@ -262,6 +262,10 @@ class ResultCache:
         if not isinstance(res, str) or res not in self.ttl_map:
             return None
         ttl = self.ttl_map[res]
+        if res == RESULT_DEAD and str(rec.get("state") or "") == STATE_DEGRADED:
+            alive_ttl = self.ttl_map.get(RESULT_ALIVE, 0)
+            if alive_ttl > 0:
+                ttl = min(ttl, alive_ttl) if ttl > 0 else alive_ttl
         checked_s = rec.get("checked")
         if not isinstance(checked_s, str):
             return None

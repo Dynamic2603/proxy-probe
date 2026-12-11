@@ -756,7 +756,7 @@ def test_scale_chain_timeouts_direct_vs_chain() -> None:
     assert prober.scale_chain_timeouts(base, via_chain=False) == base
 
     scaled = prober.scale_chain_timeouts(base, via_chain=True)
-    assert scaled.preflight == 7.5
+    assert scaled.preflight == 12.0
     assert scaled.payload == 16.0
     assert scaled.geo_precheck == 20.0
     assert scaled.geo == 12.0
@@ -803,7 +803,7 @@ def test_probe_open_liveness_port_uses_scaled_timeouts_for_chain() -> None:
 
     assert out.result == RESULT_OK
     assert seen_timeouts == {
-        "preflight": 7.5,
+        "preflight": 12.0,
         "payload": 16.0,
         "geo": 12.0,
         "geo_precheck": 20.0,

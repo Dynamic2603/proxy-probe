@@ -71,7 +71,7 @@ uv run pxp --gen-warp --warp-count 12 --warp-agy
 uv run pxp --gist-private <PRIVATE_GIST_ID> --gist-public <PUBLIC_GIST_ID>
 
 # Автономный серверный/Linux запуск без throne.db и agy (безтокенная проверка региона Gemini, перепроверка пула и авто-WARP; эталонные юниты — deploy/systemd/)
-uv run pxp --all-groups --stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --batch-size 16 --jobs 2 --out data --cache data/results.json --lock-file data/.pxp.lock --table none --no-pause --gist-private <PRIVATE_GIST_ID> --gist-public <PUBLIC_GIST_ID>
+uv run pxp --all-groups --stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --batch-size 8 --jobs 2 --chain-tcp-dead --out data --cache data/results.json --lock-file data/.pxp.lock --table none --no-pause --gist-private <PRIVATE_GIST_ID> --gist-public <PUBLIC_GIST_ID>
 ```
 
 --------------------------------------------------------------------------------
@@ -161,21 +161,26 @@ copy .env.example .env
      приоритет над `via_chain=True`).
    - **Скоринг надежности ($0..100$)**: счётчик `ok_count` и рейтинг (`70`
      баллов при первом `AGY-OK`, бонус до `+20` за серию `AGY-OK` и штраф за
-     задержку) начисляются строго за `AGY-OK`. Бейджи рейтинга (`[95⭐]` при
-     `score >= 90`, `[70]` для обычных и `[40⚠️]` на испытательном сроке)
-     добавляются только в `proxy-ok-*`, тогда как в `proxy-alive-*` записываются
-     чистые теги без `[score]` и лишнего префикса `[chain]`; стрелка маршрута
-     `➔` выводится только при несовпадении стран входа и выхода (с подавлением
-     ложного префикса штаб-квартиры для Cloudflare Anycast).
+     задержку) начисляются строго за `AGY-OK`. Бейджи рейтинга и капчи (`[95⭐]`
+     при `score >= 90`, `[70]` для обычных, `[40⚠️]` на испытательном сроке и
+     `[captcha]`) добавляются только в `data/private/proxy-ok-*`, тогда как в
+     `data/public/` (`proxy-ok-*` и `proxy-alive-*`) и всех `proxy-alive-*`
+     записываются чистые теги без бейджей скора, `[captcha]` и лишнего префикса
+     `[chain]`; стрелка маршрута `➔` выводится только при несовпадении стран
+     входа и выхода (с подавлением ложного префикса штаб-квартиры для
+     Cloudflare Anycast).
    - **Раздельный экспорт (`private` / `public`), жизненный цикл и фильтрация
      безопасности**: результаты выгружаются раздельно в `data/private/` и
      `data/public/` (по 4 файла: `proxy-ok-direct.txt`, `proxy-ok-chain.txt`
      строго `AGY-OK`, а также `proxy-alive-direct.txt`, `proxy-alive-chain.txt`
      для `AGY-OK`, `ALIVE`, `AGY-BLOCK`) с независимой дедупликацией эндпоинтов
-     внутри каждой категории. При включении `--private-include-public` (или
-     `PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC=true`) в `data/private/` после
-     приватных серверов добавляются публичные узлы, а `data/public/` остаётся
-     строго публичным. Пустые списки сохраняются как валидный JSON `[]`, чтобы
+     внутри каждой категории. В `data/private/` (`proxy-ok-*` и
+     `proxy-alive-*`) узлы из приватных источников помечаются префиксом `[🔒]`,
+     при этом в `data/public/` метка `[🔒]` никогда не выводится. При включении
+     `--private-include-public` (или `PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC=true`)
+     в `data/private/` после приватных серверов добавляются публичные узлы, а
+     `data/public/` остаётся строго публичным. Пустые списки сохраняются как
+     валидный JSON `[]`, чтобы
      не ломать подписки Gist. Небезопасные конфигурации (открытый трафик без
      TLS, `allowInsecure` без пиннинга, устаревшие потоковые шифры Shadowsocks)
      безусловно отсеиваются на всех границах. При `DEAD` и при переходе
@@ -295,7 +300,7 @@ copy .env.example .env
      песочницами (`run_liveness_batch` с фильтром представителей эндпоинтов) по
      `gstatic.com/generate_204`, передаче `>= 64 КБ` payload и проверке
      региона `gemini.google.com` с масштабированными таймаутами двойной цепочки
-     (`preflight >= 1.5x / 7.5 с`, `payload >= 2x / 12 с`,
+     (`preflight >= 2x / 12 с`, `payload >= 2x / 12 с`,
      `geo_precheck >= 2.5x / 20 с`), пополняя `proxy-alive-chain.txt`, а в
      режиме `tokenless` сразу и `proxy-ok-chain.txt`; в режиме `agy` выжившие
      дополнительно проверяются в Stage 3b через `agy` (`proxy-ok-chain.txt`).

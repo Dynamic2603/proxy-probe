@@ -130,13 +130,17 @@ def _write_single_import_file(
     path: Path,
     *,
     include_score: bool = True,
+    include_private_badge: bool = False,
 ) -> ExportCounts:
     sb: list[dict[str, Any]] = []
     xr: list[dict[str, Any]] = []
 
     for s in exported_servers:
         prepared = copy.deepcopy(s.import_obj)
-        prepared["tag"] = s.format_tag(include_score=include_score)
+        prepared["tag"] = s.format_tag(
+            include_score=include_score,
+            include_private_badge=include_private_badge,
+        )
         is_xray = bool(s.engine == EngineType.XRAY or (not s.engine and s.import_obj.get("protocol")))
         prepared.pop("detour", None)
         if (
@@ -193,6 +197,8 @@ def write_split_import_files(
     *,
     visibility: Visibility | None = None,
     prioritize_private: bool = False,
+    include_ok_score: bool = True,
+    include_private_badge: bool = False,
 ) -> SplitExportResult:
     """Экспортирует 4 раздельных файла подписок: прямые и цепочечные для AGY-OK и ALIVE."""
     ok_candidates = _collect_export_candidates(
@@ -223,22 +229,26 @@ def write_split_import_files(
         ok_direct=_write_single_import_file(
             [s for s in ok_deduped if not s.via_chain],
             out_dir / OK_DIRECT_FILENAME,
-            include_score=True,
+            include_score=include_ok_score,
+            include_private_badge=include_private_badge,
         ),
         ok_chain=_write_single_import_file(
             [s for s in ok_deduped if s.via_chain],
             out_dir / OK_CHAIN_FILENAME,
-            include_score=True,
+            include_score=include_ok_score,
+            include_private_badge=include_private_badge,
         ),
         alive_direct=_write_single_import_file(
             [s for s in alive_deduped if not s.via_chain],
             out_dir / ALIVE_DIRECT_FILENAME,
             include_score=False,
+            include_private_badge=include_private_badge,
         ),
         alive_chain=_write_single_import_file(
             [s for s in alive_deduped if s.via_chain],
             out_dir / ALIVE_CHAIN_FILENAME,
             include_score=False,
+            include_private_badge=include_private_badge,
         ),
     )
 
@@ -258,11 +268,15 @@ def write_scoped_split_import_files(
             fallback_servers=fallback_servers,
             visibility=None if private_include_public else Visibility.PRIVATE,
             prioritize_private=private_include_public,
+            include_ok_score=True,
+            include_private_badge=True,
         ),
         public=write_split_import_files(
             cache,
             out_dir / Visibility.PUBLIC.value,
             fallback_servers=fallback_servers,
             visibility=Visibility.PUBLIC,
+            include_ok_score=False,
+            include_private_badge=False,
         ),
     )

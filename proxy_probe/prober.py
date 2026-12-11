@@ -841,7 +841,7 @@ def scale_chain_timeouts(timeouts: ProbeTimeouts, *, via_chain: bool) -> ProbeTi
         return timeouts
     return ProbeTimeouts(
         start=timeouts.start,
-        preflight=max(timeouts.preflight * 1.5, 7.5),
+        preflight=max(timeouts.preflight * 2.0, 12.0),
         payload=max(timeouts.payload * 2.0, 12.0),
         geo_precheck=max(timeouts.geo_precheck * 2.5, 20.0),
         probe=timeouts.probe,

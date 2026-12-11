@@ -71,7 +71,7 @@ uv run pxp --gen-warp --warp-count 12 --warp-agy
 uv run pxp --gist-private <PRIVATE_GIST_ID> --gist-public <PUBLIC_GIST_ID>
 
 # Autonomous headless/Linux run without throne.db or agy (tokenless Gemini region check, pool re-probing, auto WARP refill; reference units in deploy/systemd/)
-uv run pxp --all-groups --stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --batch-size 16 --jobs 2 --out data --cache data/results.json --lock-file data/.pxp.lock --table none --no-pause --gist-private <PRIVATE_GIST_ID> --gist-public <PUBLIC_GIST_ID>
+uv run pxp --all-groups --stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --batch-size 8 --jobs 2 --chain-tcp-dead --out data --cache data/results.json --lock-file data/.pxp.lock --table none --no-pause --gist-private <PRIVATE_GIST_ID> --gist-public <PUBLIC_GIST_ID>
 ```
 
 --------------------------------------------------------------------------------
@@ -158,21 +158,26 @@ Supported variables:
      `via_chain=True`).
    - **Reliability Scoring ($0..100$)**: `ok_count` and reliability score (`70`
      base on first `AGY-OK`, up to `+20` bonus for consecutive `AGY-OK` runs,
-     and latency penalties) are tracked strictly for `AGY-OK` nodes. Score
-     badges (`[95⭐]` for `score >= 90`, `[70]` for active, `[40⚠️]` for
-     probation) are added only in `proxy-ok-*`, while `proxy-alive-*` exports
-     clean tags without `[score]` or redundant `[chain]` prefixes; ingress
-     arrows (`➔`) are rendered only when the entry country differs from the exit
-     country (suppressing HQ-only Anycast entries such as Cloudflare).
+     and latency penalties) are tracked strictly for `AGY-OK` nodes. Score and
+     captcha badges (`[95⭐]` for `score >= 90`, `[70]` for active, `[40⚠️]`
+     for probation, `[captcha]`) are added only in `data/private/proxy-ok-*`,
+     whereas `data/public/` (`proxy-ok-*` and `proxy-alive-*`) and all
+     `proxy-alive-*` lists export clean tags without `[score]`, `[captcha]`, or
+     redundant `[chain]` prefixes; ingress arrows (`➔`) are rendered only when
+     the entry country differs from the exit country (suppressing HQ-only
+     Anycast entries such as Cloudflare).
    - **Scoped (`private` / `public`) 4-File Split Export, Lifecycle, and
      Mandatory Security Filtering**: exports are written separately into
      `data/private/` and `data/public/` as `proxy-ok-direct.txt`,
      `proxy-ok-chain.txt` (`AGY-OK` only) and `proxy-alive-direct.txt`,
      `proxy-alive-chain.txt` (`AGY-OK`, `ALIVE`, `AGY-BLOCK`), with independent
-     endpoint deduplication per scope. Passing `--private-include-public` (or
-     `PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC=true`) appends `public` nodes to
-     `data/private/` after `private` nodes while keeping `data/public/` strictly
-     public. Empty lists write valid `[]` JSON arrays so Gist subscriptions
+     endpoint deduplication per scope. In `data/private/` (both `proxy-ok-*` and
+     `proxy-alive-*`), nodes from private sources are prefixed with `[🔒]`,
+     while `data/public/` never exposes `[🔒]`. Passing
+     `--private-include-public` (or `PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC=true`)
+     appends `public` nodes to `data/private/` after `private` nodes while
+     keeping `data/public/` strictly public. Empty lists write valid `[]` JSON
+     arrays so Gist subscriptions
      never break. Insecure configurations (plaintext/raw traffic,
      `allowInsecure` TLS without pinning, legacy Shadowsocks stream ciphers) are
      unconditionally filtered across subscription ingestion, cache loading
@@ -287,7 +292,7 @@ Supported variables:
    - Stage 3a verifies `gstatic.com/generate_204`, `>= 64 KB` payload transfer,
      and `gemini.google.com` region checks (`proxy-alive-chain.txt`, and
      `proxy-ok-chain.txt` directly in `tokenless` mode) with scaled double-hop
-     timeouts (`preflight >= 1.5x / 7.5 s`, `payload >= 2x / 12 s`,
+     timeouts (`preflight >= 2x / 12 s`, `payload >= 2x / 12 s`,
      `geo_precheck >= 2.5x / 20 s`) via batch multi-inbound sandboxes and
      endpoint representative filtering; under `--stage2-mode agy`, Stage 3b
      verifies Gemini API (`proxy-ok-chain.txt`).

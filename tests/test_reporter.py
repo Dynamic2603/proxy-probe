@@ -556,6 +556,7 @@ def test_write_scoped_split_import_files_isolates_private_and_public(tmp_path: P
         "fresh",
         index=1,
         result=RESULT_OK,
+        score=75,
         visibilities=(Visibility.PRIVATE,),
     )
     s_pub = Server(
@@ -569,6 +570,8 @@ def test_write_scoped_split_import_files_isolates_private_and_public(tmp_path: P
         "fresh",
         index=2,
         result=RESULT_OK,
+        score=95,
+        web_status="captcha",
         via_chain=True,
         visibilities=(Visibility.PUBLIC,),
     )
@@ -600,9 +603,17 @@ def test_write_scoped_split_import_files_isolates_private_and_public(tmp_path: P
     assert scoped.public.alive_chain.total == 1
 
     priv_ok = json.loads((tmp_path / "private" / OK_DIRECT_FILENAME).read_text("utf-8"))
+    priv_alive = json.loads((tmp_path / "private" / ALIVE_DIRECT_FILENAME).read_text("utf-8"))
     pub_ok = json.loads((tmp_path / "public" / OK_CHAIN_FILENAME).read_text("utf-8"))
+    pub_alive = json.loads((tmp_path / "public" / ALIVE_DIRECT_FILENAME).read_text("utf-8"))
     assert [x["server"] for x in priv_ok] == ["10.0.0.1"]
+    assert priv_ok[0]["tag"].startswith("[🔒] [75] ")
+    assert all(x["tag"].startswith("[🔒] ") for x in priv_alive)
     assert [x["server"] for x in pub_ok] == ["10.0.0.2"]
+    assert "[95⭐]" not in pub_ok[0]["tag"]
+    assert "[captcha]" not in pub_ok[0]["tag"]
+    assert "[🔒]" not in pub_ok[0]["tag"]
+    assert "[🔒]" not in pub_alive[0]["tag"]
     assert (tmp_path / "private" / OK_CHAIN_FILENAME).read_text("utf-8").strip() == "[]"
     assert (tmp_path / "public" / OK_DIRECT_FILENAME).read_text("utf-8").strip() == "[]"
 
@@ -688,6 +699,12 @@ def test_write_scoped_split_import_files_private_include_public_prioritizes_priv
     pub_ok = json.loads((tmp_path / "public" / OK_DIRECT_FILENAME).read_text("utf-8"))
 
     assert [x["server"] for x in priv_ok] == ["10.0.0.1", "10.0.0.2"]
+    assert priv_ok[0]["tag"].startswith("[🔒] [70] ")
+    assert priv_ok[1]["tag"].startswith("[95⭐] ")
     assert [x["server"] for x in priv_alive] == ["10.0.0.1", "10.0.0.3", "10.0.0.2", "10.0.0.4"]
+    assert priv_alive[0]["tag"].startswith("[🔒] ")
+    assert priv_alive[1]["tag"].startswith("[🔒] ")
+    assert not priv_alive[2]["tag"].startswith("[🔒]")
     assert [x["server"] for x in pub_ok] == ["10.0.0.2"]
+    assert not pub_ok[0]["tag"].startswith("[")
 

@@ -57,7 +57,9 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   `proxy-ok-chain.txt`, `proxy-alive-direct.txt`, `proxy-alive-chain.txt`;
   пустые списки пишутся как `[]\n`; при `--private-include-public` /
   `PROXY_PROBE_PRIVATE_INCLUDE_PUBLIC=true` в `data/private/` дополнительно
-  включаются `public`-узлы после `private`-узлов), с независимой синхронизацией
+  включаются `public`-узлы после `private`-узлов, при этом в `data/private/`
+  приватные узлы маркируются префиксом `[🔒]`, а в `data/public/` бейджи
+  рейтинга и капчи отключены), с независимой синхронизацией
   в `PROXY_PROBE_GIST_PRIVATE_ID` / `PROXY_PROBE_GIST_PUBLIC_ID` и автогенерацией
   `README.md` в каждом Gist (вечные `raw/`-ссылки без commit SHA, счётчики
   профилей и гибридные QR-коды: локальный Unicode QR через `segno` для

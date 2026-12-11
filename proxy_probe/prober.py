@@ -835,6 +835,21 @@ def _normalize_timeouts(timeouts: ProbeTimeouts | dict[str, float] | None) -> Pr
     return ProbeTimeouts()
 
 
+def scale_chain_timeouts(timeouts: ProbeTimeouts, *, via_chain: bool) -> ProbeTimeouts:
+    """Масштабирует сетевые таймауты для двойной цепочки Stage 3, не замедляя прямой Stage 1."""
+    if not via_chain:
+        return timeouts
+    return ProbeTimeouts(
+        start=timeouts.start,
+        preflight=max(timeouts.preflight * 1.5, 7.5),
+        payload=max(timeouts.payload * 2.0, 12.0),
+        geo_precheck=max(timeouts.geo_precheck * 2.5, 20.0),
+        probe=timeouts.probe,
+        geo=max(timeouts.geo * 1.5, 12.0),
+        web_check=timeouts.web_check,
+    )
+
+
 def _format_engine_tail(buf: deque[str] | None, limit: int = 5) -> str:
     if not buf:
         return ""
@@ -998,6 +1013,7 @@ def _probe_open_liveness_port(
     if _is_cancelled(stop_event):
         return ProbeOutcome(result=RESULT_DEAD, note="проверка отменена", via_chain=via_chain)
 
+    tm = scale_chain_timeouts(tm, via_chain=via_chain)
     t_pf0 = time.perf_counter()
     if not preflight_check(port, timeout=tm.preflight):
         lat_ms = int((time.perf_counter() - t_pf0) * 1000)
@@ -1442,6 +1458,7 @@ def _probe_agy_on_open_port(
     check_web: bool,
     geo_cache: IpGeoCheckCache | None = None,
 ) -> ProbeOutcome:
+    tm = scale_chain_timeouts(tm, via_chain=base_outcome.via_chain)
     if use_geo_precheck:
         if geo_cache is not None and base_outcome.ip_out:
             pre = geo_cache.get_or_probe(

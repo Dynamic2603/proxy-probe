@@ -7,9 +7,12 @@ from proxy_probe.cache import ResultCache
 from proxy_probe.chain import build_chain_bridge_config, select_chain_proxies
 from proxy_probe.cli import RuntimeContext, _execute_probe_pool, _sync_and_save_cache
 from proxy_probe.models import (
+    RESULT_ALIVE,
+    RESULT_BLOCK,
     RESULT_DEAD,
     RESULT_OK,
     STATE_ACTIVE,
+    STATE_DEGRADED,
     EngineType,
     ProbeOutcome,
     ProbeTimeouts,
@@ -169,7 +172,7 @@ def test_execute_probe_pool_marks_dpi_candidates_skipped_on_bridge_start_error(t
     assert direct_ok.cache_key not in summary.stage3_skipped_keys
 
 
-def test_select_chain_proxies_prefers_public_over_private_with_fallback() -> None:
+def test_select_chain_proxies_prefers_quality_and_excludes_degraded_and_block() -> None:
     priv_fast = _make_vless_server("10.0.0.1", latency_ms=20)
     priv_fast.score = 95
     priv_fast.visibilities = (Visibility.PRIVATE,)
@@ -178,14 +181,61 @@ def test_select_chain_proxies_prefers_public_over_private_with_fallback() -> Non
     pub_slower.score = 70
     pub_slower.visibilities = (Visibility.PUBLIC,)
 
-    selected_one = select_chain_proxies([priv_fast, pub_slower], top_n=1)
-    assert [s.server for s in selected_one] == ["10.0.0.2"]
+    pub_alive_fast = _make_vless_server("10.0.0.3", latency_ms=10, result=RESULT_ALIVE)
+    pub_alive_fast.score = 0
+    pub_alive_fast.visibilities = (Visibility.PUBLIC,)
 
-    selected_two = select_chain_proxies([priv_fast, pub_slower], top_n=2)
-    assert [s.server for s in selected_two] == ["10.0.0.2", "10.0.0.1"]
+    pub_degraded = _make_vless_server("10.0.0.4", latency_ms=15, result=RESULT_OK)
+    pub_degraded.state = STATE_DEGRADED
+    pub_degraded.score = 99
+    pub_degraded.visibilities = (Visibility.PUBLIC,)
 
-    selected_priv_fallback = select_chain_proxies([priv_fast], top_n=2)
-    assert [s.server for s in selected_priv_fallback] == ["10.0.0.1"]
+    pub_blocked = _make_vless_server("10.0.0.5", latency_ms=12, result=RESULT_BLOCK)
+    pub_blocked.score = 0
+    pub_blocked.visibilities = (Visibility.PUBLIC,)
+
+    pool = [pub_blocked, pub_degraded, pub_alive_fast, pub_slower, priv_fast]
+    selected_one = select_chain_proxies(pool, top_n=1)
+    assert [s.server for s in selected_one] == ["10.0.0.1"]
+
+    selected_all = select_chain_proxies(pool, top_n=5)
+    assert [s.server for s in selected_all] == ["10.0.0.1", "10.0.0.2"]
+
+    priv_tie = _make_vless_server("10.0.0.6", latency_ms=100)
+    priv_tie.score = 70
+    priv_tie.visibilities = (Visibility.PRIVATE,)
+    pub_tie = _make_vless_server("10.0.0.7", latency_ms=100)
+    pub_tie.score = 70
+    pub_tie.visibilities = (Visibility.PUBLIC,)
+    assert [s.server for s in select_chain_proxies([priv_tie, pub_tie], top_n=1)] == ["10.0.0.7"]
+
+
+def test_select_chain_proxies_uses_xray_ok_when_no_active_singbox_ok() -> None:
+    sb_alive = _make_vless_server("10.0.1.1", latency_ms=30, result=RESULT_ALIVE)
+    sb_alive.visibilities = (Visibility.PUBLIC,)
+
+    sb_degraded_ok = _make_vless_server("10.0.1.2", latency_ms=25, result=RESULT_OK)
+    sb_degraded_ok.state = STATE_DEGRADED
+    sb_degraded_ok.visibilities = (Visibility.PUBLIC,)
+
+    xr_active_ok = Server(
+        group_id=1,
+        group_name="Priv",
+        name="xr-ok",
+        engine=EngineType.XRAY,
+        server="10.0.1.3",
+        server_port=443,
+        import_obj={"protocol": "vless", "settings": {"address": "10.0.1.3", "port": 443}},
+        source="fresh",
+        result=RESULT_OK,
+        latency_ms=80,
+        score=75,
+        state=STATE_ACTIVE,
+        visibilities=(Visibility.PRIVATE,),
+    )
+
+    selected = select_chain_proxies([sb_alive, sb_degraded_ok, xr_active_ok], top_n=5)
+    assert [s.server for s in selected] == ["10.0.1.3"]
 
 
 def test_probe_open_liveness_port_logs_engine_tail_on_preflight_and_payload_fail() -> None:

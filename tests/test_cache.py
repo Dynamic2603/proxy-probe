@@ -511,3 +511,49 @@ def test_prune_expired_dead(tmp_path: Path) -> None:
     assert "old_dead" in cache_forever.entries
 
 
+def test_degraded_dead_uses_alive_ttl(tmp_path: Path) -> None:
+    from proxy_probe.models import RESULT_ALIVE, STATE_DEAD, STATE_DEGRADED
+
+    now = _dt.datetime(2026, 12, 11, 12, 0, 0)
+    checked_ts = now.isoformat(timespec="seconds")
+
+    cache = ResultCache(
+        path=tmp_path / "results.json",
+        ttl_map={RESULT_OK: 10800, RESULT_ALIVE: 10800, RESULT_DEAD: 86400},
+    )
+    cache.entries = {
+        "deg_dead": {
+            "checked": checked_ts,
+            "result": RESULT_DEAD,
+            "state": STATE_DEGRADED,
+            "ok_count": 2,
+            "consecutive_fails": 1,
+        },
+        "final_dead": {
+            "checked": checked_ts,
+            "result": RESULT_DEAD,
+            "state": STATE_DEAD,
+        },
+    }
+
+    t_4h = now + _dt.timedelta(hours=4)
+    assert cache.get_valid("deg_dead", now=t_4h) is None
+    assert cache.get_valid("final_dead", now=t_4h) is not None
+    assert cache.prune_expired_dead(now=t_4h) == 0
+    assert "deg_dead" in cache.entries
+
+    cache_inf_alive = ResultCache(
+        path=tmp_path / "inf_alive.json",
+        ttl_map={RESULT_ALIVE: 0, RESULT_DEAD: 86400},
+    )
+    cache_inf_alive.entries = {
+        "deg_dead": {
+            "checked": checked_ts,
+            "result": RESULT_DEAD,
+            "state": STATE_DEGRADED,
+        }
+    }
+    assert cache_inf_alive.get_valid("deg_dead", now=t_4h) is not None
+    assert cache_inf_alive.get_valid("deg_dead", now=now + _dt.timedelta(hours=25)) is None
+
+

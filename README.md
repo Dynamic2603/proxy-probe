@@ -202,9 +202,11 @@ Supported variables:
      `results.json` while preserving `AGY-OK`, `ALIVE`, and `AGY-BLOCK`.
    - TTL per status: OK --- 3 days, ALIVE --- 3 days, BLOCK --- 3 days, DEAD ---
      1 day (`--ttl-ok`, `--ttl-alive`, `--ttl-blocked`, `--ttl-dead` or
-     `PROXY_PROBE_TTL_{OK,ALIVE,BLOCKED,DEAD}`; 0 = never expires;
-     `deploy/systemd/proxy-probe.service` uses `10800` s = 3 h for live statuses
-     so 4 h timer runs accumulate `ok_count`). Note that `AGY-OK` / `AGY-BLOCK`
+     `PROXY_PROBE_TTL_{OK,ALIVE,BLOCKED,DEAD}`; 0 = never expires; `STATE_DEGRADED`
+     entries with `DEAD` use `ttl_alive` when `> 0` so transient bridge errors
+     re-probe in the next cycle; `deploy/systemd/proxy-probe.service` uses
+     `10800` s = 3 h for live statuses so 4 h timer runs accumulate
+     `ok_count`). Note that `AGY-OK` / `AGY-BLOCK`
      characterizes **Google's internal egress IP geolocation / reputation for
      Gemini**, whereas client-to-proxy passability through ISP DPI/TSPU is
      verified independently by Stage 1 payload checks and Stage 3 chaining.
@@ -271,20 +273,24 @@ Supported variables:
      Stage 0 L4 TCP-dead endpoints through the bridge via `probe_tcp_via_socks5`
      (`Stage 3a: Chain TCP`) to rescue VPS nodes blocked by TSPU at the
      IP/subnet level.
-   - `ChainBridge` launches a single in-memory `sing-box` instance with a native
-     `urltest` group over the top-5 fastest freshly verified direct
-     non-WireGuard proxies (`--chain-top 5`, prioritizing `public` hops over
-     `private` to preserve private quotas, or explicit selection via
-     `--chain-proxy <index|host:port|name>`). If the bridge fails to start or no
-     entry hop is available, `dpi_candidates` are protected from being cached as
-     `DEAD`.
+   - `ChainBridge` launches a single in-memory `sing-box` `urltest` group over
+     up to 5 verified direct non-WireGuard proxies (`--chain-top 5`) or an
+     explicit proxy (`--chain-proxy <index|host:port|name>`). Auto-selection
+     excludes `STATE_DEGRADED` and `AGY-BLOCK` nodes whenever `ACTIVE` nodes
+     exist, ranks `ACTIVE` `AGY-OK`, reliability score, and latency above
+     `public` visibility (tie-breaker only), and falls back to an `ACTIVE`
+     `Xray` `AGY-OK` hop if no `ACTIVE` `sing-box` `AGY-OK` hop is available. If
+     the bridge fails to start or no entry hop is available, `dpi_candidates` are
+     protected from being cached as `DEAD`.
    - `VLESS` links with `security=reality` or `type=xhttp` are routed to `Xray`,
      while `VLESS + TLS` stays on `sing-box`.
-   - Stage 3a verifies `gstatic.com/generate_204` (`proxy-alive-chain.txt`, and
-     `proxy-ok-chain.txt` directly in `tokenless` mode) using batch
-     multi-inbound sandboxes and endpoint representative filtering through the
-     bridge; under `--stage2-mode agy`, Stage 3b verifies Gemini API
-     (`proxy-ok-chain.txt`).
+   - Stage 3a verifies `gstatic.com/generate_204`, `>= 64 KB` payload transfer,
+     and `gemini.google.com` region checks (`proxy-alive-chain.txt`, and
+     `proxy-ok-chain.txt` directly in `tokenless` mode) with scaled double-hop
+     timeouts (`preflight >= 1.5x / 7.5 s`, `payload >= 2x / 12 s`,
+     `geo_precheck >= 2.5x / 20 s`) via batch multi-inbound sandboxes and
+     endpoint representative filtering; under `--stage2-mode agy`, Stage 3b
+     verifies Gemini API (`proxy-ok-chain.txt`).
    - Rescued servers are exported to `proxy-ok-chain.txt` /
      `proxy-alive-chain.txt` (`via_chain=True`); if a previously chained server
      later passes Stage 1 directly, its `via_chain` flag is automatically

@@ -96,6 +96,9 @@ copy .env.example .env
   `--no-private-include-public`, по умолчанию `false`).
 - `GITHUB_TOKEN`: Personal Access Token GitHub (с правом `gist`; обязателен при
   использовании `--gist-private`/`--gist-public` или `PROXY_PROBE_GIST_*_ID`).
+- `GEMINI_API_KEY` (или `GOOGLE_API_KEY`): ключ Gemini API для режима
+  `--stage2-mode api-key` (проверка геоблока через
+  `GET /v1beta/models?pageSize=1` без расхода токенов генерации).
 - `AGY_BIN`: путь к исполняемому файлу `agy.exe`.
 - `AGY_MODEL`: предпочтительная Flash-модель Gemini (например,
   `gemini-2.5-flash-lite`).
@@ -120,11 +123,13 @@ copy .env.example .env
 
 ## Нюансы и ограничения
 
-1. **TOS и безтокенный режим**: прямых вызовов API с извлечёнными OAuth-токенами
-   нет --- в режиме `--stage2-mode agy` (по умолчанию) используется штатный
-   бинарник `agy`, а в `--stage2-mode tokenless` выполняется только
-   неавторизованный запрос к `gemini.google.com/app?hl=en` с Chrome uTLS
-   (`curl_cffi`).
+1. **TOS, безтокенный режим и режим с API-ключом**: прямых вызовов API с
+   извлечёнными OAuth-токенами нет --- в режиме `--stage2-mode agy` (по
+   умолчанию) используется штатный бинарник `agy`, в `--stage2-mode tokenless`
+   выполняется неавторизованный запрос к `gemini.google.com/app?hl=en` с Chrome
+   uTLS (`curl_cffi`), а в `--stage2-mode api-key` вызывается официальный
+   метаданный эндпоинт `GET /v1beta/models?pageSize=1` с пользовательским
+   `GEMINI_API_KEY` (0 токенов генерации).
 
 2. **Режим TUN (VPN) в Throne искажает прогон**: переменные системного прокси
    (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`) автоматически очищаются перед
@@ -273,8 +278,14 @@ copy .env.example .env
      базе Cloudflare Workers/Pages (кроме WireGuard/WARP, из-за ротации общих
      egress IP), узлы с капчей (`[captcha]`) или сбоем TLS остаются в `ALIVE`
      (`proxy-alive-*`).
+   - При `--stage2-mode api-key` (требует `GEMINI_API_KEY` или `GOOGLE_API_KEY`
+     в `.env`/окружении) Stage 1/3a вызывает `GET /v1beta/models?pageSize=1`
+     через Chrome uTLS (`IpGeoCheckCache` по `ip_out`, 0 токенов инференса):
+     `200` даёт `AGY-OK`, `400 FAILED_PRECONDITION` (`User location is not
+     supported`) даёт `AGY-BLOCK`, а ошибки ключа/лимита/TLS и Cloudflare
+     Workers/Pages остаются в `ALIVE`.
    - Флаги управления: `--no-geo-precheck`, `--geo-precheck-timeout` (по
-     умолчанию `8.0` с), `--stage2-mode {agy,tokenless}`, `--check-web`.
+     умолчанию `8.0` с), `--stage2-mode {agy,tokenless,api-key}`, `--check-web`.
 
 9. **Каскадная проверка через цепочку прокси (Stage 3 Proxy Chaining)**:
    - Для серверов, у которых TCP-порт открыт (прошли Stage 0), но туннель или

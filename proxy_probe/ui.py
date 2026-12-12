@@ -291,6 +291,10 @@ def prompt_probe_options_interactive(
                     value=Stage2Mode.TOKENLESS.value,
                     name="tokenless (безтокенная проверка Chrome uTLS gemini.google.com)",
                 ),
+                Choice(
+                    value=Stage2Mode.API_KEY.value,
+                    name="api-key (проверка Gemini API models.list с GEMINI_API_KEY без расхода токенов)",
+                ),
             ],
             default=default_stage2_mode.value,
             cycle=True,

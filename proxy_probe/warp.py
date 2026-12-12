@@ -697,6 +697,7 @@ def generate_and_probe_warp_candidates(
     use_geo_precheck: bool = False,
     stage2_mode: Stage2Mode = Stage2Mode.AGY,
     geo_cache: IpGeoCheckCache | None = None,
+    gemini_api_key: str = "",
     workers: int = 3,
     group_id: int = 0,
     group_name: str = "warp-awg",
@@ -774,6 +775,7 @@ def generate_and_probe_warp_candidates(
             use_payload_check=use_payload_check,
             stage2_mode=stage2_mode,
             geo_cache=geo_cache,
+            gemini_api_key=gemini_api_key,
         )
         first_outcome, *_ = outcomes
         return first_outcome

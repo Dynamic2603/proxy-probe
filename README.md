@@ -95,6 +95,9 @@ Supported variables:
   `--no-private-include-public`, default: `false`).
 - `GITHUB_TOKEN`: GitHub Personal Access Token (with `gist` scope; required when
   `--gist-private`/`--gist-public` or `PROXY_PROBE_GIST_*_ID` is used).
+- `GEMINI_API_KEY` (or `GOOGLE_API_KEY`): Gemini API key for
+  `--stage2-mode api-key` (geoblock check via `GET /v1beta/models?pageSize=1`
+  with zero inference token usage).
 - `AGY_BIN`: Path to `agy.exe`.
 - `AGY_MODEL`: Specific Gemini model preference (e.g. `gemini-2.5-flash-lite`).
 - `THRONE_DIR`: Custom path to Throne data directory.
@@ -117,11 +120,13 @@ Supported variables:
 
 ## Caveats and Constraints
 
-1. **Terms of Service & Tokenless Mode**: No direct API calls using extracted
-   OAuth tokens --- `--stage2-mode agy` (default) uses the authentic `agy` CLI
-   with your real signed-in account, while `--stage2-mode tokenless` relies
+1. **Terms of Service, Tokenless & API-Key Modes**: No direct API calls using
+   extracted OAuth tokens --- `--stage2-mode agy` (default) uses the authentic
+   `agy` CLI with your real signed-in account, `--stage2-mode tokenless` relies
    solely on unauthenticated `gemini.google.com/app?hl=en` region detection via
-   Chrome uTLS (`curl_cffi`).
+   Chrome uTLS (`curl_cffi`), and `--stage2-mode api-key` calls the official
+   `GET /v1beta/models?pageSize=1` metadata endpoint using your own
+   `GEMINI_API_KEY` (zero inference tokens).
 
 2. **Throne TUN (VPN) Mode Interference**: System proxy environment variables
    (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`) are automatically stripped before
@@ -265,8 +270,15 @@ Supported variables:
      Workers/Pages proxies (except WireGuard/WARP, due to rotating shared egress
      IPs), `CAPTCHA` (`[captcha]`), and TLS/indeterminate responses remain
      `ALIVE` in `proxy-alive-*`.
+   - Under `--stage2-mode api-key` (requires `GEMINI_API_KEY` or
+     `GOOGLE_API_KEY` in `.env`/environment), Stage 1/3a queries
+     `GET /v1beta/models?pageSize=1` via Chrome uTLS (`IpGeoCheckCache` per
+     `ip_out`, zero inference tokens): `200` becomes `AGY-OK`,
+     `400 FAILED_PRECONDITION` (`User location is not supported`) becomes
+     `AGY-BLOCK`, while key/rate-limit/TLS errors and Cloudflare Workers/Pages
+     remain `ALIVE`.
    - Control flags: `--no-geo-precheck`, `--geo-precheck-timeout` (default `8.0`
-     s), `--stage2-mode {agy,tokenless}`, `--check-web`.
+     s), `--stage2-mode {agy,tokenless,api-key}`, `--check-web`.
 
 9. **Proxy Chaining Retry (Stage 3 Chain Bridge)**:
    - Servers whose TCP port is open (passed Stage 0) but whose tunnel handshake

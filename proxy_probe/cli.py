@@ -26,7 +26,7 @@ from loguru import logger
 from .cache import ResultCache, default_cache_path
 from .chain import DEFAULT_CHAIN_TOP, ChainBridge, select_chain_proxies
 from .conf import LOCAL_CONF_GROUP_ID, default_conf_dir, load_conf_servers
-from .engines import alloc_port, default_data_dir, ensure_binaries
+from .engines import alloc_port, default_data_dir, ensure_binaries, project_root
 from .gist import GistSyncResult, mask_gist_id, resolve_gist_targets, sync_files_to_gist
 from .logging import (
     ProgressCheckpointTracker,
@@ -356,9 +356,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--stage2-mode",
-        choices=[Stage2Mode.AGY.value, Stage2Mode.TOKENLESS.value],
+        choices=[m.value for m in Stage2Mode],
         default=Stage2Mode.AGY.value,
-        help="режим проверки Gemini Stage 2 (agy или безтокенный tokenless)",
+        help="режим проверки Gemini Stage 2 (agy, tokenless или api-key с GEMINI_API_KEY)",
     )
     ap.add_argument(
         "--batch-size",
@@ -571,6 +571,7 @@ class RuntimeContext:
     private_include_public: bool = False
     out_dir: Path = dataclasses.field(default_factory=Path.cwd)
     stage2_mode: Stage2Mode = Stage2Mode.AGY
+    gemini_api_key: str = ""
     batch_size: int = LIVENESS_BATCH_SIZE
     auto_warp: bool = False
     warp_min: int = 5
@@ -595,6 +596,14 @@ def _resolve_log_path(args: argparse.Namespace, out_dir: Path | None) -> Path | 
 
 def _resolve_log_level(args: argparse.Namespace) -> str | None:
     return getattr(args, "log_level", None) or os.environ.get("PROXY_PROBE_LOG_LEVEL")
+
+
+def _resolve_gemini_api_key() -> str:
+    for env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        val = os.environ.get(env_name)
+        if val and val.strip():
+            return val.strip()
+    raise SystemExit("Для --stage2-mode api-key задайте GEMINI_API_KEY или GOOGLE_API_KEY в .env или окружении")
 
 
 def _resolve_ttl_value(cli_val: int | None, env_var: str, default_val: int) -> int:
@@ -676,8 +685,12 @@ def _setup_environment(
     agy_bin = ""
     agy_model: str | None = None
     initial_cb: QuotaCircuitBreaker | None = None
+    gemini_api_key = ""
     if stage2_mode == Stage2Mode.TOKENLESS:
         logger.bind(stage2_mode=stage2_mode.value).info("Выбран режим Stage 2 (Chrome TLS)")
+    elif stage2_mode == Stage2Mode.API_KEY:
+        gemini_api_key = _resolve_gemini_api_key()
+        logger.bind(stage2_mode=stage2_mode.value).info("Выбран режим Stage 2 (Gemini API Key)")
     else:
         agy_bin = _resolve_agy_bin(args.agy_bin)
         agy_model = args.agy_model or detect_best_agy_model(agy_bin, cache=cache)
@@ -763,6 +776,7 @@ def _setup_environment(
         private_include_public=private_include_public,
         out_dir=out_dir,
         stage2_mode=stage2_mode,
+        gemini_api_key=gemini_api_key,
         batch_size=max(1, int(getattr(args, "batch_size", LIVENESS_BATCH_SIZE))),
         auto_warp=bool(getattr(args, "auto_warp", False)),
         warp_min=max(0, int(getattr(args, "warp_min", 5))),
@@ -990,6 +1004,7 @@ def _liveness_batch_worker(
     use_payload_check: bool = True,
     stage2_mode: Stage2Mode = Stage2Mode.AGY,
     geo_cache: IpGeoCheckCache | None = None,
+    gemini_api_key: str = "",
 ) -> list[ProbeOutcome]:
     return run_liveness_batch(
         engine_bin=bin_path,
@@ -1004,6 +1019,7 @@ def _liveness_batch_worker(
         use_payload_check=use_payload_check,
         stage2_mode=stage2_mode,
         geo_cache=geo_cache,
+        gemini_api_key=gemini_api_key,
     )
 
 
@@ -1184,6 +1200,7 @@ def _run_liveness_stage(
     use_payload_check = bool(getattr(ctx, "use_payload_check", True))
     stage2_mode = getattr(ctx, "stage2_mode", Stage2Mode.AGY)
     geo_cache = getattr(ctx, "geo_cache", None)
+    gemini_api_key = str(getattr(ctx, "gemini_api_key", ""))
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=parallel_batches)
 
     def _submit_batch(srv_batch: list[Server]) -> concurrent.futures.Future[list[ProbeOutcome]]:
@@ -1205,6 +1222,7 @@ def _run_liveness_stage(
             use_payload_check=use_payload_check,
             stage2_mode=stage2_mode,
             geo_cache=geo_cache,
+            gemini_api_key=gemini_api_key,
         )
 
     def _apply_outcome(server: Server, outcome: ProbeOutcome) -> None:
@@ -1612,6 +1630,7 @@ def _execute_probe_pool(
                     use_geo_precheck=bool(getattr(ctx, "use_geo_precheck", True)),
                     stage2_mode=stage2_mode,
                     geo_cache=getattr(ctx, "geo_cache", None),
+                    gemini_api_key=str(getattr(ctx, "gemini_api_key", "")),
                     workers=int(getattr(ctx, "warp_workers", 1)),
                     group_id=WARP_GROUP_ID,
                     group_name="WARP (локальный)",
@@ -2253,7 +2272,7 @@ def _has_direct_cli_mode(args: argparse.Namespace, raw_argv: list[str]) -> bool:
         or bool(getattr(args, "sub_url_public", None))
         or getattr(args, "include_pool", False)
         or getattr(args, "auto_warp", False)
-        or getattr(args, "stage2_mode", Stage2Mode.AGY.value) == Stage2Mode.TOKENLESS.value
+        or getattr(args, "stage2_mode", Stage2Mode.AGY.value) != Stage2Mode.AGY.value
     ):
         return True
     return bool(raw_argv)
@@ -2291,6 +2310,9 @@ def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(raw_argv)
     with contextlib.suppress(OSError):
         load_dotenv()
+        env_fallback = project_root() / ".env"
+        if env_fallback.is_file():
+            load_dotenv(env_fallback)
 
     for stream in (sys.stdout, sys.stderr):
         recfg = getattr(stream, "reconfigure", None)

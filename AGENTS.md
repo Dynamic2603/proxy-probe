@@ -34,8 +34,10 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   представителей `(server, server_port, sni)` по `gstatic.com/generate_204` +
   скачивание `>= 64 КБ` несжатого payload против обрыва ТСПУ + гео по `tm.geo` и
   `geo_precheck` через `curl_cffi` Chrome uTLS) -> `Stage 2` (`agy` с
-  дедупликацией по `ip_out` и защитой `QuotaCircuitBreaker` либо безтокенный
-  `tokenless`) -> `Stage 3` (`ChainBridge` для узлов, сброшенных DPI на Stage 1,
+  дедупликацией по `ip_out` и защитой `QuotaCircuitBreaker`, безтокенный
+  `tokenless` либо `api-key` через `GET /v1beta/models?pageSize=1` с
+  `GEMINI_API_KEY` без расхода токенов генерации) -> `Stage 3` (`ChainBridge`
+  для узлов, сброшенных DPI на Stage 1,
   и опционально `--chain-tcp-dead`, с масштабированием сетевых таймаутов через
   `scale_chain_timeouts` под двойную цепочку).
 - Парсинг и оркестрация (`parsers.py`, `orchestrator.py`): онлайн-подписки

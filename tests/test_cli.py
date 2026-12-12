@@ -1454,3 +1454,38 @@ def test_cli_private_include_public_flag_and_env(tmp_path: Path, monkeypatch: An
     assert [x["server"] for x in priv_ok] == ["10.0.0.1", "10.0.0.2"]
     assert [x["server"] for x in pub_ok] == ["10.0.0.2"]
 
+
+def test_setup_environment_api_key_mode_and_missing_key(tmp_path: Path, monkeypatch: Any) -> None:
+    import pytest
+
+    from proxy_probe.cli import _has_direct_cli_mode, _setup_environment
+    from proxy_probe.models import Stage2Mode
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    parser = build_arg_parser()
+    args_missing = parser.parse_args(["--stage2-mode", "api-key", "--out", str(tmp_path), "--no-cache"])
+    assert _has_direct_cli_mode(args_missing, []) is True
+
+    with (
+        patch("proxy_probe.cli._resolve_agy_bin", side_effect=AssertionError("agy must not be resolved")),
+        patch("proxy_probe.cli.check_agy_health", side_effect=AssertionError("agy health must not run")),
+        pytest.raises(SystemExit, match="GEMINI_API_KEY"),
+    ):
+        _setup_environment(args_missing)
+
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-cli-key")  # pragma: allowlist secret
+    args_ok = parser.parse_args(["--stage2-mode", "api-key", "--out", str(tmp_path), "--no-cache"])
+    with (
+        patch("proxy_probe.cli._resolve_agy_bin", side_effect=AssertionError("agy must not be resolved")),
+        patch("proxy_probe.cli.check_agy_health", side_effect=AssertionError("agy health must not run")),
+        patch("proxy_probe.cli.detect_throne_versions", return_value=ThroneVersions("1.14.7", "26.11.9")),
+        patch("proxy_probe.cli.ensure_binaries", return_value=EngineBinaries(Path("sb"), Path("xr"))),
+    ):
+        ctx = _setup_environment(args_ok)
+
+    assert ctx.stage2_mode == Stage2Mode.API_KEY
+    assert ctx.gemini_api_key == "synthetic-cli-key"  # pragma: allowlist secret
+    assert ctx.agy_bin == ""
+

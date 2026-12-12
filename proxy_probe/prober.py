@@ -42,6 +42,7 @@ from .models import (
     BLOCK_MARKERS,
     DEAD_PATTERNS,
     GEMINI_APP_URL,
+    GEMINI_MODELS_LIST_URL,
     LIVENESS_URL,
     PAYLOAD_CHECK_MIN_BYTES,
     PAYLOAD_CHECK_URLS,
@@ -769,6 +770,125 @@ def geo_precheck(port: int, timeout: float = 8.0) -> GeoCheckResult:
     )
 
 
+def parse_gemini_models_response(
+    status_code: int,
+    body: str,
+    error: str = "",
+) -> GeoCheckResult:
+    """Разбирает ответ GET /v1beta/models?pageSize=1 по наличию геоблока Google."""
+    if status_code == 0:
+        reason = error.strip()[:120] if error.strip() else "connection failed"
+        return GeoCheckResult(
+            blocked=False,
+            reason=reason,
+            status=GeminiGeoStatus.INDETERMINATE,
+        )
+
+    if status_code == 200:
+        try:
+            data = json.loads(body)
+        except json.JSONDecodeError:
+            return GeoCheckResult(
+                blocked=False,
+                reason="некорректный JSON (http 200)",
+                status=GeminiGeoStatus.INDETERMINATE,
+            )
+        if isinstance(data, dict) and isinstance(data.get("models", []), list) and "error" not in data:
+            return GeoCheckResult(
+                blocked=False,
+                reason="api-key (200)",
+                status=GeminiGeoStatus.ALLOWED,
+            )
+        return GeoCheckResult(
+            blocked=False,
+            reason="неожиданный ответ models.list",
+            status=GeminiGeoStatus.INDETERMINATE,
+        )
+
+    body_lower = body.lower()
+    err_status = ""
+    err_msg = ""
+    if body.strip():
+        with contextlib.suppress(json.JSONDecodeError, TypeError, AttributeError):
+            parsed = json.loads(body)
+            if isinstance(parsed, dict) and isinstance(err := parsed.get("error"), dict):
+                err_status = str(err.get("status") or "").strip().upper()
+                err_msg = str(err.get("message") or "").strip()
+
+    if err_status == "FAILED_PRECONDITION" or "user location is not supported" in body_lower:
+        return GeoCheckResult(
+            blocked=True,
+            reason=err_msg[:120] or "User location is not supported",
+            status=GeminiGeoStatus.BLOCKED,
+        )
+
+    if status_code == 429 or err_status == "RESOURCE_EXHAUSTED":
+        return GeoCheckResult(
+            blocked=False,
+            reason="rate limit (http 429)",
+            status=GeminiGeoStatus.INDETERMINATE,
+        )
+
+    if status_code in (400, 401, 403):
+        tag = err_status or f"http {status_code}"
+        return GeoCheckResult(
+            blocked=False,
+            reason=f"api-key ошибка ({tag})",
+            status=GeminiGeoStatus.INDETERMINATE,
+        )
+
+    return GeoCheckResult(
+        blocked=False,
+        reason=f"api-key http {status_code}",
+        status=GeminiGeoStatus.INDETERMINATE,
+    )
+
+
+def fetch_gemini_models_chrome_utls(
+    port: int,
+    api_key: str,
+    timeout: float = 8.0,
+) -> HttpTunnelResponse:
+    """Выполняет запрос GET /v1beta/models?pageSize=1 с Chrome TLS через прокси-туннель."""
+    clean_key = api_key.strip()
+    if not clean_key:
+        return HttpTunnelResponse(status_code=0, body="", headers={}, error="missing api key")
+    proxy_url = f"http://127.0.0.1:{port}"
+    try:
+        resp = cffi_requests.get(
+            GEMINI_MODELS_LIST_URL,
+            impersonate="chrome",
+            headers={"x-goog-api-key": clean_key},
+            proxies={"http": proxy_url, "https": proxy_url},
+            timeout=timeout,
+            allow_redirects=False,
+        )
+        resp_headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+        return HttpTunnelResponse(
+            status_code=int(resp.status_code),
+            body=str(resp.text or ""),
+            headers=resp_headers,
+            final_url=str(resp.url or GEMINI_MODELS_LIST_URL),
+        )
+    except (cffi_requests.RequestsError, OSError, ValueError) as exc:
+        err_msg = str(exc).replace(clean_key, "***")
+        return HttpTunnelResponse(status_code=0, body="", headers={}, error=err_msg)
+
+
+def api_key_geo_check(
+    port: int,
+    api_key: str,
+    timeout: float = 8.0,
+) -> GeoCheckResult:
+    """Проверяет геоблок Google через GET /v1beta/models?pageSize=1 с API-ключом."""
+    resp = fetch_gemini_models_chrome_utls(port, api_key, timeout=timeout)
+    return parse_gemini_models_response(
+        status_code=resp.status_code,
+        body=resp.body,
+        error=resp.error,
+    )
+
+
 def web_probe(port: int, timeout: float = 3.5) -> WebProbeResult:
     """Проверяет веб-доступность gemini.google.com и выявляет капчу Google."""
     resp = tunnel_http_request(
@@ -1008,6 +1128,7 @@ def _probe_open_liveness_port(
     stage2_mode: Stage2Mode = Stage2Mode.AGY,
     geo_cache: IpGeoCheckCache | None = None,
     engine_logs: deque[str] | None = None,
+    gemini_api_key: str = "",
 ) -> ProbeOutcome:
     """Проверяет открытый порт песочницы: generate_204, payload >= 64 КБ, гео и (опционально) geo_precheck."""
     if _is_cancelled(stop_event):
@@ -1064,14 +1185,17 @@ def _probe_open_liveness_port(
         ingress_country_code = ingress_geo.country_code
         ingress_ip = ingress_geo.ip
 
-    if use_geo_precheck:
-        if stage2_mode == Stage2Mode.TOKENLESS and _is_cloudflare_worker_proxy(import_obj, geo_res.org):
+    if use_geo_precheck or stage2_mode == Stage2Mode.API_KEY:
+        if (
+            stage2_mode in (Stage2Mode.TOKENLESS, Stage2Mode.API_KEY)
+            and _is_cloudflare_worker_proxy(import_obj, geo_res.org)
+        ):
             logger.bind(
-                stage="tokenless",
+                stage=stage2_mode.value,
                 ip_out=geo_res.ip_out,
                 org=geo_res.org,
                 via_chain=via_chain,
-            ).debug("Пропуск tokenless AGY-OK для Cloudflare Workers/Pages")
+            ).debug("Пропуск AGY-OK для Cloudflare Workers/Pages")
             return ProbeOutcome(
                 result=RESULT_ALIVE,
                 note="туннель жив (нестабильный egress Cloudflare Workers/Pages)",
@@ -1086,7 +1210,15 @@ def _probe_open_liveness_port(
                 via_chain=via_chain,
             )
 
-        if geo_cache is not None and geo_res.ip_out:
+        if stage2_mode == Stage2Mode.API_KEY:
+            if geo_cache is not None and geo_res.ip_out:
+                pre = geo_cache.get_or_probe(
+                    geo_res.ip_out,
+                    lambda: api_key_geo_check(port, gemini_api_key, tm.geo_precheck),
+                )
+            else:
+                pre = api_key_geo_check(port, gemini_api_key, tm.geo_precheck)
+        elif geo_cache is not None and geo_res.ip_out:
             pre = geo_cache.get_or_probe(
                 geo_res.ip_out,
                 lambda: geo_precheck(port, tm.geo_precheck),
@@ -1095,8 +1227,9 @@ def _probe_open_liveness_port(
             pre = geo_precheck(port, tm.geo_precheck)
 
         if pre.status == GeminiGeoStatus.BLOCKED or pre.blocked:
+            block_tag = "api-key" if stage2_mode == Stage2Mode.API_KEY else "быстрый precheck"
             logger.bind(
-                stage="geo_precheck",
+                stage=stage2_mode.value if stage2_mode == Stage2Mode.API_KEY else "geo_precheck",
                 ip_out=geo_res.ip_out,
                 region=pre.region,
                 reason=pre.reason,
@@ -1104,7 +1237,7 @@ def _probe_open_liveness_port(
             ).debug("Геоблок Gemini на precheck")
             return ProbeOutcome(
                 result=RESULT_BLOCK,
-                note=f"геоблок (быстрый precheck: {pre.reason})",
+                note=f"геоблок ({block_tag}: {pre.reason})",
                 latency_ms=tunnel_latency_ms,
                 country=geo_res.country,
                 ip_out=geo_res.ip_out,
@@ -1117,20 +1250,24 @@ def _probe_open_liveness_port(
                 via_chain=via_chain,
             )
 
-        if stage2_mode == Stage2Mode.TOKENLESS:
+        if stage2_mode in (Stage2Mode.TOKENLESS, Stage2Mode.API_KEY):
             logger.bind(
-                stage="tokenless",
+                stage=stage2_mode.value,
                 ip_out=geo_res.ip_out,
                 region=pre.region,
                 status=pre.status.value,
                 via_chain=via_chain,
-            ).debug("Результат tokenless-проверки")
+            ).debug("Результат Stage 2 проверки")
             if pre.status == GeminiGeoStatus.ALLOWED:
-                ok_note = (
-                    f"gemini-utls ({pre.region}) [chain]"
-                    if via_chain
-                    else f"gemini-utls ({pre.region})"
-                )
+                if stage2_mode == Stage2Mode.API_KEY:
+                    ok_label = geo_res.country_code or "OK"
+                    ok_note = f"gemini-api ({ok_label}) [chain]" if via_chain else f"gemini-api ({ok_label})"
+                else:
+                    ok_note = (
+                        f"gemini-utls ({pre.region}) [chain]"
+                        if via_chain
+                        else f"gemini-utls ({pre.region})"
+                    )
                 return ProbeOutcome(
                     result=RESULT_OK,
                     note=ok_note,
@@ -1203,6 +1340,7 @@ def run_liveness_probe(
     use_geo_precheck: bool = False,
     stage2_mode: Stage2Mode = Stage2Mode.AGY,
     geo_cache: IpGeoCheckCache | None = None,
+    gemini_api_key: str = "",
 ) -> ProbeOutcome:
     """Stage 1 / Stage 3a: проверяет одиночный туннель по LIVENESS_URL, payload >= 64 КБ и гео."""
     via_chain = chain_port is not None
@@ -1237,6 +1375,7 @@ def run_liveness_probe(
             stage2_mode=stage2_mode,
             geo_cache=geo_cache,
             engine_logs=eng_logs,
+            gemini_api_key=gemini_api_key,
         )
 
 
@@ -1253,6 +1392,7 @@ def run_liveness_batch(
     use_payload_check: bool = True,
     stage2_mode: Stage2Mode = Stage2Mode.AGY,
     geo_cache: IpGeoCheckCache | None = None,
+    gemini_api_key: str = "",
 ) -> list[ProbeOutcome]:
     """Пакетно проверяет пачку профилей в одном процессе sing-box/Xray с предвалидацией и автобисекцией."""
     if not import_objs:
@@ -1362,6 +1502,7 @@ def run_liveness_batch(
                         stage2_mode=stage2_mode,
                         geo_cache=geo_cache,
                         engine_logs=log_buffer,
+                        gemini_api_key=gemini_api_key,
                     ): orig_idx
                     for orig_idx, item, orig_obj in zip(valid_indices, batch_items, valid_objs, strict=True)
                 }
@@ -1423,6 +1564,7 @@ def run_liveness_batch(
         use_payload_check=use_payload_check,
         stage2_mode=stage2_mode,
         geo_cache=geo_cache,
+        gemini_api_key=gemini_api_key,
     )
     right_res = run_liveness_batch(
         engine_bin=engine_bin,
@@ -1437,6 +1579,7 @@ def run_liveness_batch(
         use_payload_check=use_payload_check,
         stage2_mode=stage2_mode,
         geo_cache=geo_cache,
+        gemini_api_key=gemini_api_key,
     )
     for orig_idx, sub_out in zip(valid_indices, left_res + right_res, strict=True):
         outcomes[orig_idx] = sub_out

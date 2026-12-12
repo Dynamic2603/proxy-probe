@@ -808,3 +808,144 @@ def test_probe_open_liveness_port_uses_scaled_timeouts_for_chain() -> None:
         "geo": 12.0,
         "geo_precheck": 20.0,
     }
+
+
+def test_parse_gemini_models_response_matrix() -> None:
+    import json
+
+    ok_res = prober.parse_gemini_models_response(
+        200,
+        json.dumps({"models": [{"name": "models/gemini-3.8-flash"}]}),
+    )
+    assert ok_res.status == GeminiGeoStatus.ALLOWED
+    assert ok_res.blocked is False
+
+    bad_json = prober.parse_gemini_models_response(200, "<html>portal</html>")
+    assert bad_json.status == GeminiGeoStatus.INDETERMINATE
+    assert bad_json.blocked is False
+
+    geo_blk = prober.parse_gemini_models_response(
+        400,
+        json.dumps(
+            {
+                "error": {
+                    "code": 400,
+                    "message": "User location is not supported for the API use.",
+                    "status": "FAILED_PRECONDITION",
+                }
+            }
+        ),
+    )
+    assert geo_blk.status == GeminiGeoStatus.BLOCKED
+    assert geo_blk.blocked is True
+
+    bad_key = prober.parse_gemini_models_response(
+        400,
+        json.dumps(
+            {
+                "error": {
+                    "code": 400,
+                    "message": "API key not valid.",
+                    "status": "INVALID_ARGUMENT",
+                }
+            }
+        ),
+    )
+    assert bad_key.status == GeminiGeoStatus.INDETERMINATE
+    assert bad_key.blocked is False
+
+    denied = prober.parse_gemini_models_response(
+        403,
+        json.dumps({"error": {"code": 403, "message": "Permission denied", "status": "PERMISSION_DENIED"}}),
+    )
+    assert denied.status == GeminiGeoStatus.INDETERMINATE
+    assert denied.blocked is False
+
+    rate_lim = prober.parse_gemini_models_response(
+        429,
+        json.dumps({"error": {"code": 429, "message": "Quota", "status": "RESOURCE_EXHAUSTED"}}),
+    )
+    assert rate_lim.status == GeminiGeoStatus.INDETERMINATE
+    assert rate_lim.blocked is False
+
+    conn_err = prober.parse_gemini_models_response(0, "", error="handshake timeout")
+    assert conn_err.status == GeminiGeoStatus.INDETERMINATE
+    assert conn_err.blocked is False
+
+
+def test_run_liveness_batch_api_key_mode() -> None:
+    import sys
+    from typing import Any
+    from unittest.mock import patch
+
+    objs: list[dict[str, Any]] = [
+        {"type": "vless", "server": "1.1.1.1", "server_port": 443},
+        {"type": "vless", "server": "1.1.1.1", "server_port": 8443},
+        {"type": "vless", "server": "2.2.2.2", "server_port": 443},
+        {"type": "vless", "server": "3.3.3.3", "server_port": 443},
+        {
+            "type": "vless",
+            "server": "104.21.1.1",
+            "server_port": 443,
+            "tls": {"enabled": True, "server_name": "demo.workers.dev"},
+        },
+    ]
+    ports_seq = [30201, 30202, 30203, 30204, 30205]
+    geos_by_port = {
+        30201: GeoLocation("🇵🇱 Poland", "10.0.0.1", "PL", "Warsaw", "ISP1"),
+        30202: GeoLocation("🇵🇱 Poland", "10.0.0.1", "PL", "Warsaw", "ISP1"),
+        30203: GeoLocation("🇮🇹 Italy", "10.0.0.2", "IT", "Milan", "ISP2"),
+        30204: GeoLocation("🇩🇪 Germany", "10.0.0.3", "DE", "Berlin", "ISP3"),
+        30205: GeoLocation("", "104.28.1.1", "", "", ""),
+    }
+    api_checks_by_port = {
+        30201: GeoCheckResult(blocked=False, reason="api-key (200)", status=GeminiGeoStatus.ALLOWED),
+        30202: GeoCheckResult(blocked=False, reason="api-key (200)", status=GeminiGeoStatus.ALLOWED),
+        30203: GeoCheckResult(
+            blocked=True,
+            reason="User location is not supported for the API use.",
+            status=GeminiGeoStatus.BLOCKED,
+        ),
+        30204: GeoCheckResult(
+            blocked=False,
+            reason="api-key ошибка (INVALID_ARGUMENT)",
+            status=GeminiGeoStatus.INDETERMINATE,
+        ),
+    }
+    api_calls: list[tuple[int, str]] = []
+
+    def fake_api_check(port: int, api_key: str, _timeout: float = 8.0) -> GeoCheckResult:
+        api_calls.append((port, api_key))
+        return api_checks_by_port[port]
+
+    geo_cache = prober.IpGeoCheckCache()
+    with (
+        patch("proxy_probe.prober.alloc_port", side_effect=ports_seq),
+        patch("proxy_probe.prober.wait_port", return_value=True),
+        patch("proxy_probe.prober.preflight_check", return_value=True),
+        patch("proxy_probe.prober.payload_check", return_value=PayloadCheckResult(ok=True, bytes_read=65536)),
+        patch("proxy_probe.prober.fetch_geo", side_effect=lambda p, *_a: geos_by_port[p]),
+        patch("proxy_probe.prober.api_key_geo_check", side_effect=fake_api_check),
+        patch("proxy_probe.prober.agy_probe") as mock_agy,
+    ):
+        outcomes = prober.run_liveness_batch(
+            sys.executable,
+            False,
+            objs,
+            timeouts={"start": 0.2, "geo_precheck": 8.0},
+            use_geo_precheck=False,
+            stage2_mode=Stage2Mode.API_KEY,
+            geo_cache=geo_cache,
+            gemini_api_key="synthetic-test-key",  # pragma: allowlist secret
+        )
+
+    assert len(outcomes) == 5
+    o1, o2, o3, o4, o5 = outcomes
+    assert o1.result == RESULT_OK and o1.note == "gemini-api (PL)"
+    assert o2.result == RESULT_OK and o2.note == "gemini-api (PL)"
+    assert o3.result == RESULT_BLOCK and "геоблок (api-key:" in o3.note
+    assert o4.result == RESULT_ALIVE and "INVALID_ARGUMENT" in o4.note
+    assert o5.result == RESULT_ALIVE and "Cloudflare Workers/Pages" in o5.note
+    assert len(api_calls) == 3
+    assert all(k == "synthetic-test-key" for _, k in api_calls)
+    mock_agy.assert_not_called()

@@ -1489,3 +1489,133 @@ def test_setup_environment_api_key_mode_and_missing_key(tmp_path: Path, monkeypa
     assert ctx.gemini_api_key == "synthetic-cli-key"  # pragma: allowlist secret
     assert ctx.agy_bin == ""
 
+
+def test_stage3_incremental_checkpoint_and_deferred_prune(tmp_path: Path) -> None:
+    import datetime as _dt
+    import json
+    import threading
+
+    from proxy_probe.cache import ResultCache
+    from proxy_probe.cli import _finalize_and_report, _run_liveness_stage
+    from proxy_probe.models import DEFAULT_TTLS, STATE_DEAD, ProbeTimeouts, Stage2Mode
+    from proxy_probe.prober import ProcessRegistry
+
+    cache_file = tmp_path / "results.json"
+    cache = ResultCache(path=cache_file, ttl_map=dict(DEFAULT_TTLS))
+    old_ts = (_dt.datetime.now(_dt.UTC).replace(tzinfo=None) - _dt.timedelta(hours=30)).isoformat(timespec="seconds")
+    cache.entries["expired_old_dead"] = {
+        "checked": old_ts,
+        "result": RESULT_DEAD,
+        "state": STATE_DEAD,
+    }
+    cache.save()
+
+    s_ok = Server(
+        1, "Sub", "ok1", "sing-box", "1.1.1.1", 443,
+        {"type": "vless", "server": "1.1.1.1", "server_port": 443, "uuid": "u1", "tls": {"enabled": True}},
+        "fresh", index=1,
+    )
+    s_dpi_dead = Server(
+        1, "Sub", "dpi-dead", "sing-box", "2.2.2.2", 443,
+        {"type": "vless", "server": "2.2.2.2", "server_port": 443, "uuid": "u2", "tls": {"enabled": True}},
+        "fresh", index=2,
+    )
+    s_dpi_ok = Server(
+        1, "Sub", "dpi-ok", "sing-box", "3.3.3.3", 443,
+        {"type": "vless", "server": "3.3.3.3", "server_port": 443, "uuid": "u3", "tls": {"enabled": True}},
+        "fresh", index=3,
+    )
+
+    def fake_live(
+        _bin: str, _xr: bool, objs: list[dict[str, Any]], _tm: Any, chain_port: int | None = None, **_kw: Any
+    ) -> list[ProbeOutcome]:
+        out: list[ProbeOutcome] = []
+        for obj in objs:
+            host = obj.get("server")
+            if host == "1.1.1.1" and chain_port is None:
+                out.append(ProbeOutcome(result=RESULT_OK, country_code="DE", ip_out="1.1.1.1", latency_ms=50))
+            elif host == "3.3.3.3" and chain_port is not None:
+                out.append(
+                    ProbeOutcome(
+                        result=RESULT_OK,
+                        country_code="NL",
+                        ip_out="3.3.3.3",
+                        latency_ms=110,
+                        via_chain=True,
+                    )
+                )
+            else:
+                out.append(ProbeOutcome(result=RESULT_DEAD, note="preflight: туннель не пропускает трафик"))
+        return out
+
+    mock_bridge = MagicMock()
+    mock_bridge.__enter__.return_value.port = 20960
+    ctx = make_runtime_context(
+        cache=cache,
+        cache_path=cache_file,
+        out_dir=tmp_path,
+        stage2_mode=Stage2Mode.API_KEY,
+        gemini_api_key="synthetic-key",  # pragma: allowlist secret
+        chain=True,
+        use_rep_filter=False,
+        table_mode="none",
+    )
+    all_srvs = [s_ok, s_dpi_dead, s_dpi_ok]
+    with (
+        patch("proxy_probe.cli._liveness_batch_worker", side_effect=fake_live),
+        patch("proxy_probe.cli.ChainBridge", return_value=mock_bridge),
+    ):
+        summary = _execute_probe_pool(
+            to_probe=all_srvs,
+            jobs=1,
+            timeouts={"start": 1.0, "probe": 1.0, "geo": 1.0},
+            ctx=ctx,
+            print_timeout="5s",
+            all_servers=all_srvs,
+        )
+
+    assert summary.interrupted is False
+    saved_mid = json.loads(cache_file.read_text(encoding="utf-8"))["servers"]
+    assert "expired_old_dead" in saved_mid
+    assert saved_mid[s_dpi_dead.cache_key]["result"] == RESULT_DEAD
+    assert saved_mid[s_dpi_ok.cache_key]["result"] == RESULT_OK
+    assert saved_mid[s_dpi_ok.cache_key]["via_chain"] is True
+
+    # Проверка порога сброса в _run_liveness_stage до завершения волны
+    cp_calls: list[int] = []
+    batch_items = [
+        Server(
+            1, "Sub", f"n{i}", "sing-box", f"4.4.4.{i}", 443,
+            {"type": "vless", "server": f"4.4.4.{i}", "server_port": 443}, "fresh", result=RESULT_DEAD,
+        )
+        for i in range(1, 4)
+    ]
+    with patch(
+        "proxy_probe.cli._liveness_batch_worker",
+        return_value=[ProbeOutcome(result=RESULT_DEAD, note="preflight: fail")],
+    ):
+        _run_liveness_stage(
+            batch_items,
+            jobs=1,
+            timeouts=ProbeTimeouts(),
+            ctx=make_runtime_context(batch_size=1, stage2_mode=Stage2Mode.API_KEY),
+            stop_event=threading.Event(),
+            registry=ProcessRegistry(),
+            chain_port=20960,
+            on_checkpoint=lambda chunk: cp_calls.append(len(chunk)),
+            checkpoint_batch_count=2,
+        )
+    assert cp_calls == [2, 1]
+
+    _finalize_and_report(
+        ctx=ctx,
+        servers=all_srvs,
+        to_probe=all_srvs,
+        warnings=[],
+        dt=1.0,
+        cached_counts={},
+    )
+    saved_final = json.loads(cache_file.read_text(encoding="utf-8"))["servers"]
+    assert "expired_old_dead" not in saved_final
+    assert saved_final[s_dpi_ok.cache_key]["ok_count"] == 1
+

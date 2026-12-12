@@ -71,7 +71,7 @@ uv run pxp --gen-warp --warp-count 12 --warp-agy
 uv run pxp --gist-private <PRIVATE_GIST_ID> --gist-public <PUBLIC_GIST_ID>
 
 # Автономный серверный/Linux запуск без throne.db и agy (безтокенная проверка региона Gemini, перепроверка пула и авто-WARP; эталонные юниты — deploy/systemd/)
-uv run pxp --all-groups --stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --batch-size 8 --jobs 2 --chain-tcp-dead --out data --cache data/results.json --lock-file data/.pxp.lock --table none --no-pause --gist-private <PRIVATE_GIST_ID> --gist-public <PUBLIC_GIST_ID>
+uv run pxp --all-groups --stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --batch-size 8 --jobs 4 --ttl-dead 172800 --out data --cache data/results.json --lock-file data/.pxp.lock --table none --no-pause --gist-private <PRIVATE_GIST_ID> --gist-public <PUBLIC_GIST_ID>
 ```
 
 --------------------------------------------------------------------------------
@@ -205,7 +205,9 @@ copy .env.example .env
      (`STATE_ACTIVE`/`STATE_DEGRADED`, включая живые `AGY-BLOCK`) узлы из
      `results.json` даже после их удаления из внешних подписок, а протухшие
      финальные `STATE_DEAD`-записи автоматически очищаются
-     (`prune_expired_dead()`) при штатном сохранении кэша. HTTP/HTTPS-подписки
+     (`prune_expired_dead()`) при финальном сохранении кэша по завершении
+     прогона (внутри Stage 3a прогресс сохраняется инкрементальными чекпоинтами
+     каждые 250 узлов / 120 с). HTTP/HTTPS-подписки
      загружаются через `curl_cffi` с заголовком `User-Agent: Throne/1.4.6`.
    - **Предохранитель от обрыва сети и защита от наложения (`--lock-file`)**:
      если проверялось не менее 5 серверов и 100% вернули `DEAD`, штрафные
@@ -221,8 +223,9 @@ copy .env.example .env
      `STATE_DEGRADED` со статусом `DEAD` применяется короткий `ttl_alive` при
      значении `> 0`, чтобы временный сбой моста не замораживал бывшие `AGY-OK`
      узлы на сутки; эталонный юнит `deploy/systemd/proxy-probe.service` передаёт
-     `10800` с = 3 ч для живых статусов под 4-часовой таймер для накопления
-     `ok_count`). Статусы
+     `--stage2-mode api-key`, `10800` с = 3 ч для живых статусов (под 4-часовой
+     таймер для накопления `ok_count`), `172800` с = 48 ч для `DEAD` и
+     `--jobs 4` без `--chain-tcp-dead`). Статусы
      `AGY-OK` / `AGY-BLOCK` отражают именно **внутреннюю геолокацию и репутацию
      egress IP у Google для Gemini**, тогда как проходимость канала от клиента
      до прокси сквозь ТСПУ проверяется отдельно payload-тестом Stage 1 и

@@ -71,7 +71,7 @@ uv run pxp --gen-warp --warp-count 12 --warp-agy
 uv run pxp --gist-private <PRIVATE_GIST_ID> --gist-public <PUBLIC_GIST_ID>
 
 # Autonomous headless/Linux run without throne.db or agy (tokenless Gemini region check, pool re-probing, auto WARP refill; reference units in deploy/systemd/)
-uv run pxp --all-groups --stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --batch-size 8 --jobs 2 --chain-tcp-dead --out data --cache data/results.json --lock-file data/.pxp.lock --table none --no-pause --gist-private <PRIVATE_GIST_ID> --gist-public <PUBLIC_GIST_ID>
+uv run pxp --all-groups --stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --batch-size 8 --jobs 4 --ttl-dead 172800 --out data --cache data/results.json --lock-file data/.pxp.lock --table none --no-pause --gist-private <PRIVATE_GIST_ID> --gist-public <PUBLIC_GIST_ID>
 ```
 
 --------------------------------------------------------------------------------
@@ -202,7 +202,9 @@ Supported variables:
      (`STATE_ACTIVE`/`STATE_DEGRADED`, including live `AGY-BLOCK` tunnels) from
      `results.json` after TTL expiry even after upstream subscriptions drop
      them. Expired final `STATE_DEAD` entries are automatically pruned
-     (`prune_expired_dead()`) during normal cache saves. Subscriptions are
+     (`prune_expired_dead()`) during final cache saves at run completion (while
+     Stage 3a saves incremental checkpoints every 250 nodes / 120 s).
+     Subscriptions are
      fetched over HTTP/HTTPS via `curl_cffi` (`User-Agent: Throne/1.4.6`).
    - **Local Network Outage Guard & Overlap Lock (`--lock-file`)**: if at least
      5 servers are probed in a run and 100% return `DEAD`, `consecutive_fails`
@@ -215,8 +217,9 @@ Supported variables:
      `PROXY_PROBE_TTL_{OK,ALIVE,BLOCKED,DEAD}`; 0 = never expires; `STATE_DEGRADED`
      entries with `DEAD` use `ttl_alive` when `> 0` so transient bridge errors
      re-probe in the next cycle; `deploy/systemd/proxy-probe.service` uses
-     `10800` s = 3 h for live statuses so 4 h timer runs accumulate
-     `ok_count`). Note that `AGY-OK` / `AGY-BLOCK`
+     `--stage2-mode api-key`, `10800` s = 3 h for live statuses so 4 h timer
+     runs accumulate `ok_count`, `172800` s = 48 h for `DEAD`, and `--jobs 4`
+     without `--chain-tcp-dead`). Note that `AGY-OK` / `AGY-BLOCK`
      characterizes **Google's internal egress IP geolocation / reputation for
      Gemini**, whereas client-to-proxy passability through ISP DPI/TSPU is
      verified independently by Stage 1 payload checks and Stage 3 chaining.

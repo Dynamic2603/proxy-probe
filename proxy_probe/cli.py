@@ -18,7 +18,10 @@ import threading
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 from dotenv import load_dotenv
 from loguru import logger
@@ -1180,6 +1183,9 @@ def _run_liveness_stage(
     use_rep_filter: bool = False,
     chain_port: int | None = None,
     desc: str = "Stage 1: Liveness",
+    on_checkpoint: Callable[[list[Server]], None] | None = None,
+    checkpoint_batch_count: int = 250,
+    checkpoint_interval_s: float = 120.0,
 ) -> _StageResult:
     if not candidates or stop_event.is_set():
         return _StageResult(servers=[], count=0, interrupted=False)
@@ -1225,6 +1231,25 @@ def _run_liveness_stage(
             gemini_api_key=gemini_api_key,
         )
 
+    pending_checkpoint: list[Server] = []
+    last_checkpoint_at = time.monotonic()
+
+    def _flush_checkpoint(*, force: bool = False) -> None:
+        nonlocal last_checkpoint_at
+        if on_checkpoint is None or not pending_checkpoint:
+            return
+        now_m = time.monotonic()
+        if (
+            not force
+            and len(pending_checkpoint) < checkpoint_batch_count
+            and (now_m - last_checkpoint_at) < checkpoint_interval_s
+        ):
+            return
+        batch_to_save = list(pending_checkpoint)
+        pending_checkpoint.clear()
+        last_checkpoint_at = now_m
+        on_checkpoint(batch_to_save)
+
     def _apply_outcome(server: Server, outcome: ProbeOutcome) -> None:
         nonlocal completed
         if chain_port is not None and outcome.result == RESULT_DEAD:
@@ -1261,6 +1286,8 @@ def _run_liveness_stage(
                 ]
             for s, out in zip(srv_batch, outcomes, strict=True):
                 _apply_outcome(s, out)
+                if out.result == RESULT_DEAD or stage2_mode != Stage2Mode.AGY or s.result != RESULT_ALIVE:
+                    pending_checkpoint.append(s)
                 if siblings_map is not None:
                     ep = _rep_group_key(s)
                     if ep in siblings_map:
@@ -1270,6 +1297,7 @@ def _run_liveness_stage(
                                     sib.result = RESULT_DEAD
                                     sib.latency_ms = s.latency_ms
                                     sib.note = f"отсев по узлу ({s.note})"
+                                pending_checkpoint.append(sib)
                                 stage_counts[RESULT_DEAD] += 1
                                 completed += 1
                                 pbar.update(1)
@@ -1277,6 +1305,7 @@ def _run_liveness_stage(
                             surviving_siblings.extend(siblings_map[ep])
             pbar.set_postfix_str(format_live_counters(stage_counts), refresh=False)
             tracker.maybe_log(completed, counters=dict(stage_counts))
+            _flush_checkpoint()
         return surviving_siblings
 
     try:
@@ -1312,6 +1341,7 @@ def _run_liveness_stage(
             ex.shutdown(wait=False, cancel_futures=True)
         else:
             ex.shutdown(wait=True)
+        _flush_checkpoint(force=True)
 
     return _StageResult(servers=alive_servers, count=completed, interrupted=interrupted)
 
@@ -1593,6 +1623,8 @@ def _execute_probe_pool(
                 stage1_settled,
                 label="Stage 1",
                 checkpointed_results=checkpoint_map,
+                outage_servers=[s for s in to_probe if s.result],
+                prune_dead=False,
             )
 
     added_warp_exportable = False
@@ -1676,6 +1708,8 @@ def _execute_probe_pool(
                 new_warp_to_cache,
                 label="WARP",
                 checkpointed_results=checkpoint_map,
+                outage_servers=[s for s in to_probe if s.result],
+                prune_dead=False,
             )
 
     # Stage 2: Прямая проверка живых серверов на работу с Gemini API (agy)
@@ -1710,6 +1744,8 @@ def _execute_probe_pool(
                 alive_direct,
                 label="Stage 2",
                 checkpointed_results=checkpoint_map,
+                outage_servers=[s for s in to_probe if s.result],
+                prune_dead=False,
             )
 
     # Stage 3: Пакетная перепроверка сброшенных DPI серверов (и опционально TCP-dead) через мост цепочки
@@ -1761,6 +1797,18 @@ def _execute_probe_pool(
                                 s for s in stage3_tcp.servers if s.cache_key not in seen_keys
                             )
                     if not interrupted and stage3_candidates:
+                        def _on_stage3_checkpoint(settled: list[Server]) -> None:
+                            if ctx.cache is not None and settled:
+                                _sync_and_save_cache(
+                                    ctx,
+                                    settled,
+                                    settled,
+                                    label="Stage 3a",
+                                    checkpointed_results=checkpoint_map,
+                                    outage_servers=[s for s in to_probe if s.result],
+                                    prune_dead=False,
+                                )
+
                         stage3a_res = _run_liveness_stage(
                             stage3_candidates,
                             jobs=jobs,
@@ -1771,6 +1819,7 @@ def _execute_probe_pool(
                             use_rep_filter=use_rep_filter,
                             chain_port=bridge.port,
                             desc="Stage 3a: Chain URL",
+                            on_checkpoint=_on_stage3_checkpoint if ctx.cache is not None else None,
                         )
                         interrupted = stage3a_res.interrupted
                         if stage2_mode == Stage2Mode.AGY and not interrupted and stage3a_res.servers:
@@ -1826,6 +1875,8 @@ def _sync_and_save_cache(
     *,
     checkpointed_results: dict[str, str] | None = None,
     skip_dead_keys: frozenset[str] | set[str] | None = None,
+    outage_servers: list[Server] | None = None,
+    prune_dead: bool = True,
 ) -> bool:
     """Синхронизирует и сохраняет кэш. Возвращает True, если сработал предохранитель сбоя сети."""
     if not ctx.cache:
@@ -1833,7 +1884,7 @@ def _sync_and_save_cache(
     for s in servers:
         ctx.cache.enrich_from_server(s)
 
-    outage_detected = _is_mass_network_outage(to_probe)
+    outage_detected = _is_mass_network_outage(outage_servers if outage_servers is not None else to_probe)
     if outage_detected:
         logger.bind(stage="cache").warning(
             "100% проверенных серверов вернули DEAD: возможен обрыв сети, деградация кэша заблокирована"
@@ -1857,7 +1908,7 @@ def _sync_and_save_cache(
         if checkpointed_results is not None and not (outage_detected and s.result == RESULT_DEAD):
             checkpointed_results[s.cache_key] = s.result
 
-    if not outage_detected:
+    if prune_dead and not outage_detected:
         ctx.cache.prune_expired_dead()
     ctx.cache.save()
     logger.bind(

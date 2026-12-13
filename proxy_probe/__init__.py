@@ -7,7 +7,6 @@ from .chain import (
     ChainedOutbound,
     apply_chain_detour,
     build_chain_bridge_config,
-    probe_tcp_via_socks5,
     select_chain_proxies,
 )
 from .cli import main
@@ -321,7 +320,6 @@ __all__ = [
     "payload_check",
     "print_results_table",
     "print_summary_panel",
-    "probe_tcp_via_socks5",
     "read_groups",
     "read_profiles_for_group",
     "render_unicode_qr",

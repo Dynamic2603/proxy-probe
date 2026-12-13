@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import socket
-import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -12,7 +10,6 @@ from proxy_probe.chain import (
     ChainBridge,
     apply_chain_detour,
     build_chain_bridge_config,
-    probe_tcp_via_socks5,
     select_chain_proxies,
 )
 from proxy_probe.models import (
@@ -114,46 +111,6 @@ def test_apply_chain_detour_singbox_and_xray() -> None:
     assert xr_res.outbound["streamSettings"]["sockopt"]["dialerProxy"] == CHAIN_OUTBOUND_TAG
     (xr_extra,) = xr_res.extra_outbounds
     assert xr_extra["protocol"] == "socks"
-
-
-def test_probe_tcp_via_socks5_domain_and_ipv4() -> None:
-    received_atyp: list[int] = []
-
-    def _fake_socks_server(srv_sock: socket.socket) -> None:
-        accepted = srv_sock.accept()
-        conn, _ = accepted
-        with conn:
-            conn.recv(3)
-            conn.sendall(b"\x05\x00")
-            hdr = conn.recv(4)
-            _ver, _cmd, _rsv, atyp = hdr
-            received_atyp.append(atyp)
-            if atyp == 1:
-                conn.recv(6)
-            elif atyp == 3:
-                (dlen,) = conn.recv(1)
-                conn.recv(dlen + 2)
-            conn.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x01\xbb")
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(2)
-        sock_addr = srv.getsockname()
-        _, socks_port = sock_addr
-
-        t1 = threading.Thread(target=_fake_socks_server, args=(srv,), daemon=True)
-        t1.start()
-        res_ip = probe_tcp_via_socks5("1.2.3.4", 443, socks_port, timeout=1.0)
-        t1.join(timeout=1.0)
-        assert res_ip.alive is True
-        assert res_ip.latency_ms >= 1
-
-        t2 = threading.Thread(target=_fake_socks_server, args=(srv,), daemon=True)
-        t2.start()
-        res_dom = probe_tcp_via_socks5("node.example.com", 443, socks_port, timeout=1.0)
-        t2.join(timeout=1.0)
-        assert res_dom.alive is True
-        assert received_atyp == [1, 3]
 
 
 def test_chain_bridge_context_manager() -> None:

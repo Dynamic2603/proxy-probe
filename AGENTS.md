@@ -30,23 +30,26 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   бэклог --- [`TODO.md`](TODO.md).
 - Конвейер проверки (`cli.py`, `prober.py`, `chain.py`): `Stage 0` (L4 TCP
   предфильтр, UDP-протоколы `hysteria2`/`tuic`/`wireguard` проходят напрямую) ->
-  `Stage 1` (пакетные in-memory песочницы `run_liveness_batch` с фильтром
+  `Stage 1` (пакетные in-memory песочницы `run_liveness_batch` с предвалидацией
+  `uTLS`/`ws path`, per-host лимитом `<= 2` одновременных проб на IP, фильтром
   представителей `(server, server_port, sni)` по `gstatic.com/generate_204` +
   скачивание `>= 64 КБ` несжатого payload против обрыва ТСПУ + гео по `tm.geo` и
   `geo_precheck` через `curl_cffi` Chrome uTLS) -> `Stage 2` (`agy` с
   дедупликацией по `ip_out` и защитой `QuotaCircuitBreaker`, безтокенный
   `tokenless` либо `api-key` через `GET /v1beta/models?pageSize=1` с
   `GEMINI_API_KEY` без расхода токенов генерации) -> `Stage 3` (`ChainBridge`
-  для узлов, сброшенных DPI на Stage 1,
-  и опционально `--chain-tcp-dead`, с масштабированием сетевых таймаутов через
+  для узлов, сброшенных DPI на Stage 1, и опционально `--chain-tcp-dead`
+  напрямую в `Stage 3a`, с масштабированием сетевых таймаутов через
   `scale_chain_timeouts` под двойную цепочку).
 - Парсинг и оркестрация (`parsers.py`, `orchestrator.py`): онлайн-подписки
   загружаются через `curl_cffi` (`impersonate="chrome"`,
-  `User-Agent: Throne/1.4.6`, для `file://` сохраняется `urllib`); `vless://` с
+  `User-Agent: Throne/1.4.6`, для `file://` сохраняется `urllib`); `parse_vmess`
+  поддерживает как legacy `vmess://<base64-JSON>`, так и URI-формат
+  `vmess://uuid@host:port` (с декодированием HTML-сущностей `&amp;`); `vless://` с
   `type=xhttp` или `security=reality` направляются в `EngineType.XRAY`, а
   `vless + tls` остаётся на `sing-box` для совместимости с `urltest` в
-  `ChainBridge`. В режиме `tokenless` узлы Cloudflare Workers/Pages (кроме
-  `wireguard`) не повышаются до `AGY-OK` и удерживаются в `ALIVE`; при
+  `ChainBridge`. В режимах `tokenless` и `api-key` узлы Cloudflare Workers/Pages
+  (кроме `wireguard`) не повышаются до `AGY-OK` и удерживаются в `ALIVE`; при
   сбое/пропуске старта моста Stage 3 кэш `results.json` защищается от записи
   `DEAD` для `dpi_candidates`.
 - Идентичность, жизненный цикл и раздельный экспорт (`models.py`, `cache.py`,
@@ -73,8 +76,8 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   через `--ttl-*` или `PROXY_PROBE_TTL_*` (`STATE_DEGRADED` со статусом `DEAD`
   наследует короткий `ttl_alive` при `ttl_alive > 0`,
   `deploy/systemd/proxy-probe.service` использует `--stage2-mode api-key`,
-  `10800` с для живых статусов, `172800` с для `DEAD`, `--batch-size 8` и
-  `--jobs 4` без `--chain-tcp-dead`).
+  `--preflight-timeout 8.0`, `10800` с для живых статусов, `172800` с для `DEAD`,
+  `--batch-size 8` и `--jobs 4` без `--chain-tcp-dead`).
 - Безопасность (`security.py`): небезопасные конфигурации (открытый трафик без
   TLS, `allowInsecure` без пиннинга, потоковые шифры Shadowsocks
   `STREAM_CIPHERS`) безусловно отсеиваются на входе, при загрузке кэша и перед
@@ -103,3 +106,8 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   `sanitize_log_text`). В код, тесты и документацию этого публичного репозитория
   запрещено вносить приватные имена хостов, IP-адреса и детали других локальных
   проектов пользователя.
+- **Ротация JSONL-журнала (`logging.py`):** журнал `data/proxy-probe.jsonl`
+  ротируется по `10` МБ (`retention=3`); при диагностике длинных прогонов с
+  `DEBUG`-логами `Stage 3a` следует читать потоково всю цепочку
+  `proxy-probe.jsonl.*` + `proxy-probe.jsonl`, а не брать срез хвоста `[-N:]`
+  только из основного файла.

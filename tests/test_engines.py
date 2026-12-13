@@ -233,6 +233,42 @@ def test_validate_outbound_config() -> None:
         )
         is not None
     )
+    assert (
+        validate_outbound_config(
+            {"type": "vless", "tls": {"enabled": True, "utls": {"enabled": True, "fingerprint": "unsafe"}}},
+        )
+        is not None
+    )
+    assert (
+        validate_outbound_config(
+            {"type": "vless", "tls": {"enabled": True, "utls": {"enabled": True, "fingerprint": "randomized"}}},
+        )
+        is None
+    )
+    assert (
+        validate_outbound_config(
+            {"type": "vless", "transport": {"type": "ws", "path": "/ws?ed=2048"}},
+        )
+        is None
+    )
+    assert (
+        validate_outbound_config(
+            {"type": "vless", "transport": {"type": "ws", "path": "/bad path"}},
+        )
+        is not None
+    )
+    assert (
+        validate_outbound_config(
+            {"type": "vless", "transport": {"type": "ws", "path": "/bad%ZZ"}},
+        )
+        is not None
+    )
+    assert (
+        validate_outbound_config(
+            {"type": "vless", "transport": {"type": "ws", "path": ":invalid"}},
+        )
+        is not None
+    )
 
 
 def _sample_awg_outbound() -> dict:

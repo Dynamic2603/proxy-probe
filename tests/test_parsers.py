@@ -256,3 +256,44 @@ def test_parse_subscription_mixed_corrupt_and_valid() -> None:
     assert second_entry.engine == "xray"
     assert second_entry.outbound["tag"] == "ValidVless"
     assert second_entry.outbound["settings"]["address"] == "1.2.3.4"
+
+
+def test_link_to_outbound_vmess_uri_and_html_entities() -> None:
+    ws_tls = (
+        "vmess://11111111-2222-3333-4444-555555555555@example.com:443"
+        "?encryption=auto&amp;host=cdn.example.com&amp;path=/ws"
+        "&amp;security=tls&amp;sni=sni.example.com&amp;type=ws#UriVmess"
+    )
+    res_ws = link_to_outbound(ws_tls)
+    assert res_ws.engine == "sing-box"
+    obj_ws = res_ws.outbound
+    assert obj_ws["type"] == "vmess"
+    assert obj_ws["tag"] == "UriVmess"
+    assert obj_ws["server"] == "example.com"
+    assert obj_ws["server_port"] == 443
+    assert obj_ws["uuid"] == "11111111-2222-3333-4444-555555555555"
+    assert obj_ws["security"] == "auto"
+    assert obj_ws["tls"]["enabled"] is True
+    assert obj_ws["tls"]["server_name"] == "sni.example.com"
+    assert obj_ws["transport"]["type"] == "ws"
+    assert obj_ws["transport"]["path"] == "/ws"
+    assert obj_ws["transport"]["headers"]["Host"] == "cdn.example.com"
+
+    grpc_tls = (
+        "vmess://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee@example.org:285"
+        "?alpn=h2,http/1.1&amp;encryption=none&amp;path=/grpc"
+        "&amp;security=tls&amp;sni=grpc.example.org&amp;type=grpc#GrpcVmess"
+    )
+    res_grpc = link_to_outbound(grpc_tls)
+    assert res_grpc.engine == "sing-box"
+    assert res_grpc.outbound["tls"]["alpn"] == ["h2", "http/1.1"]
+    assert res_grpc.outbound["transport"] == {"type": "grpc", "service_name": "/grpc"}
+
+    plain_ws = (
+        "vmess://99999999-8888-7777-6666-555555555555@example.net:80"
+        "?encryption=auto&amp;path=/p&amp;security=none&amp;type=ws#PlainVmess"
+    )
+    res_plain = link_to_outbound(plain_ws)
+    assert res_plain.engine == "sing-box"
+    assert "tls" not in res_plain.outbound
+    assert res_plain.outbound["transport"]["type"] == "ws"

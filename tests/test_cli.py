@@ -829,13 +829,11 @@ def test_payload_and_chain_tcp_dead_flags_and_stage3_tcp_rescue(tmp_path: Path) 
         {"type": "vless", "server": "2.2.2.2", "server_port": 443, "uuid": "u2"}, "fresh", index=2,
     )
 
-    def fake_batch_tcp(endpoints: set[tuple[str, int]], *, chain_port: int | None = None, **_kw: Any) -> dict:
+    def fake_batch_tcp(endpoints: set[tuple[str, int]], **_kw: Any) -> dict:
         out = {}
         for ep in endpoints:
-            if ep == ("1.1.1.1", 443) and chain_port is None:
+            if ep == ("1.1.1.1", 443):
                 out[ep] = TcpProbeResult(True, 20, "")
-            elif ep == ("2.2.2.2", 443) and chain_port is not None:
-                out[ep] = TcpProbeResult(True, 45, "")
             else:
                 out[ep] = TcpProbeResult(False, 0, "tcp: таймаут соединения")
         return out
@@ -876,7 +874,7 @@ def test_payload_and_chain_tcp_dead_flags_and_stage3_tcp_rescue(tmp_path: Path) 
         import_path=tmp_path / "ok.txt",
     )
     with (
-        patch("proxy_probe.cli.batch_probe_tcp", side_effect=fake_batch_tcp),
+        patch("proxy_probe.cli.batch_probe_tcp", side_effect=fake_batch_tcp) as mock_tcp,
         patch("proxy_probe.cli._liveness_batch_worker", side_effect=fake_live),
         patch("proxy_probe.cli._agy_worker", side_effect=fake_agy),
         patch("proxy_probe.cli.ChainBridge", return_value=mock_bridge),
@@ -891,6 +889,8 @@ def test_payload_and_chain_tcp_dead_flags_and_stage3_tcp_rescue(tmp_path: Path) 
         )
 
     assert summary.interrupted is False
+    assert mock_tcp.call_count == 1
+    assert "chain_port" not in mock_tcp.call_args.kwargs
     assert s_direct.result == RESULT_OK and s_direct.via_chain is False
     assert s_ip_banned.result == RESULT_OK and s_ip_banned.via_chain is True
 

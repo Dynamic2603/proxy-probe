@@ -2,12 +2,9 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import ipaddress
 import json
-import socket
 import subprocess
 import threading
-import time
 from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Self
@@ -24,7 +21,6 @@ from .models import (
     STATE_ACTIVE,
     EngineType,
     Server,
-    TcpProbeResult,
     Visibility,
 )
 
@@ -276,72 +272,6 @@ def apply_chain_detour(
         }
     ]
     return ChainedOutbound(outbound=patched, extra_outbounds=extra)
-
-
-def _encode_socks5_target(host: str, port: int) -> bytes:
-    clean_host = host.strip().strip("[]")
-    port_bytes = port.to_bytes(2, "big")
-    try:
-        ip_obj = ipaddress.ip_address(clean_host)
-        if isinstance(ip_obj, ipaddress.IPv4Address):
-            return b"\x05\x01\x00\x01" + ip_obj.packed + port_bytes
-        return b"\x05\x01\x00\x04" + ip_obj.packed + port_bytes
-    except ValueError:
-        host_bytes = clean_host.encode("idna")
-        return b"\x05\x01\x00\x03" + bytes([len(host_bytes)]) + host_bytes + port_bytes
-
-
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
-        if not chunk:
-            raise EOFError("соединение закрыто мостом")
-        buf.extend(chunk)
-    return bytes(buf)
-
-
-def probe_tcp_via_socks5(
-    host: str,
-    port: int,
-    socks_port: int,
-    timeout: float = 2.5,
-) -> TcpProbeResult:
-    """Проверяет TCP-доступность (host, port) через локальный SOCKS5-мост (RFC 1928)."""
-    t0 = time.perf_counter()
-    try:
-        req_bytes = _encode_socks5_target(host, port)
-    except (ValueError, UnicodeError) as exc:
-        return TcpProbeResult(alive=False, latency_ms=0, note=f"chain tcp: некорректный адрес ({exc})")
-
-    try:
-        with socket.create_connection(("127.0.0.1", socks_port), timeout=timeout) as sock:
-            sock.settimeout(timeout)
-            sock.sendall(b"\x05\x01\x00")
-            greeting = _recv_exact(sock, 2)
-            ver, method = greeting
-            if ver != 5 or method != 0:
-                return TcpProbeResult(alive=False, latency_ms=0, note="chain tcp: сбой рукопожатия SOCKS5")
-
-            sock.sendall(req_bytes)
-            resp_hdr = _recv_exact(sock, 4)
-            _r_ver, rep, _rsv, atyp = resp_hdr
-            if atyp == 1:
-                _recv_exact(sock, 6)
-            elif atyp == 4:
-                _recv_exact(sock, 18)
-            elif atyp == 3:
-                (domain_len,) = _recv_exact(sock, 1)
-                _recv_exact(sock, domain_len + 2)
-
-            if rep == 0:
-                latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
-                return TcpProbeResult(alive=True, latency_ms=latency_ms, note="")
-            return TcpProbeResult(alive=False, latency_ms=0, note=f"chain tcp: отказ прокси (код {rep})")
-    except TimeoutError:
-        return TcpProbeResult(alive=False, latency_ms=0, note="chain tcp: таймаут через цепочку")
-    except (OSError, EOFError) as exc:
-        return TcpProbeResult(alive=False, latency_ms=0, note=f"chain tcp: сбой соединения ({exc})")
 
 
 class ChainBridge:

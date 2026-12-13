@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 from curl_cffi import requests as cffi_requests
 from loguru import logger
 
-from .chain import apply_chain_detour, probe_tcp_via_socks5
+from .chain import apply_chain_detour
 from .engines import (
     alloc_port,
     build_singbox_batch_config,
@@ -367,9 +367,8 @@ def batch_probe_tcp(
     max_workers: int = 100,
     stop_event: threading.Event | None = None,
     progress_callback: Callable[[int, int], Any] | None = None,
-    chain_port: int | None = None,
 ) -> dict[tuple[str, int], TcpProbeResult]:
-    """Параллельно проверяет доступность уникальных TCP-эндпоинтов напрямую или через SOCKS5-мост."""
+    """Параллельно проверяет доступность уникальных TCP-эндпоинтов (L4 TCP handshake)."""
     results: dict[tuple[str, int], TcpProbeResult] = {}
     if not endpoints:
         return results
@@ -379,8 +378,6 @@ def batch_probe_tcp(
     workers = min(max_workers, max(1, total))
 
     def _probe_one(host: str, port: int) -> TcpProbeResult:
-        if chain_port is not None:
-            return probe_tcp_via_socks5(host, port, chain_port, timeout=timeout)
         return probe_tcp_port(host, port, timeout=timeout)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
@@ -1393,6 +1390,7 @@ def run_liveness_batch(
     stage2_mode: Stage2Mode = Stage2Mode.AGY,
     geo_cache: IpGeoCheckCache | None = None,
     gemini_api_key: str = "",
+    max_per_host: int = 2,
 ) -> list[ProbeOutcome]:
     """Пакетно проверяет пачку профилей в одном процессе sing-box/Xray с предвалидацией и автобисекцией."""
     if not import_objs:
@@ -1488,11 +1486,16 @@ def run_liveness_batch(
 
         if started:
             workers = max(1, len(batch_items), min(max_workers, len(batch_items)))
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-                fut_to_orig_idx = {
-                    ex.submit(
-                        _probe_open_liveness_port,
-                        item.port,
+            host_semaphores: dict[str, threading.Semaphore] = {}
+
+            def _probe_batch_item(
+                item_port: int,
+                orig_obj: dict[str, Any],
+                host_sem: threading.Semaphore | None,
+            ) -> ProbeOutcome:
+                with host_sem if host_sem is not None else contextlib.nullcontext():
+                    return _probe_open_liveness_port(
+                        item_port,
                         orig_obj,
                         tm,
                         stop_event,
@@ -1503,9 +1506,20 @@ def run_liveness_batch(
                         geo_cache=geo_cache,
                         engine_logs=log_buffer,
                         gemini_api_key=gemini_api_key,
-                    ): orig_idx
-                    for orig_idx, item, orig_obj in zip(valid_indices, batch_items, valid_objs, strict=True)
-                }
+                    )
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                fut_to_orig_idx: dict[concurrent.futures.Future[ProbeOutcome], int] = {}
+                for orig_idx, item, orig_obj in zip(valid_indices, batch_items, valid_objs, strict=True):
+                    host_key = extract_host_port(orig_obj).host.strip().lower()
+                    host_sem: threading.Semaphore | None = None
+                    if max_per_host > 0 and host_key:
+                        host_sem = host_semaphores.get(host_key)
+                        if host_sem is None:
+                            host_sem = threading.Semaphore(max_per_host)
+                            host_semaphores[host_key] = host_sem
+                    fut = ex.submit(_probe_batch_item, item.port, orig_obj, host_sem)
+                    fut_to_orig_idx[fut] = orig_idx
                 for fut in concurrent.futures.as_completed(fut_to_orig_idx):
                     orig_idx = fut_to_orig_idx[fut]
                     try:
@@ -1565,6 +1579,7 @@ def run_liveness_batch(
         stage2_mode=stage2_mode,
         geo_cache=geo_cache,
         gemini_api_key=gemini_api_key,
+        max_per_host=max_per_host,
     )
     right_res = run_liveness_batch(
         engine_bin=engine_bin,
@@ -1580,6 +1595,7 @@ def run_liveness_batch(
         stage2_mode=stage2_mode,
         geo_cache=geo_cache,
         gemini_api_key=gemini_api_key,
+        max_per_host=max_per_host,
     )
     for orig_idx, sub_out in zip(valid_indices, left_res + right_res, strict=True):
         outcomes[orig_idx] = sub_out

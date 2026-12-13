@@ -331,7 +331,13 @@ def prompt_probe_options_interactive(
                 message="Перепроверять через мост серверы с TCP-таймаутом Stage 0 (--chain-tcp-dead):",
                 choices=[
                     Choice(value=False, name="Нет — только сброшенные DPI на Stage 1 (быстро)"),
-                    Choice(value=True, name="Да — проверять TCP-dead через мост (спасает IP-баны ТСПУ)"),
+                    Choice(
+                        value=True,
+                        name=(
+                            "Да — отправлять TCP-dead напрямую в Stage 3a "
+                            "(спасает IP-баны, заметно дольше)"
+                        ),
+                    ),
                 ],
                 default=default_chain_tcp_dead,
                 cycle=True,

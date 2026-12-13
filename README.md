@@ -217,9 +217,10 @@ Supported variables:
      `PROXY_PROBE_TTL_{OK,ALIVE,BLOCKED,DEAD}`; 0 = never expires; `STATE_DEGRADED`
      entries with `DEAD` use `ttl_alive` when `> 0` so transient bridge errors
      re-probe in the next cycle; `deploy/systemd/proxy-probe.service` uses
-     `--stage2-mode api-key`, `10800` s = 3 h for live statuses so 4 h timer
-     runs accumulate `ok_count`, `172800` s = 48 h for `DEAD`, and `--jobs 4`
-     without `--chain-tcp-dead`). Note that `AGY-OK` / `AGY-BLOCK`
+     `--stage2-mode api-key`, `--preflight-timeout 8.0`, `10800` s = 3 h for
+     live statuses so 4 h timer runs accumulate `ok_count`, `172800` s = 48 h for
+     `DEAD`, and `--jobs 4` without `--chain-tcp-dead`). Note that `AGY-OK` /
+     `AGY-BLOCK`
      characterizes **Google's internal egress IP geolocation / reputation for
      Gemini**, whereas client-to-proxy passability through ISP DPI/TSPU is
      verified independently by Stage 1 payload checks and Stage 3 chaining.
@@ -233,9 +234,11 @@ Supported variables:
      env).
    - **Batch Multi-Inbound Sandbox (`run_liveness_batch`), >= 64 KB Payload
      Verification, and Egress IP Deduplication**: Stage 1 and Stage 3
-     pre-validate outbound configs (`validate_outbound_config`), group profiles
-     into batches of up to `--batch-size` (default `64`) outbounds inside a
-     single in-memory `sing-box` / `Xray` process, verify both
+     pre-validate outbound configs (`validate_outbound_config`, including
+     `sing-box` uTLS fingerprints and WebSocket `path`), group profiles into
+     batches of up to `--batch-size` (default `64`) outbounds inside a single
+     in-memory `sing-box` / `Xray` process with a per-host concurrency cap
+     (`max_per_host=2`), verify both
      `gstatic.com/generate_204` and a `>= 64 KB` uncompressed transfer
      (`payload_check` with `Accept-Encoding: identity`, disable via
      `--no-payload-check`, `--payload-timeout 8.0`) to filter out foreign
@@ -289,10 +292,11 @@ Supported variables:
      (`preflight:`, excluding `wireguard` UDP configs) are automatically
      re-tested in Stage 3 (`--chain`, disable via `--no-chain`) without
      requiring kernel drivers or Administrator privileges. Passing
-     `--chain-tcp-dead` (or enabling it in the TUI) additionally pre-probes
-     Stage 0 L4 TCP-dead endpoints through the bridge via `probe_tcp_via_socks5`
-     (`Stage 3a: Chain TCP`) to rescue VPS nodes blocked by TSPU at the
-     IP/subnet level.
+     `--chain-tcp-dead` (or enabling it in the TUI) forwards Stage 0 L4 TCP-dead
+     endpoints directly into `Stage 3a: Chain URL` (without a SOCKS5 TCP
+     pre-check, as `sing-box` and `Xray` return optimistic `SOCKS5 REP=0`) to
+     rescue VPS nodes blocked by TSPU at the IP/subnet level (note: increases
+     Stage 3a runtime on large pools).
    - `ChainBridge` launches a single in-memory `sing-box` `urltest` group over
      up to 5 verified direct non-WireGuard proxies (`--chain-top 5`) or an
      explicit proxy (`--chain-proxy <index|host:port|name>`). Auto-selection
@@ -305,8 +309,9 @@ Supported variables:
    - `VLESS` links with `security=reality` or `type=xhttp` are routed to `Xray`,
      while `VLESS + TLS` stays on `sing-box`.
    - Stage 3a verifies `gstatic.com/generate_204`, `>= 64 KB` payload transfer,
-     and `gemini.google.com` region checks (`proxy-alive-chain.txt`, and
-     `proxy-ok-chain.txt` directly in `tokenless` mode) with scaled double-hop
+     and `gemini.google.com` / API checks (`proxy-alive-chain.txt`, and
+     `proxy-ok-chain.txt` directly in `tokenless` or `api-key` mode) with
+     scaled double-hop
      timeouts (`preflight >= 2x / 12 s`, `payload >= 2x / 12 s`,
      `geo_precheck >= 2.5x / 20 s`) via batch multi-inbound sandboxes and
      endpoint representative filtering; under `--stage2-mode agy`, Stage 3b

@@ -949,3 +949,48 @@ def test_run_liveness_batch_api_key_mode() -> None:
     assert len(api_calls) == 3
     assert all(k == "synthetic-test-key" for _, k in api_calls)
     mock_agy.assert_not_called()
+
+
+def test_run_liveness_batch_limits_per_host_concurrency() -> None:
+    import sys
+    import threading
+    import time
+    from unittest.mock import patch
+
+    objs = [
+        {"type": "vless", "server": "9.9.9.9", "server_port": 443 + i}
+        for i in range(4)
+    ]
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+
+    def fake_preflight(_port: int, timeout: float = 4.0) -> bool:
+        nonlocal active, max_active
+        _ = timeout
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.05)
+        with lock:
+            active -= 1
+        return True
+
+    with (
+        patch("proxy_probe.prober.alloc_port", side_effect=[30301, 30302, 30303, 30304]),
+        patch("proxy_probe.prober.wait_port", return_value=True),
+        patch("proxy_probe.prober.preflight_check", side_effect=fake_preflight),
+        patch("proxy_probe.prober.payload_check", return_value=PayloadCheckResult(ok=True, bytes_read=65536)),
+        patch("proxy_probe.prober.fetch_geo", return_value=GeoLocation("🇩🇪 DE", "9.9.9.9", "DE", "Berlin", "ISP")),
+    ):
+        outcomes = prober.run_liveness_batch(
+            sys.executable,
+            False,
+            objs,
+            timeouts={"start": 0.2},
+            max_per_host=2,
+        )
+
+    assert len(outcomes) == 4
+    assert all(o.result == RESULT_ALIVE for o in outcomes)
+    assert max_active == 2

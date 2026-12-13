@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+import html
 import json
 import re
 import urllib.parse
@@ -347,10 +348,40 @@ def parse_trojan(link: str) -> OutboundEntry:
     )
 
 
+def _parse_vmess_uri(clean_link: str) -> OutboundEntry:
+    uri = _parse_uri(clean_link)
+    uuid, host, port, q, name = uri.user, uri.host, uri.port, uri.query, uri.tag
+    if not uuid or not host or not port:
+        return OutboundEntry(EngineType.SINGBOX, {})
+    net = (q.get("type") or "tcp").strip().lower()
+    if net in ("raw", "none"):
+        net = "tcp"
+    sec = (q.get("security") or "none").strip().lower()
+    out: dict[str, Any] = {
+        "type": "vmess",
+        "tag": name or f"{host}:{port}",
+        "server": host,
+        "server_port": port,
+        "uuid": uuid,
+        "security": (q.get("encryption") or q.get("scy") or "auto").strip() or "auto",
+    }
+    if tls := _singbox_tls(sec, host, q):
+        out["tls"] = tls
+    if tr := _build_transport(net, q):
+        out["transport"] = tr
+    return OutboundEntry(EngineType.SINGBOX, out)
+
+
 def parse_vmess(link: str) -> OutboundEntry:
+    clean_link = html.unescape(link.strip())
+    body = clean_link[len("vmess://") :]
+    head, _, _ = body.partition("#")
+    authority, _, _ = head.partition("?")
+    if "@" in authority:
+        return _parse_vmess_uri(clean_link)
     try:
-        b64 = link.strip()[len("vmess://") :]
-        j = json.loads(base64.b64decode(b64, validate=False).decode("utf-8", "replace"))
+        pad = "=" * ((-len(body)) % 4)
+        j = json.loads(base64.b64decode(body + pad, validate=False).decode("utf-8", "replace"))
         net = j.get("net", "tcp")
         host = j.get("add", "")
         port = int(j.get("port") or 0)

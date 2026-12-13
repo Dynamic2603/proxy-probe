@@ -14,6 +14,7 @@ import sys
 import tarfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -160,7 +161,20 @@ SUPPORTED_SINGBOX_SS_METHODS: frozenset[str] = frozenset({
     "none",
     "plain",
 })
+SUPPORTED_SINGBOX_UTLS_FINGERPRINTS: frozenset[str] = frozenset({
+    "chrome",
+    "firefox",
+    "edge",
+    "safari",
+    "360",
+    "qq",
+    "ios",
+    "android",
+    "random",
+    "randomized",
+})
 _RE_HEX_SHORT_ID = re.compile(r"^[0-9a-fA-F]{0,16}$")
+_RE_BAD_PERCENT = re.compile(r"%(?![0-9a-fA-F]{2})")
 
 
 def _validate_reality_fields(pbk: str, sid: str) -> str | None:
@@ -233,12 +247,34 @@ def validate_outbound_config(outbound: dict[str, Any], is_xray: bool = False) ->
                 return f"порт peer[{idx}] WireGuard вне диапазона ({pport})"
 
     if isinstance(tls := outbound.get("tls"), dict):
+        utls = tls.get("utls")
+        if isinstance(utls, dict) and utls.get("enabled", True) is not False:
+            fp = str(utls.get("fingerprint") or "").strip().lower()
+            if fp and fp not in SUPPORTED_SINGBOX_UTLS_FINGERPRINTS:
+                return f"неподдерживаемый uTLS fingerprint ({fp})"
         reality = tls.get("reality")
         if isinstance(reality, dict) and reality.get("enabled"):
             pbk = str(reality.get("public_key") or "").strip()
             sid = str(reality.get("short_id") or "").strip()
             if err := _validate_reality_fields(pbk, sid):
                 return err
+
+    if isinstance(tr := outbound.get("transport"), dict) and str(tr.get("type") or "").strip().lower() == "ws":
+        raw_path = tr.get("path")
+        if isinstance(raw_path, str) and raw_path:
+            if (
+                any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw_path)
+                or "\\" in raw_path
+                or raw_path.startswith(":")
+                or _RE_BAD_PERCENT.search(raw_path)
+            ):
+                return "некорректный path WebSocket"
+            try:
+                parsed_ws = urllib.parse.urlsplit(raw_path)
+                if parsed_ws.scheme and not parsed_ws.netloc and not raw_path.startswith("/"):
+                    return "некорректный URL path WebSocket"
+            except ValueError:
+                return "некорректный path WebSocket"
     return None
 
 _PROXY_ENV_KEYS = frozenset({"http_proxy", "https_proxy", "all_proxy", "no_proxy"})

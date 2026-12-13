@@ -459,7 +459,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--chain-tcp-dead",
         action="store_true",
-        help="проверять в Stage 3 через мост также серверы с L4 TCP-отказом Stage 0 (IP-блокировки ТСПУ)",
+        help=(
+            "проверять в Stage 3 напрямую через мост также серверы с L4 TCP-отказом Stage 0 "
+            "(IP-блокировки ТСПУ; без предварительного TCP-фильтра — увеличивает время Stage 3a)"
+        ),
     )
     ap.add_argument(
         "--table",
@@ -1114,7 +1117,6 @@ def _run_tcp_stage(
     timeout: float,
     max_workers: int,
     stop_event: threading.Event,
-    chain_port: int | None = None,
     desc: str = "Stage 0: L4 TCP",
 ) -> _StageResult:
     tcp_endpoints = {(s.server, s.server_port) for s in candidates if s.is_tcp_protocol}
@@ -1136,7 +1138,6 @@ def _run_tcp_stage(
             max_workers=max_workers,
             stop_event=stop_event,
             progress_callback=_on_tcp_progress,
-            chain_port=chain_port,
         )
     except KeyboardInterrupt:
         stop_event.set()
@@ -1152,15 +1153,14 @@ def _run_tcp_stage(
         if s.is_tcp_protocol:
             res = tcp_results.get((s.server, s.server_port))
             if res is not None and not res.alive:
-                if chain_port is None:
-                    s.result = RESULT_DEAD
-                    s.latency_ms = res.latency_ms
-                    s.note = res.note
+                s.result = RESULT_DEAD
+                s.latency_ms = res.latency_ms
+                s.note = res.note
                 dead_cnt += 1
                 continue
         survivors.append(s)
 
-    if dead_cnt and chain_port is None:
+    if dead_cnt:
         dead_endpoints_cnt = sum(1 for r in tcp_results.values() if not r.alive)
         logger.bind(
             stage="stage0",
@@ -1562,7 +1562,6 @@ def _execute_probe_pool(
             timeout=getattr(ctx, "tcp_timeout", 1.5),
             max_workers=getattr(ctx, "tcp_concurrency", 100),
             stop_event=stop_event,
-            chain_port=None,
             desc="Stage 0: L4 TCP",
         )
         completed_count += stage0_res.count
@@ -1782,20 +1781,10 @@ def _execute_probe_pool(
                 ) as bridge:
                     stage3_candidates = list(dpi_candidates)
                     if tcp_dead_candidates:
-                        stage3_tcp = _run_tcp_stage(
-                            tcp_dead_candidates,
-                            timeout=max(getattr(ctx, "tcp_timeout", 1.5), 2.5),
-                            max_workers=min(getattr(ctx, "tcp_concurrency", 100), 64),
-                            stop_event=stop_event,
-                            chain_port=bridge.port,
-                            desc="Stage 3a: Chain TCP",
+                        seen_keys = {s.cache_key for s in stage3_candidates}
+                        stage3_candidates.extend(
+                            s for s in tcp_dead_candidates if s.cache_key not in seen_keys
                         )
-                        interrupted = stage3_tcp.interrupted
-                        if not interrupted and stage3_tcp.servers:
-                            seen_keys = {s.cache_key for s in stage3_candidates}
-                            stage3_candidates.extend(
-                                s for s in stage3_tcp.servers if s.cache_key not in seen_keys
-                            )
                     if not interrupted and stage3_candidates:
                         def _on_stage3_checkpoint(settled: list[Server]) -> None:
                             if ctx.cache is not None and settled:

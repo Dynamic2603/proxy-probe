@@ -5,6 +5,7 @@ import contextlib
 import sys
 import urllib.error
 import urllib.request
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from curl_cffi import requests as cffi_requests
@@ -46,10 +47,35 @@ def pause_on_exit(no_pause: bool = False) -> None:
             input("\nНажмите Enter для выхода...")
 
 
-def fetch_subscription(url: str, timeout: float = 25.0) -> bytes | None:
+def _merge_subscription_headers(
+    extra_headers: Mapping[str, str] | Sequence[tuple[str, str]] | None,
+) -> dict[str, str]:
+    merged: dict[str, str] = {"User-Agent": SUBSCRIPTION_USER_AGENT, "Accept": "*/*"}
+    if not extra_headers:
+        return merged
+    items = extra_headers.items() if isinstance(extra_headers, Mapping) else extra_headers
+    lower_to_key = {k.lower(): k for k in merged}
+    for raw_key, raw_val in items:
+        clean_key = str(raw_key).strip()
+        if not clean_key:
+            continue
+        low_key = clean_key.lower()
+        if low_key in lower_to_key:
+            merged.pop(lower_to_key[low_key], None)
+        lower_to_key[low_key] = clean_key
+        merged[clean_key] = str(raw_val)
+    return merged
+
+
+def fetch_subscription(
+    url: str,
+    timeout: float = 25.0,
+    headers: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+) -> bytes | None:
+    merged_headers = _merge_subscription_headers(headers)
     if url.strip().lower().startswith("file://"):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": SUBSCRIPTION_USER_AGENT, "Accept": "*/*"})
+            req = urllib.request.Request(url, headers=merged_headers)
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.read()
         except (OSError, urllib.error.URLError, ValueError):
@@ -58,7 +84,7 @@ def fetch_subscription(url: str, timeout: float = 25.0) -> bytes | None:
         resp = cffi_requests.get(
             url,
             impersonate="chrome",
-            headers={"User-Agent": SUBSCRIPTION_USER_AGENT, "Accept": "*/*"},
+            headers=merged_headers,
             timeout=timeout,
         )
         if int(resp.status_code) >= 400:
@@ -72,6 +98,7 @@ def fetch_subscriptions_batch(
     urls: list[str],
     max_workers: int = 8,
     timeout: float = 25.0,
+    headers_by_url: Mapping[str, Mapping[str, str] | Sequence[tuple[str, str]]] | None = None,
 ) -> dict[str, bytes | None]:
     """Параллельно скачивает список URL подписок через пул потоков."""
     unique_urls = list(dict.fromkeys(u for u in urls if u))
@@ -80,7 +107,14 @@ def fetch_subscriptions_batch(
     results: dict[str, bytes | None] = {}
     workers = min(max_workers, len(unique_urls))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-        fut_map = {executor.submit(fetch_subscription, u, timeout): u for u in unique_urls}
+        fut_map = {
+            (
+                executor.submit(fetch_subscription, u, timeout, sub_headers)
+                if (sub_headers := (headers_by_url.get(u) if headers_by_url else None))
+                else executor.submit(fetch_subscription, u, timeout)
+            ): u
+            for u in unique_urls
+        }
         for fut in concurrent.futures.as_completed(fut_map):
             url = fut_map[fut]
             try:
@@ -145,13 +179,19 @@ def gather_sources(
 
     fetched_map: dict[str, bytes | None] = dict(prefetched) if prefetched else {}
     if not no_fetch:
-        urls_to_fetch = [
-            g.url
+        active_subs = [
+            g
             for g in groups
             if g.id in selected and g.url and g.url not in fetched_map
         ]
+        urls_to_fetch = [g.url for g in active_subs]
+        headers_by_url = {g.url: g.headers for g in active_subs if g.headers}
         if urls_to_fetch:
-            batch_res = fetch_subscriptions_batch(urls_to_fetch, max_workers=fetch_workers)
+            batch_res = fetch_subscriptions_batch(
+                urls_to_fetch,
+                max_workers=fetch_workers,
+                headers_by_url=headers_by_url or None,
+            )
             fetched_map.update(batch_res)
 
     for g in groups:

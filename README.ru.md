@@ -197,7 +197,9 @@ copy .env.example .env
      `--sub-url-public`, `--include-pool`)**: `pxp` умеет работать без
      `throne.db` по конфигу `subscriptions.json` (шаблон
      `subscriptions.example.json`, где для каждой подписки обязательно поле
-     `"visibility": "private" | "public"`), `--sub-url` (по умолчанию `private`)
+     `"visibility": "private" | "public"` и при необходимости задаётся словарь
+     HTTP-заголовков `"headers"` — например, `"X-HWID"` или `"User-Agent"`),
+     `--sub-url` (по умолчанию `private`)
      и `--sub-url-public` (`public`); локальные `conf/` и `warp-awg.txt` всегда
      относятся к `private`. В `results.json` хранится `visibilities` (старые
      записи по умолчанию трактуются как `["private"]`). Флаг `--include-pool`

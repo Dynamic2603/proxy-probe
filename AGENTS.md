@@ -42,8 +42,10 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   напрямую в `Stage 3a`, с масштабированием сетевых таймаутов через
   `scale_chain_timeouts` под двойную цепочку).
 - Парсинг и оркестрация (`parsers.py`, `orchestrator.py`): онлайн-подписки
-  загружаются через `curl_cffi` (`impersonate="chrome"`,
-  `User-Agent: Throne/1.4.6`, для `file://` сохраняется `urllib`); `parse_vmess`
+  загружаются через `curl_cffi` (`impersonate="chrome"`, базовые
+  `User-Agent: Throne/1.4.6` и `Accept: */*`, регистронезависимо дополняемые
+  необязательным словарём `headers` из `subscriptions.json` без вывода значений
+  в логи/ошибки; для `file://` сохраняется `urllib`); `parse_vmess`
   поддерживает как legacy `vmess://<base64-JSON>`, так и URI-формат
   `vmess://uuid@host:port` (с декодированием HTML-сущностей `&amp;`); `vless://` с
   `type=xhttp` или `security=reality` направляются в `EngineType.XRAY`, а

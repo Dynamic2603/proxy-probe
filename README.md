@@ -194,7 +194,9 @@ Supported variables:
    - **Accumulating Pool & Scoped Subscriptions (`--subs-file`, `--sub-url`,
      `--sub-url-public`, `--include-pool`)**: `pxp` works without `throne.db`
      using `subscriptions.json` (template: `subscriptions.example.json`, where
-     each subscription must specify `"visibility": "private" | "public"`),
+     each subscription must specify `"visibility": "private" | "public"` and
+     may optionally define custom HTTP `"headers"` such as `"X-HWID"` or
+     `"User-Agent"`),
      `--sub-url` (`private` by default), and `--sub-url-public` (`public`);
      local `conf/` and `warp-awg.txt` are always `private`. `results.json`
      tracks `visibilities` (defaulting legacy entries to `["private"]`). Passing

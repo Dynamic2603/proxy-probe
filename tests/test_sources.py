@@ -292,3 +292,39 @@ def test_load_warp_source_servers_validation_and_warnings(tmp_path: Path) -> Non
     assert only_warp.name == "WARP-AWG-1"
     assert len(loaded.warnings) == 1
     assert "некорректный JSON" in loaded.warnings[0]
+
+
+def test_parse_subscriptions_config_headers_and_validation_errors() -> None:
+    payload = {
+        "subscriptions": [
+            {
+                "id": 201,
+                "name": "WithHeaders",
+                "url": "https://example.com/sub",
+                "visibility": "private",
+                "headers": {
+                    "X-HWID": "device-id-123",
+                    "User-Agent": "CustomClient/1.0",
+                },
+            }
+        ]
+    }
+    cfg = parse_subscriptions_config(json.dumps(payload))
+    (sub,) = cfg.subscriptions
+    assert sub.headers == (("X-HWID", "device-id-123"), ("User-Agent", "CustomClient/1.0"))
+    (group,) = cfg.active_groups()
+    assert group.headers == sub.headers
+
+    invalid_cases = [
+        ({"url": "https://example.com/a", "visibility": "private", "headers": ["bad"]}, "JSON-объектом"),
+        ({"url": "https://example.com/a", "visibility": "private", "headers": {"  ": "x"}}, "непустой строкой"),
+        ({"url": "https://example.com/a", "visibility": "private", "headers": {"X-Test": 123}}, "быть строкой"),
+        (
+            {"url": "https://example.com/a", "visibility": "private", "headers": {"X-HWID": "secret-hwid\nEvil"}},
+            "перевод строки",
+        ),
+    ]
+    for bad_item, err_pat in invalid_cases:
+        with pytest.raises(ValueError, match=err_pat) as exc_info:
+            parse_subscriptions_config(json.dumps({"subscriptions": [bad_item]}))
+        assert "secret-hwid" not in str(exc_info.value)

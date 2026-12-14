@@ -6,6 +6,17 @@
       "url": "https://example.com/subscription.txt",
       "visibility": "public",
       "enabled": false
+    },
+    {
+      "id": 1002,
+      "name": "Example Private Sub With HWID",
+      "url": "https://example.com/private-sub",
+      "visibility": "private",
+      "enabled": false,
+      "headers": {
+        "X-HWID": "replace-with-device-hwid",
+        "User-Agent": "Throne/1.4.6"
+      }
     }
   ]
 }

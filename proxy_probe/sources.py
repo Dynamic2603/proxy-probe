@@ -46,6 +46,7 @@ class SubscriptionSpec:
     url: str
     visibility: Visibility
     enabled: bool = True
+    headers: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,7 +56,13 @@ class SubscriptionsConfig:
     def active_groups(self) -> list[ThroneGroup]:
         """Возвращает включённые подписки в формате ThroneGroup."""
         return [
-            ThroneGroup(id=sub.id, name=sub.name, url=sub.url, visibility=sub.visibility)
+            ThroneGroup(
+                id=sub.id,
+                name=sub.name,
+                url=sub.url,
+                visibility=sub.visibility,
+                headers=sub.headers,
+            )
             for sub in self.subscriptions
             if sub.enabled
         ]
@@ -85,6 +92,31 @@ def _validate_subscription_url(raw_url: str, label: str) -> None:
         raise ValueError(f"{label}: отсутствует хост в URL")
     if scheme == "file" and not parsed.path:
         raise ValueError(f"{label}: отсутствует путь в file-URL")
+
+
+def _parse_subscription_headers(raw_headers: Any, label: str) -> tuple[tuple[str, str], ...]:
+    if raw_headers is None:
+        return ()
+    if not isinstance(raw_headers, dict):
+        # Единый контракт ValueError для ошибок схемы JSON-конфига
+        raise ValueError(f"{label}: поле 'headers' должно быть JSON-объектом")  # noqa: TRY004
+    parsed: list[tuple[str, str]] = []
+    for raw_key, raw_val in raw_headers.items():
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            raise ValueError(f"{label}: имя заголовка в 'headers' должно быть непустой строкой")
+        clean_key = raw_key.strip()
+        if "\r" in clean_key or "\n" in clean_key:
+            raise ValueError(f"{label}: недопустимый перевод строки в имени заголовка")
+        if not isinstance(raw_val, str):
+            raise ValueError(  # noqa: TRY004
+                f"{label}: значение заголовка '{clean_key}' должно быть строкой"
+            )
+        if "\r" in raw_val or "\n" in raw_val:
+            raise ValueError(
+                f"{label}: недопустимый перевод строки в значении заголовка '{clean_key}'"
+            )
+        parsed.append((clean_key, raw_val))
+    return tuple(parsed)
 
 
 def parse_subscriptions_config(raw_text: str) -> SubscriptionsConfig:
@@ -149,8 +181,16 @@ def parse_subscriptions_config(raw_text: str) -> SubscriptionsConfig:
 
         raw_name = str(item.get("name") or "").strip()
         name = raw_name or f"Sub {gid}"
+        parsed_headers = _parse_subscription_headers(item.get("headers"), label)
         specs.append(
-            SubscriptionSpec(id=gid, name=name, url=raw_url, visibility=visibility, enabled=raw_enabled)
+            SubscriptionSpec(
+                id=gid,
+                name=name,
+                url=raw_url,
+                visibility=visibility,
+                enabled=raw_enabled,
+                headers=parsed_headers,
+            )
         )
 
     return SubscriptionsConfig(subscriptions=tuple(specs))

@@ -344,6 +344,7 @@ class ThroneGroup:
     name: str
     url: str = ""
     visibility: Visibility = Visibility.PRIVATE
+    headers: tuple[tuple[str, str], ...] = ()
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

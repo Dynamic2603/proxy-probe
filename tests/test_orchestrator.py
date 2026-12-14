@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import pytest
+
 from proxy_probe.models import Server, ThroneGroup
 from proxy_probe.orchestrator import dedupe_servers, gather_sources
 
@@ -377,3 +382,54 @@ def test_fetch_subscription_uses_throne_ua_and_supports_file_scheme(tmp_path, mo
 
     monkeypatch.setattr("proxy_probe.orchestrator.cffi_requests.get", fake_502)
     assert fetch_subscription("https://sub.example.com/list") is None
+
+
+def test_fetch_subscription_and_gather_sources_merge_custom_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock
+
+    from proxy_probe.orchestrator import fetch_subscription
+    from proxy_probe.parsers import SUBSCRIPTION_USER_AGENT
+
+    seen_calls: list[dict[str, object]] = []
+
+    def fake_get(url: str, **kwargs: object) -> MagicMock:
+        seen_calls.append({"url": url, **kwargs})
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.content = b"vless://u@3.3.3.3:443?security=tls&sni=example.com#HwidNode"
+        return resp
+
+    monkeypatch.setattr("proxy_probe.orchestrator.cffi_requests.get", fake_get)
+    fetch_subscription(
+        "https://sub.example.com/custom",
+        headers=(("X-HWID", "dev-123"), ("user-agent", "Custom/2.0")),
+    )
+    (first_call,) = seen_calls
+    assert first_call["headers"] == {
+        "Accept": "*/*",
+        "X-HWID": "dev-123",
+        "user-agent": "Custom/2.0",
+    }
+
+    seen_calls.clear()
+    monkeypatch.setattr("proxy_probe.orchestrator.read_profiles_for_group", lambda _gid, _gname="": [])
+    groups = [
+        ThroneGroup(
+            id=7,
+            name="HWIDSub",
+            url="https://sub.example.com/hwid",
+            headers=(("X-HWID", "abc-999"),),
+        )
+    ]
+    gathered = gather_sources(groups, selected={7}, no_fetch=False)
+    (second_call,) = seen_calls
+    assert second_call["headers"] == {
+        "User-Agent": SUBSCRIPTION_USER_AGENT,
+        "Accept": "*/*",
+        "X-HWID": "abc-999",
+    }
+    (srv,) = gathered.servers
+    assert srv.server == "3.3.3.3"
+    assert srv.name == "HwidNode"

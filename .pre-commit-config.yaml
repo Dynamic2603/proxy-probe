@@ -19,3 +19,15 @@ repos:
         language: system
         types: [python]
         pass_filenames: false
+      - id: deptry
+        name: deptry
+        entry: uv run --no-project --with deptry deptry proxy_probe --ignore DEP003
+        language: system
+        files: ^(pyproject\.toml|proxy_probe/.*\.py)$
+        pass_filenames: false
+      - id: detect-secrets
+        name: detect-secrets
+        entry: uv run --no-project --with detect-secrets detect-secrets-hook
+        language: system
+        pass_filenames: true
+        files: \.(py|json|ya?ml|toml)$

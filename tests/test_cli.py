@@ -335,7 +335,8 @@ def test_execute_probe_pool_stage0_deduplicates_endpoint_failures() -> None:
     assert s1.result == RESULT_DEAD
     assert s2.result == RESULT_DEAD
     mock_tcp.assert_called_once()
-    assert mock_tcp.call_args.args[0] == {("10.0.0.1", 443)}
+    first_arg, *_ = mock_tcp.call_args.args
+    assert first_arg == {("10.0.0.1", 443)}
 
 
 def test_execute_probe_pool_representative_filter_dead() -> None:
@@ -765,8 +766,9 @@ def test_resolve_chain_proxies_finds_external_db_proxy(monkeypatch: Any) -> None
         registry=ProcessRegistry(),
     )
     assert len(resolved) == 1
-    assert resolved[0].host_port == "100.64.0.10:1080"
-    assert resolved[0].result == RESULT_ALIVE
+    (only,) = resolved
+    assert only.host_port == "100.64.0.10:1080"
+    assert only.result == RESULT_ALIVE
 
 
 def test_parse_group_formats_and_all_groups(monkeypatch: Any) -> None:
@@ -1618,4 +1620,56 @@ def test_stage3_incremental_checkpoint_and_deferred_prune(tmp_path: Path) -> Non
     saved_final = json.loads(cache_file.read_text(encoding="utf-8"))["servers"]
     assert "expired_old_dead" not in saved_final
     assert saved_final[s_dpi_ok.cache_key]["ok_count"] == 1
+
+
+def test_cli_no_gist_disables_gist_targets_from_env_and_args(tmp_path: Path, monkeypatch: Any) -> None:
+    from proxy_probe.cli import _finalize_and_report, _setup_environment
+
+    monkeypatch.setenv("PROXY_PROBE_GIST_PRIVATE_ID", "env_priv_gist_1")
+    monkeypatch.setenv("PROXY_PROBE_GIST_PUBLIC_ID", "env_pub_gist_2")
+
+    parser = build_arg_parser()
+    common = ["--skip-precheck", "--no-cache", "--out", str(tmp_path)]
+    args_default = parser.parse_args(common)
+    assert args_default.no_gist is False
+
+    with (
+        patch("proxy_probe.cli._resolve_agy_bin", return_value="agy"),
+        patch("proxy_probe.cli.detect_best_agy_model", return_value="gemini-3-flash"),
+        patch("proxy_probe.cli.detect_throne_versions", return_value=ThroneVersions("1.0", "1.0")),
+        patch("proxy_probe.cli.ensure_binaries", return_value=EngineBinaries(Path("sb"), Path("xr"))),
+    ):
+        ctx_default = _setup_environment(args_default)
+    assert ctx_default.gist_private_id == "env_priv_gist_1"
+    assert ctx_default.gist_public_id == "env_pub_gist_2"
+
+    args_no_gist = parser.parse_args([
+        *common,
+        "--no-gist",
+        "--gist-private",
+        "cli_priv_3",
+        "--gist-public",
+        "cli_pub_4",
+    ])
+    assert args_no_gist.no_gist is True
+    with (
+        patch("proxy_probe.cli._resolve_agy_bin", return_value="agy"),
+        patch("proxy_probe.cli.detect_best_agy_model", return_value="gemini-3-flash"),
+        patch("proxy_probe.cli.detect_throne_versions", return_value=ThroneVersions("1.0", "1.0")),
+        patch("proxy_probe.cli.ensure_binaries", return_value=EngineBinaries(Path("sb"), Path("xr"))),
+    ):
+        ctx_no_gist = _setup_environment(args_no_gist)
+    assert ctx_no_gist.gist_private_id is None
+    assert ctx_no_gist.gist_public_id is None
+
+    with patch("proxy_probe.cli.sync_files_to_gist") as sync_mock:
+        _finalize_and_report(
+            ctx=ctx_no_gist,
+            servers=[],
+            to_probe=[],
+            warnings=[],
+            dt=1.0,
+            cached_counts={},
+        )
+    sync_mock.assert_not_called()
 

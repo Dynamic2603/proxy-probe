@@ -30,7 +30,7 @@ from .cache import ResultCache, default_cache_path
 from .chain import DEFAULT_CHAIN_TOP, ChainBridge, select_chain_proxies
 from .conf import LOCAL_CONF_GROUP_ID, default_conf_dir, load_conf_servers
 from .engines import alloc_port, default_data_dir, ensure_binaries, project_root
-from .gist import GistSyncResult, mask_gist_id, resolve_gist_targets, sync_files_to_gist
+from .gist import GistSyncResult, GistTargets, mask_gist_id, resolve_gist_targets, sync_files_to_gist
 from .logging import (
     ProgressCheckpointTracker,
     configure_logging,
@@ -491,6 +491,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="ID GitHub Secret Gist для публичных списков (или переменная PROXY_PROBE_GIST_PUBLIC_ID)",
     )
     ap.add_argument(
+        "--no-gist",
+        action="store_true",
+        help=(
+            "не синхронизировать списки с GitHub Gist "
+            "(игнорирует --gist-* и PROXY_PROBE_GIST_* из окружения и .env)"
+        ),
+    )
+    ap.add_argument(
         "--private-include-public",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -726,6 +734,9 @@ def _setup_environment(
         getattr(args, "gist_private", None),
         getattr(args, "gist_public", None),
     )
+    if getattr(args, "no_gist", False):
+        gist_targets = GistTargets()
+        logger.info("Синхронизация GitHub Gist отключена (--no-gist)")
     if gist_targets.private_id:
         logger.bind(scope="private", gist_id=mask_gist_id(gist_targets.private_id)).info(
             "Синхронизация private Gist включена"

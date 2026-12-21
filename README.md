@@ -392,7 +392,10 @@ running web servers:
    codes: local Unicode QR via `segno` for `private` Gists and PNG via
    `api.qrserver.com` for `public` Gists) in a single `PATCH` request per scope
    (masking secret Gist IDs in terminal output; pass `--gist-prune-legacy` once
-   to delete old `proxy-ok.txt` and `proxy-alive.txt`).
+   to delete old `proxy-ok.txt` and `proxy-alive.txt`). Pass `--no-gist` to
+   disable Gist sync completely, even if `--gist-*` flags or
+   `PROXY_PROBE_GIST_*_ID` are set in the arguments, environment or `.env`
+   (local `data/` files are still written as usual).
 
 3. **In Throne on any device**:
    - **Gemini OK (Direct)**:

@@ -402,7 +402,10 @@ copy .env.example .env
    локальный Unicode QR через `segno` для `private` и PNG через
    `api.qrserver.com` для `public`) единым запросом `PATCH` на каждый гист
    (маскируя секретные ID гистов в выводе терминала; флаг `--gist-prune-legacy`
-   разово удалит старые `proxy-ok.txt` и `proxy-alive.txt`).
+   разово удалит старые `proxy-ok.txt` и `proxy-alive.txt`). Флаг `--no-gist`
+   полностью отключает синхронизацию с Gist, даже если `--gist-*` или
+   `PROXY_PROBE_GIST_*_ID` заданы в аргументах, окружении или `.env`
+   (локальные файлы `data/` при этом пишутся как обычно).
 
 3. **В Throne на любом устройстве**:
    - **Gemini OK (Direct)**:

@@ -47,8 +47,7 @@ def test_link_to_outbound_vless() -> None:
     assert tls_res.outbound["tls"]["server_name"] == "cdn.example.org"
 
     ws_reality = (
-        "vless://uuid-789@example.net:8443?type=ws&path=/vws&host=edge.net"
-        "&security=reality&pbk=key789#WsReality"
+        "vless://uuid-789@example.net:8443?type=ws&path=/vws&host=edge.net&security=reality&pbk=key789#WsReality"
     )
     ws_res = link_to_outbound(ws_reality)
     assert ws_res.engine == "xray"

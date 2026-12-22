@@ -127,9 +127,7 @@ def test_sync_files_to_gist_success_and_prune_legacy(tmp_path: Path) -> None:
         assert "api.qrserver.com" not in readme_text
         assert any(ch in readme_text for ch in ("█", "▀", "▄"))
 
-    get_empty_resp = _make_resp(
-        {"id": "gist_abc_123", "owner": {"login": "testuser"}, "files": {"README.md": {}}}
-    )
+    get_empty_resp = _make_resp({"id": "gist_abc_123", "owner": {"login": "testuser"}, "files": {"README.md": {}}})
     patch_empty_resp = _make_resp({"id": "gist_abc_123", "owner": {"login": "testuser"}, "files": {}})
     with patch("urllib.request.urlopen", side_effect=[get_empty_resp, patch_empty_resp]) as mock_urlopen2:
         res2 = sync_files_to_gist(
@@ -163,9 +161,9 @@ def test_build_gist_readme_hybrid_private_unicode_and_public_png() -> None:
     assert "Updated: `2026-12-09 10:30 UTC`" in priv_md
     assert "https://gist.githubusercontent.com/alice/priv_gist_123/raw/proxy-ok-direct.txt" in priv_md
     assert "api.qrserver.com" not in priv_md
-    assert render_unicode_qr(
-        "https://gist.githubusercontent.com/alice/priv_gist_123/raw/proxy-ok-direct.txt"
-    ) in priv_md
+    assert (
+        render_unicode_qr("https://gist.githubusercontent.com/alice/priv_gist_123/raw/proxy-ok-direct.txt") in priv_md
+    )
 
     pub_md = build_gist_readme(
         "alice",

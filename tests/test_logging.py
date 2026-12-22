@@ -74,6 +74,7 @@ def test_configure_logging_stderr_and_jsonl_file(tmp_path: Path) -> None:
         is_tty=False,
         stderr_stream=buf,
     )
+
     def _raise_boom() -> None:
         raise RuntimeError("boom <urlopen>")
 

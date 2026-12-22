@@ -182,9 +182,7 @@ def test_write_import_file_scoring_and_degraded_retention(tmp_path: Path) -> Non
         latency_ms=0,
     )
 
-    counts = write_import_file(
-        None, import_file, fallback_servers=[s_degraded, s_mid, s_top, s_dead]
-    )
+    counts = write_import_file(None, import_file, fallback_servers=[s_degraded, s_mid, s_top, s_dead])
     assert counts.singbox == 2
     assert counts.xray == 0
 
@@ -468,25 +466,57 @@ def test_write_import_file_fingerprint_deduplication(tmp_path: Path) -> None:
 
 def test_write_split_import_files_separates_direct_and_chain(tmp_path: Path) -> None:
     s_ok_direct = Server(
-        1, "G", "ok-d", "sing-box", "1.1.1.1", 443,
+        1,
+        "G",
+        "ok-d",
+        "sing-box",
+        "1.1.1.1",
+        443,
         {"type": "vless", "server": "1.1.1.1", "server_port": 443, "uuid": "u1", "tls": {"enabled": True}},
-        "fresh", index=1, result=RESULT_OK, via_chain=False,
+        "fresh",
+        index=1,
+        result=RESULT_OK,
+        via_chain=False,
     )
     # Тот же эндпоинт через цепочку не должен дублироваться в -chain, если direct жив
     s_ok_dup_chain = Server(
-        1, "G", "ok-dup", "sing-box", "1.1.1.1", 443,
+        1,
+        "G",
+        "ok-dup",
+        "sing-box",
+        "1.1.1.1",
+        443,
         {"type": "vless", "server": "1.1.1.1", "server_port": 443, "uuid": "u1", "tls": {"enabled": True}},
-        "fresh", index=2, result=RESULT_OK, via_chain=True,
+        "fresh",
+        index=2,
+        result=RESULT_OK,
+        via_chain=True,
     )
     s_ok_chain = Server(
-        1, "G", "ok-c", "sing-box", "2.2.2.2", 443,
+        1,
+        "G",
+        "ok-c",
+        "sing-box",
+        "2.2.2.2",
+        443,
         {"type": "vless", "server": "2.2.2.2", "server_port": 443, "uuid": "u2", "tls": {"enabled": True}},
-        "fresh", index=3, result=RESULT_OK, via_chain=True,
+        "fresh",
+        index=3,
+        result=RESULT_OK,
+        via_chain=True,
     )
     s_alive_chain = Server(
-        1, "G", "al-c", "sing-box", "3.3.3.3", 443,
+        1,
+        "G",
+        "al-c",
+        "sing-box",
+        "3.3.3.3",
+        443,
         {"type": "vless", "server": "3.3.3.3", "server_port": 443, "uuid": "u3", "tls": {"enabled": True}},
-        "fresh", index=4, result=RESULT_ALIVE, via_chain=True,
+        "fresh",
+        index=4,
+        result=RESULT_ALIVE,
+        via_chain=True,
     )
 
     res = write_split_import_files(
@@ -502,14 +532,22 @@ def test_write_split_import_files_separates_direct_and_chain(tmp_path: Path) -> 
     s_ok_direct.score = 75
     s_ok_chain.score = 80
     s_warp = Server(
-        -3, "WARP", "w1", "sing-box", "162.159.192.1", 2408,
+        -3,
+        "WARP",
+        "w1",
+        "sing-box",
+        "162.159.192.1",
+        2408,
         {
             "type": "wireguard",
             "address": ["172.16.0.2/32"],
             "private_key": "SYNTHETIC_WG_PRIV_KEY_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",  # pragma: allowlist secret
             "peers": [{"address": "162.159.192.1", "port": 2408, "public_key": "pub="}],
         },
-        "fresh", index=5, result=RESULT_OK, via_chain=False,
+        "fresh",
+        index=5,
+        result=RESULT_OK,
+        via_chain=False,
     )
     res = write_split_import_files(
         None,
@@ -707,4 +745,3 @@ def test_write_scoped_split_import_files_private_include_public_prioritizes_priv
     assert not priv_alive[2]["tag"].startswith("[🔒]")
     assert [x["server"] for x in pub_ok] == ["10.0.0.2"]
     assert not pub_ok[0]["tag"].startswith("[")
-

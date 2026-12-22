@@ -555,5 +555,3 @@ def test_degraded_dead_uses_alive_ttl(tmp_path: Path) -> None:
     }
     assert cache_inf_alive.get_valid("deg_dead", now=t_4h) is not None
     assert cache_inf_alive.get_valid("deg_dead", now=now + _dt.timedelta(hours=25)) is None
-
-

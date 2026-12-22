@@ -46,9 +46,7 @@ def test_read_profiles_for_group_ui_order(tmp_path: Path) -> None:
     con.execute(
         "CREATE TABLE groups (id INTEGER PRIMARY KEY, name TEXT, profiles_json TEXT, archive INTEGER DEFAULT 0)"
     )
-    con.execute(
-        "CREATE TABLE profiles (id INTEGER PRIMARY KEY, gid INTEGER, type TEXT, name TEXT, outbound_json TEXT)"
-    )
+    con.execute("CREATE TABLE profiles (id INTEGER PRIMARY KEY, gid INTEGER, type TEXT, name TEXT, outbound_json TEXT)")
 
     # Group has profiles ordered as: [30, 10, 20]
     con.execute(

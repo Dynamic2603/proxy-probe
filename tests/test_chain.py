@@ -136,10 +136,12 @@ def test_run_liveness_and_agy_probe_split() -> None:
 
     with (
         patch("subprocess.Popen", return_value=mock_proc),
-        patch("proxy_probe.prober.wait_port", return_value=True),
-        patch("proxy_probe.prober.preflight_check", return_value=True),
-        patch("proxy_probe.prober.payload_check", return_value=PayloadCheckResult(ok=True, bytes_read=65536)),
-        patch("proxy_probe.prober.fetch_geo", return_value=GeoLocation("🇩🇪 DE", "1.2.3.4", "DE", "Berlin", "ISP")),
+        patch("proxy_probe.prober_sandbox.wait_port", return_value=True),
+        patch("proxy_probe.prober_liveness.preflight_check", return_value=True),
+        patch("proxy_probe.prober_liveness.payload_check", return_value=PayloadCheckResult(ok=True, bytes_read=65536)),
+        patch(
+            "proxy_probe.prober_liveness.fetch_geo", return_value=GeoLocation("🇩🇪 DE", "1.2.3.4", "DE", "Berlin", "ISP")
+        ),
     ):
         live_out = run_liveness_probe(sys.executable, False, {"type": "direct"}, 21990, chain_port=20880)
         assert live_out.result == RESULT_ALIVE
@@ -148,9 +150,9 @@ def test_run_liveness_and_agy_probe_split() -> None:
 
     with (
         patch("subprocess.Popen", return_value=mock_proc),
-        patch("proxy_probe.prober.wait_port", return_value=True),
-        patch("proxy_probe.prober.geo_precheck", return_value=GeoCheckResult(blocked=False)),
-        patch("proxy_probe.prober.agy_probe") as mock_agy,
+        patch("proxy_probe.prober_sandbox.wait_port", return_value=True),
+        patch("proxy_probe.prober_liveness.geo_precheck", return_value=GeoCheckResult(blocked=False)),
+        patch("proxy_probe.prober_agy.agy_probe") as mock_agy,
     ):
         from proxy_probe.models import AgyCliResult
 

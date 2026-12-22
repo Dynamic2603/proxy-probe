@@ -26,7 +26,7 @@ from proxy_probe.prober import (
 
 def test_parse_quota_info_with_reset_time() -> None:
     raw = (
-        'error: Individual quota reached. Please upgrade your subscription to increase your limits. '
+        "error: Individual quota reached. Please upgrade your subscription to increase your limits. "
         'Resets in 50h28m27s. AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429)"}'
     )
     info = parse_quota_info(raw)
@@ -134,13 +134,13 @@ def test_run_probe_skips_agy_when_circuit_breaker_tripped() -> None:
     cb.trip("лимит квоты agy")
 
     with (
-        patch("proxy_probe.prober.build_singbox_config", return_value={}),
+        patch("proxy_probe.prober_sandbox.build_singbox_config", return_value={}),
         patch("subprocess.Popen") as mock_popen,
-        patch("proxy_probe.prober.wait_port", return_value=True),
-        patch("proxy_probe.prober.preflight_check", return_value=True),
-        patch("proxy_probe.prober.payload_check", return_value=PayloadCheckResult(ok=True, bytes_read=65536)),
-        patch("proxy_probe.prober.fetch_geo", return_value=GeoLocation("🇩🇪 Germany", "1.2.3.4")),
-        patch("proxy_probe.prober.agy_probe") as mock_agy,
+        patch("proxy_probe.prober_sandbox.wait_port", return_value=True),
+        patch("proxy_probe.prober_liveness.preflight_check", return_value=True),
+        patch("proxy_probe.prober_liveness.payload_check", return_value=PayloadCheckResult(ok=True, bytes_read=65536)),
+        patch("proxy_probe.prober_liveness.fetch_geo", return_value=GeoLocation("🇩🇪 Germany", "1.2.3.4")),
+        patch("proxy_probe.prober_agy.agy_probe") as mock_agy,
     ):
         mock_proc = MagicMock()
         mock_proc.poll.return_value = None
@@ -169,15 +169,15 @@ def test_run_probe_trips_circuit_breaker_on_quota_error() -> None:
     quota_err = "Individual quota reached. Resets in 50h."
 
     with (
-        patch("proxy_probe.prober.build_singbox_config", return_value={}),
+        patch("proxy_probe.prober_sandbox.build_singbox_config", return_value={}),
         patch("subprocess.Popen") as mock_popen,
-        patch("proxy_probe.prober.wait_port", return_value=True),
-        patch("proxy_probe.prober.preflight_check", return_value=True),
-        patch("proxy_probe.prober.payload_check", return_value=PayloadCheckResult(ok=True, bytes_read=65536)),
-        patch("proxy_probe.prober.fetch_geo", return_value=GeoLocation("🇳🇱 Netherlands", "5.6.7.8")),
-        patch("proxy_probe.prober.get_default_agy_bin", return_value="dummy_agy"),
-        patch("proxy_probe.prober.detect_best_agy_model", return_value="gemini-3-flash"),
-        patch("proxy_probe.prober.agy_probe", return_value=AgyCliResult(output=quota_err, returncode=1)),
+        patch("proxy_probe.prober_sandbox.wait_port", return_value=True),
+        patch("proxy_probe.prober_liveness.preflight_check", return_value=True),
+        patch("proxy_probe.prober_liveness.payload_check", return_value=PayloadCheckResult(ok=True, bytes_read=65536)),
+        patch("proxy_probe.prober_liveness.fetch_geo", return_value=GeoLocation("🇳🇱 Netherlands", "5.6.7.8")),
+        patch("proxy_probe.prober_agy.get_default_agy_bin", return_value="dummy_agy"),
+        patch("proxy_probe.prober_agy.detect_best_agy_model", return_value="gemini-3-flash"),
+        patch("proxy_probe.prober_agy.agy_probe", return_value=AgyCliResult(output=quota_err, returncode=1)),
     ):
         mock_proc = MagicMock()
         mock_proc.poll.return_value = None

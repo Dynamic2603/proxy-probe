@@ -143,15 +143,15 @@ def test_verify_file_against_upstream(tmp_path: Path, monkeypatch: pytest.Monkey
     good_hash = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"  # pragma: allowlist secret
 
     # 1. Upstream has no checksum -> passes gracefully
-    monkeypatch.setattr("proxy_probe.engines.fetch_upstream_sha256", lambda *args: None)
+    monkeypatch.setattr("proxy_probe.engines_base.fetch_upstream_sha256", lambda *args: None)
     assert verify_file_against_upstream(test_file, "repo", "tag", "app.zip") is True
 
     # 2. Upstream hash matches -> passes
-    monkeypatch.setattr("proxy_probe.engines.fetch_upstream_sha256", lambda *args: good_hash)
+    monkeypatch.setattr("proxy_probe.engines_base.fetch_upstream_sha256", lambda *args: good_hash)
     assert verify_file_against_upstream(test_file, "repo", "tag", "app.zip") is True
 
     # 3. Upstream hash differs -> raises SystemExit
-    monkeypatch.setattr("proxy_probe.engines.fetch_upstream_sha256", lambda *args: "0" * 64)
+    monkeypatch.setattr("proxy_probe.engines_base.fetch_upstream_sha256", lambda *args: "0" * 64)
     with pytest.raises(SystemExit):
         verify_file_against_upstream(test_file, "repo", "tag", "app.zip")
 
@@ -174,14 +174,14 @@ def test_download_and_verify_archive_cleanup_on_error(tmp_path: Path, monkeypatc
 
     dest = tmp_path / "app.zip"
     monkeypatch.setattr(
-        "proxy_probe.engines.download_file",
+        "proxy_probe.engines_base.download_file",
         lambda url, tmp, timeout=120.0: tmp.write_bytes(b"corrupted content"),
     )
 
     def mock_verify(path, repo, tag, name):
         raise SystemExit("Checksum mismatch")
 
-    monkeypatch.setattr("proxy_probe.engines.verify_file_against_upstream", mock_verify)
+    monkeypatch.setattr("proxy_probe.engines_base.verify_file_against_upstream", mock_verify)
 
     with pytest.raises(SystemExit):
         _download_and_verify_archive("http://fake.url", dest, "repo", "tag", "app.zip")
@@ -378,8 +378,8 @@ def test_ensure_binaries_preserves_custom_singbox_fork(tmp_path: Path, monkeypat
         zpath.write_bytes(b"zip")
         return DownloadedEngine(zip_path=zpath, version=ver)
 
-    monkeypatch.setattr("proxy_probe.engines._download_engine", fake_download)
-    monkeypatch.setattr("proxy_probe.engines._extract_binary", lambda dest, zpath: dest.write_bytes(b"new-xray"))
+    monkeypatch.setattr("proxy_probe.engines_base._download_engine", fake_download)
+    monkeypatch.setattr("proxy_probe.engines_base._extract_binary", lambda dest, zpath: dest.write_bytes(b"new-xray"))
 
     # Even when Xray bumps and upstream sing-box version arg differs, custom fork stays untouched
     bins = ensure_binaries("1.15.0-alpha.14", "26.11.9", bin_dir=tmp_path)
@@ -496,9 +496,9 @@ def test_ensure_binaries_linux_arm64_preserves_fork(
         zpath.write_bytes(b"zip")
         return DownloadedEngine(zip_path=zpath, version=ver)
 
-    monkeypatch.setattr("proxy_probe.engines._download_engine", fake_download)
+    monkeypatch.setattr("proxy_probe.engines_base._download_engine", fake_download)
     monkeypatch.setattr(
-        "proxy_probe.engines._extract_binary",
+        "proxy_probe.engines_base._extract_binary",
         lambda dest, _zpath: dest.write_bytes(b"new-arm64-xray"),
     )
 

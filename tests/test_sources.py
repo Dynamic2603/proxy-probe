@@ -122,11 +122,13 @@ def test_default_subs_path_env_override(tmp_path: Path, monkeypatch: pytest.Monk
 
 
 def test_build_cli_url_groups_sanitizes_tokens() -> None:
-    groups = build_cli_url_groups([
-        "https://sub.example.net/api/v1/client/subscribe?token=top_secret_abc",
-        "   ",
-        "file:///opt/proxy-probe/extra.txt",
-    ])
+    groups = build_cli_url_groups(
+        [
+            "https://sub.example.net/api/v1/client/subscribe?token=top_secret_abc",
+            "   ",
+            "file:///opt/proxy-probe/extra.txt",
+        ]
+    )
     assert len(groups) == 2
     first_g, second_g = groups
     assert first_g.name == "CLI #1 (sub.example.net)"

@@ -73,24 +73,26 @@ def test_register_warp_account_post_and_patch(monkeypatch: pytest.MonkeyPatch) -
             body = json.loads(req.data.decode("utf-8"))
             calls.append((req.get_method(), req.full_url, body))
             if req.get_method() == "POST":
-                return _FakeResp({
-                    "id": "dev-123",
-                    "token": "tok-abc",
-                    "warp_enabled": False,
-                    "config": {
-                        "client_id": client_id_b64,
-                        "interface": {"addresses": {"v4": "172.16.0.2", "v6": "fd00::2"}},
-                        "peers": [
-                            {
-                                "public_key": peer_pub,
-                                "endpoint": {"v4": "162.159.192.10:0", "ports": [2408, 4500]},
-                            }
-                        ],
-                    },
-                })
+                return _FakeResp(
+                    {
+                        "id": "dev-123",
+                        "token": "tok-abc",
+                        "warp_enabled": False,
+                        "config": {
+                            "client_id": client_id_b64,
+                            "interface": {"addresses": {"v4": "172.16.0.2", "v6": "fd00::2"}},
+                            "peers": [
+                                {
+                                    "public_key": peer_pub,
+                                    "endpoint": {"v4": "162.159.192.10:0", "ports": [2408, 4500]},
+                                }
+                            ],
+                        },
+                    }
+                )
             return _FakeResp({"warp_enabled": True})
 
-    monkeypatch.setattr("proxy_probe.warp._build_opener", lambda _proxy: _FakeOpener())
+    monkeypatch.setattr("proxy_probe.warp_api._build_opener", lambda _proxy: _FakeOpener())
 
     acc = register_warp_account(WarpKeyPair(private_key="priv=", public_key="pub="))
     assert [c[0] for c in calls] == ["POST", "PATCH"]

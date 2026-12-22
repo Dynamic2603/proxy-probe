@@ -116,10 +116,7 @@ def test_compute_summary_stats_group_order_and_rate() -> None:
 
 def test_compute_summary_stats_group_fresh_vs_cached_sorting() -> None:
     # Group Cached has 10 OK from cache (0 fresh)
-    cached_servers = [
-        _make_server(i, gid=1, gname="Cached Group", result=RESULT_OK)
-        for i in range(10)
-    ]
+    cached_servers = [_make_server(i, gid=1, gname="Cached Group", result=RESULT_OK) for i in range(10)]
     for s in cached_servers:
         s.from_cache = True
 

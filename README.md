@@ -244,11 +244,15 @@ Supported variables:
      `gstatic.com/generate_204` and a `>= 64 KB` uncompressed transfer
      (`payload_check` with `Accept-Encoding: identity`, disable via
      `--no-payload-check`, `--payload-timeout 8.0`) to filter out foreign
-     hosting connections silently stalled by TSPU after `~16–33 KB` / `~25`
-     packets (based on
+     hosting connections silently stalled after `~16 KB` (`~8` packets in
+     mobile networks); the threshold depends on the operator, region, and
+     destination network, and since `10–12 Nov 2026` UDP is affected too
+     (based on
      [`DanielLavrushin/tspu-docs`](https://github.com/DanielLavrushin/tspu-docs),
-     commit `964e6c4ad99dae10b7696e0c2a76fe94429d44e0`, review date
-     `2026-11-18`; future TSPU changes may require tuning these thresholds), run
+     commit `14df465899d48e0e0a0fd4f792b8a278b8102f2a`, review date
+     `2026-12-11`; future TSPU changes may require tuning these thresholds;
+     Stage 1 measures the single channel of the `pxp` process and does not
+     guarantee list passability in mobile networks or on other operators), run
      early `geo_precheck`, and apply Host-Representative filtering by
      `(server, server_port, sni)` (isolating distinct CDN/Anycast backends while
      deduplicating `fp` clones), while Stage 2 and Stage 3b deduplicate `agy`
@@ -331,10 +335,12 @@ Supported variables:
       WireGuard and AmneziaWG 1.0--3.1 parameters.
     - `--gen-warp` (`--warp-count`, `--warp-no-awg`, `--warp-agy`) registers a
       free Cloudflare WARP device, picks at most **1 port per unique IP per
-      run** (avoiding 40--600s TSPU sticky block timers under L3
-      `(src_ip, dst_ip, ip_proto)` hashing per
-      [`DanielLavrushin/tspu-docs`](https://github.com/DanielLavrushin/tspu-docs)
-      commit `964e6c4ad99dae10b7696e0c2a76fe94429d44e0`, `2026-11-18`), probes
+      run** (a conservative heuristic: the `2026-12-11` review of
+      [`DanielLavrushin/tspu-docs`](https://github.com/DanielLavrushin/tspu-docs),
+      commit `14df465899d48e0e0a0fd4f792b8a278b8102f2a`, describes a
+      per-destination-network volume counter and UDP freezing since
+      `10–12 Nov 2026`, and does not support the earlier L3
+      `(src_ip, dst_ip, ip_proto)` hashing / 40–600s timers rationale), probes
       candidate endpoints in isolated single-endpoint `sing-box` processes
       (including `>= 64 KB` payload verification), and accumulates verified
       profiles into `warp-awg.txt`. Passing `--auto-warp` (`--warp-min 5`,

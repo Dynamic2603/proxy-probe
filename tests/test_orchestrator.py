@@ -167,11 +167,13 @@ def test_dedupe_servers_cross_dialect_xray_and_singbox() -> None:
         import_obj={
             "protocol": "vless",
             "settings": {
-                "vnext": [{
-                    "address": "1.2.3.4",
-                    "port": 443,
-                    "users": [{"id": "uuid-1234", "flow": "xtls-rprx-vision"}],
-                }]
+                "vnext": [
+                    {
+                        "address": "1.2.3.4",
+                        "port": 443,
+                        "users": [{"id": "uuid-1234", "flow": "xtls-rprx-vision"}],
+                    }
+                ]
             },
             "streamSettings": {
                 "security": "reality",

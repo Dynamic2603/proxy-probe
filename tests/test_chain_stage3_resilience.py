@@ -156,8 +156,8 @@ def test_execute_probe_pool_marks_dpi_candidates_skipped_on_bridge_start_error(t
         ProbeOutcome(result=RESULT_DEAD, latency_ms=5000, note="preflight: туннель не пропускает трафик"),
     ]
     with (
-        patch("proxy_probe.cli._liveness_batch_worker", return_value=outcomes),
-        patch("proxy_probe.cli.ChainBridge", side_effect=RuntimeError("bridge failed")),
+        patch("proxy_probe.cli_stages._liveness_batch_worker", return_value=outcomes),
+        patch("proxy_probe.cli_pool.ChainBridge", side_effect=RuntimeError("bridge failed")),
     ):
         summary = _execute_probe_pool(
             to_probe=[direct_ok, dpi_drop],
@@ -253,7 +253,7 @@ def test_probe_open_liveness_port_logs_engine_tail_on_preflight_and_payload_fail
     )
     try:
         logs = deque(["info line", "reality verification failed | unexpected EOF"], maxlen=30)
-        with patch("proxy_probe.prober.preflight_check", return_value=False):
+        with patch("proxy_probe.prober_liveness.preflight_check", return_value=False):
             out_pf = _probe_open_liveness_port(
                 31001,
                 {"type": "vless"},
@@ -265,9 +265,9 @@ def test_probe_open_liveness_port_logs_engine_tail_on_preflight_and_payload_fail
         assert out_pf.result == RESULT_DEAD
 
         with (
-            patch("proxy_probe.prober.preflight_check", return_value=True),
+            patch("proxy_probe.prober_liveness.preflight_check", return_value=True),
             patch(
-                "proxy_probe.prober.payload_check",
+                "proxy_probe.prober_liveness.payload_check",
                 return_value=PayloadCheckResult(ok=False, bytes_read=1024, detail="EOF"),
             ),
         ):

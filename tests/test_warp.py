@@ -350,3 +350,21 @@ def test_run_warp_pipeline_check_agy_passes_base_outcome_and_filters_export(
     data = json.loads(out_file.read_text("utf-8").strip())
     assert len(data) == 1
     assert data[0]["peers"][0]["port"] == 2408
+
+
+def test_collect_bootstrap_outbounds_falls_back_to_default_data_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from proxy_probe.warp_api import _collect_bootstrap_outbounds
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    outbound = {"type": "socks", "tag": "s1", "server": "10.0.0.1", "server_port": 1080}
+    (data_dir / "proxy-alive-direct.txt").write_text(json.dumps([outbound]), encoding="utf-8")
+    monkeypatch.setenv("PROXY_PROBE_DATA_DIR", str(data_dir))
+    monkeypatch.chdir(tmp_path)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    collected = _collect_bootstrap_outbounds(cache_path=tmp_path / "missing.json", out_dir=scratch)
+    assert collected
+    assert collected[0][1].get("server") == "10.0.0.1"

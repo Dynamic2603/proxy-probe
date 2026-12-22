@@ -7,6 +7,7 @@ import dataclasses
 import datetime
 import json
 import operator
+import os
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -18,7 +19,7 @@ if TYPE_CHECKING:
 from loguru import logger
 
 from .cache import ResultCache, default_cache_path, server_from_cache_entry
-from .engines import alloc_port
+from .engines import alloc_port, project_root
 from .models import (
     ALIVE_CHAIN_FILENAME,
     ALIVE_DIRECT_FILENAME,
@@ -213,8 +214,10 @@ def _collect_bootstrap_outbounds(
         seen_json.add(sig)
         collected.append((is_xray, ob))
 
+    env_data_dir = os.environ.get("PROXY_PROBE_DATA_DIR")
+    default_dir = Path(env_data_dir).resolve() if env_data_dir else project_root() / "data"
     search_dirs: list[Path] = []
-    for d in (out_dir, Path.cwd()):
+    for d in (out_dir, Path.cwd(), default_dir):
         if d is not None and d not in search_dirs:
             search_dirs.append(d)
     for base_dir in search_dirs:

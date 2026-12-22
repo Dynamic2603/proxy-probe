@@ -75,6 +75,27 @@ def test_select_chain_proxies_auto_top_n_and_deduplication() -> None:
     assert by_host_srv.server == "2.2.2.2"
 
 
+def test_select_chain_proxies_prefer_udp_picks_xray_vless() -> None:
+    sb = _make_srv(1, "1.1.1.1", engine=EngineType.SINGBOX)
+    xr_vless = _make_srv(2, "2.2.2.2", engine=EngineType.XRAY)
+    xr_other = Server(
+        group_id=1,
+        group_name="G",
+        name="xr-other",
+        engine=EngineType.XRAY,
+        server="3.3.3.3",
+        server_port=443,
+        import_obj={"protocol": "vmess", "settings": {"address": "3.3.3.3", "port": 443}},
+        source="fresh",
+        index=3,
+        result=RESULT_OK,
+        state=STATE_ACTIVE,
+    )
+    assert [s.server for s in select_chain_proxies([sb, xr_vless], top_n=5)] == ["1.1.1.1"]
+    assert [s.server for s in select_chain_proxies([sb, xr_other, xr_vless], top_n=5, prefer_udp=True)] == ["2.2.2.2"]
+    assert [s.server for s in select_chain_proxies([sb], top_n=5, prefer_udp=True)] == ["1.1.1.1"]
+
+
 def test_build_chain_bridge_config_urltest_and_single() -> None:
     s1 = _make_srv(1, "1.1.1.1")
     s2 = _make_srv(2, "2.2.2.2")

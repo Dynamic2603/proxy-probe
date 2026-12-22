@@ -532,6 +532,7 @@ def _resolve_chain_proxies(
     timeouts: ProbeTimeouts | dict[str, float],
     stop_event: threading.Event,
     registry: ProcessRegistry,
+    prefer_udp: bool = False,
 ) -> list[Server]:
     """Подбирает входные прокси Stage 3 из пула или по всей БД Throne при явном query."""
     query = getattr(ctx, "chain_proxy", None)
@@ -539,6 +540,7 @@ def _resolve_chain_proxies(
         pool_for_export,
         top_n=getattr(ctx, "chain_top", DEFAULT_CHAIN_TOP),
         query=query,
+        prefer_udp=prefer_udp,
     )
     if chain_proxies or not query or not str(query).strip():
         return chain_proxies

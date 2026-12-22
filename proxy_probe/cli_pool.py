@@ -140,8 +140,7 @@ def _execute_probe_pool(
             if s.result
             and not (stage2_mode == Stage2Mode.AGY and s.result == RESULT_ALIVE)
             and not (
-                chain_enabled
-                and (_is_chain_retry_candidate(s) or (chain_tcp and _is_tcp_dead_chain_candidate(s)))
+                chain_enabled and (_is_chain_retry_candidate(s) or (chain_tcp and _is_tcp_dead_chain_candidate(s)))
             )
         ]
         if stage1_settled:
@@ -158,14 +157,10 @@ def _execute_probe_pool(
     added_warp_exportable = False
     new_warp_to_cache: list[Server] = []
     if getattr(ctx, "auto_warp", False) and not stop_event.is_set():
-        alive_warp_cnt = sum(
-            1 for s in pool_for_export if s.group_id == WARP_GROUP_ID and s.is_alive_exportable
-        )
+        alive_warp_cnt = sum(1 for s in pool_for_export if s.group_id == WARP_GROUP_ID and s.is_alive_exportable)
         warp_min = int(getattr(ctx, "warp_min", 5))
         if alive_warp_cnt < warp_min:
-            existing_warp_eps = [
-                (s.server, s.server_port) for s in pool_for_export if s.group_id == WARP_GROUP_ID
-            ]
+            existing_warp_eps = [(s.server, s.server_port) for s in pool_for_export if s.group_id == WARP_GROUP_ID]
             norm_tm = (
                 timeouts
                 if isinstance(timeouts, ProbeTimeouts)
@@ -278,19 +273,20 @@ def _execute_probe_pool(
 
     # Stage 3: Пакетная перепроверка сброшенных DPI серверов (и опционально TCP-dead) через мост цепочки
     dpi_candidates = [s for s in to_probe if _is_chain_retry_candidate(s)]
-    tcp_dead_candidates = (
-        [s for s in to_probe if _is_tcp_dead_chain_candidate(s)]
-        if chain_tcp
-        else []
-    )
+    tcp_dead_candidates = [s for s in to_probe if _is_tcp_dead_chain_candidate(s)] if chain_tcp else []
     stage3_skipped_keys: set[str] = set()
     if chain_enabled and (dpi_candidates or tcp_dead_candidates) and not stop_event.is_set():
+        has_wireguard_candidate = any(
+            str(s.import_obj.get("type") or s.import_obj.get("protocol") or "").strip().lower() == "wireguard"
+            for s in (*dpi_candidates, *tcp_dead_candidates)
+        )
         chain_proxies = _resolve_chain_proxies(
             ctx,
             pool_for_export,
             timeouts=timeouts,
             stop_event=stop_event,
             registry=registry,
+            prefer_udp=has_wireguard_candidate,
         )
         if chain_proxies:
             logger.bind(
@@ -311,10 +307,9 @@ def _execute_probe_pool(
                     stage3_candidates = list(dpi_candidates)
                     if tcp_dead_candidates:
                         seen_keys = {s.cache_key for s in stage3_candidates}
-                        stage3_candidates.extend(
-                            s for s in tcp_dead_candidates if s.cache_key not in seen_keys
-                        )
+                        stage3_candidates.extend(s for s in tcp_dead_candidates if s.cache_key not in seen_keys)
                     if not interrupted and stage3_candidates:
+
                         def _on_stage3_checkpoint(settled: list[Server]) -> None:
                             if ctx.cache is not None and settled:
                                 _sync_and_save_cache(
@@ -418,8 +413,7 @@ def _sync_and_save_cache(
         if outage_detected and s.result == RESULT_DEAD:
             cur = ctx.cache.entries.get(s.cache_key)
             if cur and (
-                cur.get("state") in (STATE_ACTIVE, STATE_DEGRADED)
-                or cur.get("result") in (RESULT_OK, RESULT_ALIVE)
+                cur.get("state") in (STATE_ACTIVE, STATE_DEGRADED) or cur.get("result") in (RESULT_OK, RESULT_ALIVE)
             ):
                 continue
         ctx.cache.update_from_server(s)

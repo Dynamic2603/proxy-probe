@@ -102,6 +102,13 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   наличии `ACTIVE`-узлов, приоритет отдаётся `ACTIVE` `sing-box` `AGY-OK` с
   сортировкой по качеству/задержке выше `public`, а при их отсутствии
   допускается `ACTIVE` `Xray` `AGY-OK`).
+- **UDP-способность входного хопа моста (`chain.py`):** для `wireguard`-целей
+  Stage 3 проверять TCP-здоровье моста и UDP-проход через входной хоп (debug
+  `sing-box`: `outbound/socks[chain-proxy]` → `endpoint/wireguard`); `sing-box`
+  shadowsocks-хоп может не пропускать UDP, `Xray` VLESS пропускает (замер
+  2026-12-22: `5/12` WARP `ALIVE` через Xray VLESS против `0/12` через
+  shadowsocks). `select_chain_proxies(prefer_udp=True)` при `wireguard`-целях
+  предпочитает Xray VLESS.
 - **Ограничение ТСПУ для WARP (`warp.py`, `warp_api.py`):** в `pick_warp_endpoints`
   отбирается не более 1 порта на уникальный IP за прогон; обзор `tspu-docs`
   от 2026-12-11 описывает счётчик объёма соединения по сети назначения и
@@ -246,13 +253,6 @@ xray-core, sing, utls) и AWG поддерживает.
 каждого кандидата ниже — живой замер на канале процесса `pxp`.
 Срез выполнен 2026-12-22; результаты — в тексте пунктов.
 
-- [ ] **UDP-совместимый входной хоп для WireGuard в Stage 3:** живая проверка
-  2026-12-22 (12 WARP AWG 3.1): прямое подключение `0/12`; через автоматически
-  выбранный мост (3 `sing-box` shadowsocks) `0/12`; через мост с `Xray` VLESS
-  входным хопом `5/12` `ALIVE` (preflight+payload через `ChainBridge`, до 12.5 с).
-  Надо при `wireguard`-целях предпочитать UDP-совместимый входной хоп (Xray
-  VLESS) либо проверять его UDP-способность в `select_chain_proxies`/`ChainBridge`;
-  plain WireGuard в пробе `DEAD` и прямо, и через мосты.
 - [ ] **Ревизия эвристики `pick_warp_endpoints` (`warp.py`, `warp_api.py`):** обоснование
   L3-хэширования `(src_ip, dst_ip, ip_proto)` и таймеров 40–600 с новым обзором
   не подтверждено; описан счётчик объёма соединения по сети назначения.

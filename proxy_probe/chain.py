@@ -52,12 +52,15 @@ def select_chain_proxies(
     servers: list[Server],
     top_n: int = DEFAULT_CHAIN_TOP,
     query: str | None = None,
+    *,
+    prefer_udp: bool = False,
 ) -> list[Server]:
     """Отбирает входные прокси-серверы для моста цепочки Stage 3 (SSOT).
 
     При наличии query ищет узел по 1-based индексу, host:port или подстроке имени.
     При автовыборе отбирает до top_n лучших прямых живых узлов sing-box (дедуплицированных
-    по эндпоинту) для построения отказоустойчивой группы urltest.
+    по эндпоинту) для построения отказоустойчивой группы urltest. При `prefer_udp`
+    (wireguard-цели Stage 3) предпочитает UDP-совместимый входной хоп Xray VLESS.
     """
     alive_results = (RESULT_OK, RESULT_ALIVE, RESULT_BLOCK)
     if query and query.strip():
@@ -131,6 +134,18 @@ def select_chain_proxies(
         return selected
 
     healthy_active = [s for s in direct_alive if s.state == STATE_ACTIVE and s.result != RESULT_BLOCK]
+    if prefer_udp:
+        udp_vless = [
+            s
+            for s in direct_alive
+            if s.engine == EngineType.XRAY
+            and str(s.import_obj.get("type") or s.import_obj.get("protocol") or "").strip().lower() == "vless"
+        ]
+        if udp_vless:
+            udp_active = [s for s in udp_vless if s.state == STATE_ACTIVE and s.result != RESULT_BLOCK] or udp_vless
+            udp_active.sort(key=_rank_key, reverse=True)
+            best_udp, *_ = udp_active
+            return [best_udp]
     sb_active_ok = [s for s in healthy_active if s.engine == EngineType.SINGBOX and s.result == RESULT_OK]
     if sb_active_ok:
         return _pick_unique_singbox(sb_active_ok)
@@ -164,10 +179,7 @@ def build_chain_bridge_config(proxies: list[Server], listen_port: int) -> Bridge
         first_xr, *_ = proxies
         xr_out = xray_shorthand_to_v2ray(first_xr.import_obj)
         xr_out["tag"] = "chain-exit"
-        if (
-            isinstance(ss := xr_out.get("streamSettings"), dict)
-            and isinstance(sockopt := ss.get("sockopt"), dict)
-        ):
+        if isinstance(ss := xr_out.get("streamSettings"), dict) and isinstance(sockopt := ss.get("sockopt"), dict):
             sockopt.pop("dialerProxy", None)
         cfg_xr: dict[str, Any] = {
             "log": {"loglevel": "error", "access": ""},

@@ -419,23 +419,6 @@ running web servers:
 
 --------------------------------------------------------------------------------
 
-## Roadmap (TODO)
-
-- [ ] **Multi-target validation**: Pluggable probe modules for diverse tools and
-  services.
-- [ ] **Server badging on export**: Prefixing profile names with working target
-  badges (e.g. `[AGY|GH] 🇩🇪 Germany`).
-- [x] **Autonomous standalone mode & pool rotation**: Standalone
-  `subscriptions.json`, `--include-pool`, `--auto-warp`, and Chrome uTLS
-  `--stage2-mode tokenless` (cross-platform `linux/arm64` support without
-  Throne UI or `agy`).
-- [ ] **Extended client adapters**: Direct import/export for v2rayN, Clash Verge
-  Rev / Mihomo, Nekoray, and raw sing-box configs.
-- [ ] **Graphical User Interface (GUI)**: Desktop/web UI for visual pool
-  management, target selection, and one-click testing.
-
---------------------------------------------------------------------------------
-
 ## License
 
 This project is licensed under the [MIT License](LICENSE).

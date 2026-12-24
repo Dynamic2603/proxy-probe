@@ -36,10 +36,13 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   лимитом `<= 2` (`max_per_sni`), фильтром
   представителей `(server, server_port, sni)` по `gstatic.com/generate_204` +
   скачивание `>= 64 КБ` несжатого payload против обрыва ТСПУ + гео по `tm.geo` и
-  `geo_precheck` через `curl_cffi` Chrome uTLS) -> `Stage 2` (`agy` с
+  `geo_precheck` через `curl_cffi` Chrome uTLS) ->   `Stage 2` (`agy` с
   дедупликацией по `ip_out` и защитой `QuotaCircuitBreaker`, безтокенный
-  `tokenless` либо `api-key` через `GET /v1beta/models?pageSize=1` с
-  `GEMINI_API_KEY` без расхода токенов генерации) -> `Stage 3` (`ChainBridge`
+  `tokenless` со строгим пересечением `gemini.google.com/app?hl=en` и
+  `policies.google.com/terms?hl=en-US` без Cookie, либо `api-key`,
+  пересекающий оба Web-источника с `GET /v1beta/models?pageSize=1` по
+  `GEMINI_API_KEY` без расхода токенов генерации; `CAPTCHA`/`INDETERMINATE`
+  удерживаются в `ALIVE`, в заметку выводится alpha-3 код региона Google) -> `Stage 3` (`ChainBridge`
   для узлов, сброшенных DPI на Stage 1, и опционально `--chain-tcp-dead`
   напрямую в `Stage 3a`, с масштабированием сетевых таймаутов через
   `scale_chain_timeouts` под двойную цепочку; с 2026-12-22 включаются и
@@ -234,10 +237,7 @@ xray-core, sing, utls) и AWG поддерживает.
   категорию `Proxy-Probe: ядро и CLI` (`~132k` токенов) на независимые
   подкатегории (ядро/модели/парсеры против сетевого пробера/WARP и CLI/TUI),
   чтобы не загружать весь пакет в контекст при точечных правках.
-- [ ] **Резервная геопроверка `policies.google.com` для `--stage2-mode tokenless`:**
-  при срабатывании `/sorry/` капчи на `gemini.google.com` выполнять fallback-запрос
-  к `https://policies.google.com/terms?hl=en-US` для извлечения alpha-3 региона
-  (`\d,\d,200,"([A-Z]{3})"`) без Cookie.
+
 - [ ] **Опциональный внешний Go-префильтр для сверхкрупных дампов:** оценить
   подключение однопроцессного внешнего чекера (например, `xray-knife`) как
   Stage 0/1 префильтра для многодесятимегабайтных сырых списков перед основным

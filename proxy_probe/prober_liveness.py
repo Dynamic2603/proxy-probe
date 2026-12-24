@@ -38,11 +38,14 @@ from .models import (
     extract_outbound_sni,
 )
 from .parsers import extract_host_port
-from .prober_http import (
+from .prober_geo import (
     IpGeoCheckCache,
     api_key_geo_check,
-    fetch_geo,
     geo_precheck,
+    policies_geo_check,
+)
+from .prober_http import (
+    fetch_geo,
     payload_check,
     preflight_check,
     resolve_ingress_country,
@@ -152,101 +155,99 @@ def _probe_open_liveness_port(
                 via_chain=via_chain,
             )
 
-        if stage2_mode == Stage2Mode.API_KEY:
-            if geo_cache is not None and geo_res.ip_out:
-                pre = geo_cache.get_or_probe(
-                    geo_res.ip_out,
-                    lambda: api_key_geo_check(port, gemini_api_key, tm.geo_precheck),
-                )
-            else:
-                pre = api_key_geo_check(port, gemini_api_key, tm.geo_precheck)
-        elif geo_cache is not None and geo_res.ip_out:
-            pre = geo_cache.get_or_probe(
-                geo_res.ip_out,
-                lambda: geo_precheck(port, tm.geo_precheck),
-            )
-        else:
-            pre = geo_precheck(port, tm.geo_precheck)
-
-        if pre.status == GeminiGeoStatus.BLOCKED or pre.blocked:
-            block_tag = "api-key" if stage2_mode == Stage2Mode.API_KEY else "быстрый precheck"
-            logger.bind(
-                stage=stage2_mode.value if stage2_mode == Stage2Mode.API_KEY else "geo_precheck",
-                ip_out=geo_res.ip_out,
-                region=pre.region,
-                reason=pre.reason,
-                via_chain=via_chain,
-            ).debug("Геоблок Gemini на precheck")
+        def _outcome(
+            result: str,
+            note_text: str,
+            web_status: str = "",
+        ) -> ProbeOutcome:
             return ProbeOutcome(
-                result=RESULT_BLOCK,
-                note=f"геоблок ({block_tag}: {pre.reason})",
+                result=result,
+                note=note_text,
                 latency_ms=tunnel_latency_ms,
                 country=geo_res.country,
                 ip_out=geo_res.ip_out,
                 country_code=geo_res.country_code,
                 city=geo_res.city,
                 org=geo_res.org,
-                web_status=WEB_STATUS_BLOCKED,
+                web_status=web_status,
                 ingress_country_code=ingress_country_code,
                 ingress_ip=ingress_ip,
                 via_chain=via_chain,
             )
 
+        def _cached_geo_call(cache_key: str, fn: Any) -> Any:
+            if geo_cache is not None and geo_res.ip_out:
+                return geo_cache.get_or_probe(cache_key, fn)
+            return fn()
+
+        web_res = _cached_geo_call(geo_res.ip_out, lambda: geo_precheck(port, tm.geo_precheck))
+        if web_res.status == GeminiGeoStatus.BLOCKED or web_res.blocked:
+            logger.bind(
+                stage="geo_precheck",
+                ip_out=geo_res.ip_out,
+                region=web_res.region,
+                reason=web_res.reason,
+                via_chain=via_chain,
+            ).debug("Геоблок Gemini на precheck")
+            return _outcome(RESULT_BLOCK, f"геоблок (быстрый precheck: {web_res.reason})", WEB_STATUS_BLOCKED)
+
+        pol_res = _cached_geo_call(
+            f"policies:{geo_res.ip_out}",
+            lambda: policies_geo_check(port, tm.geo_precheck),
+        )
+        if pol_res.status == GeminiGeoStatus.BLOCKED or pol_res.blocked:
+            logger.bind(
+                stage="policies_precheck",
+                ip_out=geo_res.ip_out,
+                region=pol_res.region,
+                reason=pol_res.reason,
+                via_chain=via_chain,
+            ).debug("Геоблок Google на policies")
+            return _outcome(RESULT_BLOCK, f"геоблок (policies: {pol_res.reason})", WEB_STATUS_BLOCKED)
+
         if stage2_mode in (Stage2Mode.TOKENLESS, Stage2Mode.API_KEY):
+            if web_res.status == GeminiGeoStatus.CAPTCHA:
+                return _outcome(RESULT_ALIVE, "туннель жив (gemini captcha)", WEB_STATUS_CAPTCHA)
+            if pol_res.status == GeminiGeoStatus.CAPTCHA:
+                return _outcome(RESULT_ALIVE, "туннель жив (policies captcha)", WEB_STATUS_CAPTCHA)
+            if web_res.status != GeminiGeoStatus.ALLOWED:
+                return _outcome(RESULT_ALIVE, f"туннель жив ({web_res.reason})")
+            if pol_res.status != GeminiGeoStatus.ALLOWED:
+                return _outcome(RESULT_ALIVE, f"туннель жив (policies: {pol_res.reason})")
+
+            if web_res.region and pol_res.region and web_res.region != pol_res.region:
+                region_label = f"{web_res.region}/{pol_res.region}"
+            else:
+                region_label = web_res.region or pol_res.region or "OK"
+
+            if stage2_mode == Stage2Mode.API_KEY:
+                api_res = _cached_geo_call(
+                    f"api-key:{geo_res.ip_out}",
+                    lambda: api_key_geo_check(port, gemini_api_key, tm.geo_precheck),
+                )
+                logger.bind(
+                    stage=stage2_mode.value,
+                    ip_out=geo_res.ip_out,
+                    region=region_label,
+                    status=api_res.status.value,
+                    via_chain=via_chain,
+                ).debug("Результат Stage 2 проверки")
+                if api_res.status == GeminiGeoStatus.BLOCKED or api_res.blocked:
+                    return _outcome(RESULT_BLOCK, f"геоблок (api-key: {api_res.reason})", WEB_STATUS_BLOCKED)
+                if api_res.status != GeminiGeoStatus.ALLOWED:
+                    return _outcome(RESULT_ALIVE, f"туннель жив ({api_res.reason})")
+                ok_note = f"gemini-api ({region_label}) [chain]" if via_chain else f"gemini-api ({region_label})"
+                return _outcome(RESULT_OK, ok_note)
+
             logger.bind(
                 stage=stage2_mode.value,
                 ip_out=geo_res.ip_out,
-                region=pre.region,
-                status=pre.status.value,
+                region=region_label,
+                status=web_res.status.value,
                 via_chain=via_chain,
             ).debug("Результат Stage 2 проверки")
-            if pre.status == GeminiGeoStatus.ALLOWED:
-                if stage2_mode == Stage2Mode.API_KEY:
-                    ok_label = geo_res.country_code or "OK"
-                    ok_note = f"gemini-api ({ok_label}) [chain]" if via_chain else f"gemini-api ({ok_label})"
-                else:
-                    ok_note = f"gemini-utls ({pre.region}) [chain]" if via_chain else f"gemini-utls ({pre.region})"
-                return ProbeOutcome(
-                    result=RESULT_OK,
-                    note=ok_note,
-                    latency_ms=tunnel_latency_ms,
-                    country=geo_res.country,
-                    ip_out=geo_res.ip_out,
-                    country_code=geo_res.country_code,
-                    city=geo_res.city,
-                    org=geo_res.org,
-                    ingress_country_code=ingress_country_code,
-                    ingress_ip=ingress_ip,
-                    via_chain=via_chain,
-                )
-            if pre.status == GeminiGeoStatus.CAPTCHA:
-                return ProbeOutcome(
-                    result=RESULT_ALIVE,
-                    note="туннель жив (gemini captcha)",
-                    latency_ms=tunnel_latency_ms,
-                    country=geo_res.country,
-                    ip_out=geo_res.ip_out,
-                    country_code=geo_res.country_code,
-                    city=geo_res.city,
-                    org=geo_res.org,
-                    web_status=WEB_STATUS_CAPTCHA,
-                    ingress_country_code=ingress_country_code,
-                    ingress_ip=ingress_ip,
-                    via_chain=via_chain,
-                )
-            return ProbeOutcome(
-                result=RESULT_ALIVE,
-                note=f"туннель жив ({pre.reason})",
-                latency_ms=tunnel_latency_ms,
-                country=geo_res.country,
-                ip_out=geo_res.ip_out,
-                country_code=geo_res.country_code,
-                city=geo_res.city,
-                org=geo_res.org,
-                ingress_country_code=ingress_country_code,
-                ingress_ip=ingress_ip,
-                via_chain=via_chain,
-            )
+            ok_note = f"gemini-utls ({region_label}) [chain]" if via_chain else f"gemini-utls ({region_label})"
+            return _outcome(RESULT_OK, ok_note)
 
     note = "жив через цепочку [chain]" if via_chain else "туннель жив (gstatic 204)"
     return ProbeOutcome(

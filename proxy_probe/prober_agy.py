@@ -13,7 +13,7 @@ import time
 from collections import deque
 from functools import cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
@@ -37,10 +37,7 @@ from .models import (
     QuotaInfo,
     parse_quota_info,
 )
-from .prober_http import (
-    IpGeoCheckCache,
-    web_probe,
-)
+from .prober_http import web_probe
 from .prober_liveness import _probe_open_liveness_port
 from .prober_sandbox import (
     ProcessRegistry,
@@ -49,6 +46,9 @@ from .prober_sandbox import (
     sandbox_engine,
     scale_chain_timeouts,
 )
+
+if TYPE_CHECKING:
+    from .prober_geo import IpGeoCheckCache
 
 AGY_PROMPT = "Reply with only the word OK"
 

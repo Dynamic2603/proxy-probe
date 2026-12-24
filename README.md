@@ -276,19 +276,22 @@ Supported variables:
      (`,2,1,200,"([A-Z]{3})"`).
    - Nodes resolving to restricted regions (`RUS`, `BLR`, `CHN`, etc.) are
      classified as `AGY-BLOCK` without invoking `agy`.
-   - Under `--stage2-mode agy` (default), `ALLOWED`, `CAPTCHA`
-     (`429`/`/sorry/`), and `INDETERMINATE` nodes proceed to `agy`; under
-     `--stage2-mode tokenless`, `ALLOWED` becomes `AGY-OK`, while Cloudflare
-     Workers/Pages proxies (except WireGuard/WARP, due to rotating shared egress
-     IPs), `CAPTCHA` (`[captcha]`), and TLS/indeterminate responses remain
-     `ALIVE` in `proxy-alive-*`.
-   - Under `--stage2-mode api-key` (requires `GEMINI_API_KEY` or
-     `GOOGLE_API_KEY` in `.env`/environment), Stage 1/3a queries
-     `GET /v1beta/models?pageSize=1` via Chrome uTLS (`IpGeoCheckCache` per
-     `ip_out`, zero inference tokens): `200` becomes `AGY-OK`,
-     `400 FAILED_PRECONDITION` (`User location is not supported`) becomes
-     `AGY-BLOCK`, while key/rate-limit/TLS errors and Cloudflare Workers/Pages
-     remain `ALIVE`.
+  - Under `--stage2-mode agy` (default), `ALLOWED`, `CAPTCHA`
+    (`429`/`/sorry/`), and `INDETERMINATE` nodes proceed to `agy`; under
+    `--stage2-mode tokenless`, both `gemini.google.com/app?hl=en` and
+    `policies.google.com/terms?hl=en-US` (no `Cookie`, Chrome uTLS, cached per
+    `ip_out`) must return `ALLOWED` to become `AGY-OK`, any `BLOCKED` becomes
+    `AGY-BLOCK`, while Cloudflare Workers/Pages proxies (except WireGuard/WARP),
+    `CAPTCHA`, and `INDETERMINATE` responses remain `ALIVE` (fail-closed) in
+    `proxy-alive-*`.
+  - Under `--stage2-mode api-key` (requires `GEMINI_API_KEY` or `GOOGLE_API_KEY`
+    in `.env`/environment), Stage 1/3a requires both `gemini.google.com` and
+    `policies.google.com/terms` to return `ALLOWED` before calling
+    `GET /v1beta/models?pageSize=1` via Chrome uTLS (isolated `IpGeoCheckCache`
+    keys per `ip_out`, zero inference tokens): `200` becomes `AGY-OK` labeled
+    with Google's alpha-3 region, `BLOCKED` on any check becomes `AGY-BLOCK`,
+    while `CAPTCHA`, key/rate-limit/TLS errors, and Cloudflare Workers/Pages
+    remain `ALIVE`.
    - Control flags: `--no-geo-precheck`, `--geo-precheck-timeout` (default `8.0`
      s), `--stage2-mode {agy,tokenless,api-key}`, `--check-web`.
 

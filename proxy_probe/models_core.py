@@ -122,6 +122,7 @@ PAYLOAD_CHECK_URLS: tuple[str, ...] = (
 )
 PAYLOAD_CHECK_MIN_BYTES: int = 65536
 GEMINI_APP_URL = "https://gemini.google.com/app?hl=en"
+GEMINI_POLICIES_URL = "https://policies.google.com/terms?hl=en-US"
 GEMINI_MODELS_LIST_URL = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1"
 BANNED_GEMINI_ALPHA3: frozenset[str] = frozenset({
     "RUS",

@@ -284,16 +284,20 @@ copy .env.example .env
      статус `AGY-BLOCK` без запуска `agy`.
    - При `--stage2-mode agy` (по умолчанию) узлы со статусами `ALLOWED`,
      `CAPTCHA` (`429`/`/sorry/`) и `INDETERMINATE` передаются в `agy`; при
-     `--stage2-mode tokenless` узлы `ALLOWED` получают `AGY-OK`, а прокси на
-     базе Cloudflare Workers/Pages (кроме WireGuard/WARP, из-за ротации общих
-     egress IP), узлы с капчей (`[captcha]`) или сбоем TLS остаются в `ALIVE`
-     (`proxy-alive-*`).
+     `--stage2-mode tokenless` статус `AGY-OK` выдаётся только при `ALLOWED`
+     одновременно на `gemini.google.com/app?hl=en` и
+     `policies.google.com/terms?hl=en-US` (без `Cookie`, Chrome uTLS, кэш по
+     `ip_out`), любой `BLOCKED` даёт `AGY-BLOCK`, а прокси на базе Cloudflare
+     Workers/Pages (кроме WireGuard/WARP), капча и `INDETERMINATE` остаются в
+     `ALIVE` (fail-closed) в `proxy-alive-*`.
    - При `--stage2-mode api-key` (требует `GEMINI_API_KEY` или `GOOGLE_API_KEY`
-     в `.env`/окружении) Stage 1/3a вызывает `GET /v1beta/models?pageSize=1`
-     через Chrome uTLS (`IpGeoCheckCache` по `ip_out`, 0 токенов инференса):
-     `200` даёт `AGY-OK`, `400 FAILED_PRECONDITION` (`User location is not
-     supported`) даёт `AGY-BLOCK`, а ошибки ключа/лимита/TLS и Cloudflare
-     Workers/Pages остаются в `ALIVE`.
+     в `.env`/окружении) Stage 1/3a сначала проверяет `ALLOWED` на обоих
+     Web-эндпоинтах (`gemini.google.com` и `policies.google.com/terms`), затем
+     вызывает `GET /v1beta/models?pageSize=1` через Chrome uTLS (раздельные
+     ключи `IpGeoCheckCache` по `ip_out`, 0 токенов инференса): `200` даёт
+     `AGY-OK` с alpha-3 кодом региона Google, `BLOCKED` на любой проверке даёт
+     `AGY-BLOCK`, а капча, ошибки ключа/лимита/TLS и Cloudflare Workers/Pages
+     остаются в `ALIVE`.
    - Флаги управления: `--no-geo-precheck`, `--geo-precheck-timeout` (по
      умолчанию `8.0` с), `--stage2-mode {agy,tokenless,api-key}`, `--check-web`.
 

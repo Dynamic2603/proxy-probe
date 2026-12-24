@@ -366,6 +366,7 @@ def _has_direct_cli_mode(args: argparse.Namespace, raw_argv: list[str]) -> bool:
         or getattr(args, "all_groups", False)
         or getattr(args, "subset", 0) > 0
         or getattr(args, "refresh_cache", False)
+        or getattr(args, "refresh_ok", False)
         or getattr(args, "refresh_dead", False)
         or getattr(args, "refresh_alive", False)
         or getattr(args, "refresh_blocked", False)

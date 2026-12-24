@@ -951,3 +951,38 @@ def test_setup_environment_tokenless_skips_agy(tmp_path: Path) -> None:
     assert ctx.batch_size == 16
     assert ctx.auto_warp is True
     assert ctx.out_dir == tmp_path
+
+
+def test_collect_and_select_servers_refresh_ok() -> None:
+    from proxy_probe.cli import _collect_and_select_servers, _has_direct_cli_mode
+    from proxy_probe.models import RESULT_BLOCK
+
+    s_ok = Server(1, "g", "s_ok", "sing-box", "1.1.1.1", 443, {"server": "1.1.1.1", "server_port": 443}, "fresh")
+    s_alive = Server(1, "g", "s_alive", "sing-box", "2.2.2.2", 443, {"server": "2.2.2.2", "server_port": 443}, "fresh")
+    s_block = Server(1, "g", "s_block", "sing-box", "3.3.3.3", 443, {"server": "3.3.3.3", "server_port": 443}, "fresh")
+    s_dead = Server(1, "g", "s_dead", "sing-box", "4.4.4.4", 443, {"server": "4.4.4.4", "server_port": 443}, "fresh")
+
+    cache_entries = {
+        s_ok.cache_key: {"result": RESULT_OK, "country_code": "DE", "score": 70, "state": "ACTIVE"},
+        s_alive.cache_key: {"result": RESULT_ALIVE, "score": 0, "state": "ACTIVE"},
+        s_block.cache_key: {"result": RESULT_BLOCK, "score": 0, "state": "ACTIVE"},
+        s_dead.cache_key: {"result": RESULT_DEAD, "score": 0, "state": "DEAD"},
+    }
+
+    mock_cache = MagicMock()
+    mock_cache.get_valid_server.side_effect = lambda s: cache_entries.get(s.cache_key)
+
+    args_refresh_ok = build_arg_parser().parse_args(["--group", "1", "--refresh-ok"])
+    assert _has_direct_cli_mode(args_refresh_ok, []) is True
+
+    with patch(
+        "proxy_probe.cli_runtime.gather_sources",
+        return_value=GatheredSources([s_ok, s_alive, s_block, s_dead], []),
+    ):
+        res = _collect_and_select_servers(args=args_refresh_ok, groups=[ThroneGroup(id=1, name="g")], cache=mock_cache)
+    assert res is not None
+    assert [s.server for s in res.to_probe] == ["1.1.1.1"]
+    assert res.cached_counts.get(RESULT_ALIVE) == 1
+    assert res.cached_counts.get(RESULT_BLOCK) == 1
+    assert res.cached_counts.get(RESULT_DEAD) == 1
+    assert res.cached_counts.get(RESULT_OK) is None

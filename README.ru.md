@@ -58,6 +58,9 @@ uv run pxp --jobs 8 --no-pause
 uv run pxp --group 14,3,26
 uv run pxp --all-groups --refresh-alive --refresh-blocked
 
+# Принудительно перепроверить только серверы AGY-OK, сохранив ALIVE, AGY-BLOCK и DEAD
+uv run pxp --refresh-ok
+
 # Принудительно перепроверить только упавшие серверы (DEAD), сохранив AGY-OK и AGY-BLOCK
 uv run pxp --refresh-dead
 

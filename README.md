@@ -58,6 +58,9 @@ uv run pxp --jobs 8 --no-pause
 uv run pxp --group 14,3,26
 uv run pxp --all-groups --refresh-alive --refresh-blocked
 
+# Force recheck only AGY-OK servers, keeping cached ALIVE, AGY-BLOCK, and DEAD
+uv run pxp --refresh-ok
+
 # Force recheck only dead servers, keeping cached AGY-OK and AGY-BLOCK
 uv run pxp --refresh-dead
 

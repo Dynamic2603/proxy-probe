@@ -488,6 +488,8 @@ def _collect_and_select_servers(
         s.index = i
 
     refresh_statuses: set[str] = set()
+    if getattr(args, "refresh_ok", False):
+        refresh_statuses.add(RESULT_OK)
     if getattr(args, "refresh_dead", False):
         refresh_statuses.add(RESULT_DEAD)
     if getattr(args, "refresh_alive", False):

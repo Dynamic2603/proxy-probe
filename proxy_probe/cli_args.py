@@ -191,6 +191,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-cache", action="store_true", help="не читать и не сохранять кэш результатов")
     ap.add_argument("--refresh-cache", action="store_true", help="принудительно перепроверить серверы из кэша")
     ap.add_argument(
+        "--refresh-ok",
+        action="store_true",
+        help="принудительно перепроверить серверы со статусом AGY-OK из кэша",
+    )
+    ap.add_argument(
         "--refresh-dead",
         action="store_true",
         help="принудительно перепроверить серверы со статусом DEAD из кэша (сохраняя AGY-OK, ALIVE и AGY-BLOCK)",

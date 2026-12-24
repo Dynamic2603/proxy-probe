@@ -28,7 +28,8 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
 - Пользовательское описание режимов, флагов и схемы кэша ---
   [`README.ru.md`](README.ru.md) и [`README.md`](README.md).
 - Конвейер проверки (`cli_args.py`, `cli_runtime.py`, `cli_stages.py`,
-  `cli_pool.py`, `prober_http.py`, `prober_sandbox.py`, `prober_liveness.py`,
+  `cli_pool.py`, `prober_http.py`, `prober_geo.py`, `prober_sandbox.py`,
+  `prober_liveness.py`,
   `prober_agy.py`, `chain.py`): `Stage 0` (L4 TCP
   предфильтр, UDP-протоколы `hysteria2`/`tuic`/`wireguard` проходят напрямую) ->
   `Stage 1` (пакетные in-memory песочницы `run_liveness_batch` с предвалидацией
@@ -130,6 +131,12 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   `DEBUG`-логами `Stage 3a` следует читать потоково всю цепочку
   `proxy-probe.jsonl.*` + `proxy-probe.jsonl`, а не брать срез хвоста `[-N:]`
   только из основного файла.
+- **Схема артефактов кэша и экспорта (`cache.py`, `reporter.py`):**
+  `data/results.json` имеет верхнеуровневый объект
+  `{"meta": {...}, "servers": {<cache_key>: {...}}}` (словари узлов лежат
+  строго под ключом `servers`), а каждый `data/{private,public}/proxy-*.txt`
+  содержит `1` или `2` JSON-массива построчно (строка `1` --- `sing-box` из
+  `outbounds`/`endpoints`, строка `2` при наличии --- `xray`).
 
 <!-- TODO:
 # TODO

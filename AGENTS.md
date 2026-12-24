@@ -86,7 +86,7 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   наследует короткий `ttl_alive` при `ttl_alive > 0`,
   `deploy/systemd/proxy-probe.service` использует `--stage2-mode api-key`,
   `--preflight-timeout 8.0`, `10800` с для живых статусов, `172800` с для `DEAD`,
-  `--batch-size 8` и `--jobs 4` без `--chain-tcp-dead`).
+  `--batch-size 4` и `--jobs 2` без `--chain-tcp-dead`).
 - Безопасность (`security.py`): небезопасные конфигурации (открытый трафик без
   TLS, `allowInsecure` без пиннинга, потоковые шифры Shadowsocks
   `STREAM_CIPHERS`) безусловно отсеиваются на входе, при загрузке кэша и перед

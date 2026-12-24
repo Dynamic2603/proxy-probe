@@ -74,7 +74,7 @@ uv run pxp --gen-warp --warp-count 12 --warp-agy
 uv run pxp --gist-private <PRIVATE_GIST_ID> --gist-public <PUBLIC_GIST_ID>
 
 # Autonomous headless/Linux run without throne.db or agy (tokenless Gemini region check, pool re-probing, auto WARP refill; reference units in deploy/systemd/)
-uv run pxp --all-groups --stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --batch-size 8 --jobs 4 --ttl-dead 172800 --out data --cache data/results.json --lock-file data/.pxp.lock --table none --no-pause --gist-private <PRIVATE_GIST_ID> --gist-public <PUBLIC_GIST_ID>
+uv run pxp --all-groups --stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --batch-size 4 --jobs 2 --ttl-dead 172800 --out data --cache data/results.json --lock-file data/.pxp.lock --table none --no-pause --gist-private <PRIVATE_GIST_ID> --gist-public <PUBLIC_GIST_ID>
 ```
 
 --------------------------------------------------------------------------------
@@ -224,7 +224,7 @@ Supported variables:
      re-probe in the next cycle; `deploy/systemd/proxy-probe.service` uses
      `--stage2-mode api-key`, `--preflight-timeout 8.0`, `10800` s = 3 h for
      live statuses so 4 h timer runs accumulate `ok_count`, `172800` s = 48 h for
-     `DEAD`, and `--jobs 4` without `--chain-tcp-dead`). Note that `AGY-OK` /
+     `DEAD`, and `--jobs 2 --batch-size 4` without `--chain-tcp-dead`). Note that `AGY-OK` /
      `AGY-BLOCK`
      characterizes **Google's internal egress IP geolocation / reputation for
      Gemini**, whereas client-to-proxy passability through ISP DPI/TSPU is

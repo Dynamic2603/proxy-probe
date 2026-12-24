@@ -74,7 +74,7 @@ uv run pxp --gen-warp --warp-count 12 --warp-agy
 uv run pxp --gist-private <PRIVATE_GIST_ID> --gist-public <PUBLIC_GIST_ID>
 
 # Автономный серверный/Linux запуск без throne.db и agy (безтокенная проверка региона Gemini, перепроверка пула и авто-WARP; эталонные юниты — deploy/systemd/)
-uv run pxp --all-groups --stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --batch-size 8 --jobs 4 --ttl-dead 172800 --out data --cache data/results.json --lock-file data/.pxp.lock --table none --no-pause --gist-private <PRIVATE_GIST_ID> --gist-public <PUBLIC_GIST_ID>
+uv run pxp --all-groups --stage2-mode tokenless --subs-file subscriptions.json --include-pool --auto-warp --batch-size 4 --jobs 2 --ttl-dead 172800 --out data --cache data/results.json --lock-file data/.pxp.lock --table none --no-pause --gist-private <PRIVATE_GIST_ID> --gist-public <PUBLIC_GIST_ID>
 ```
 
 --------------------------------------------------------------------------------
@@ -230,7 +230,7 @@ copy .env.example .env
      узлы на сутки; эталонный юнит `deploy/systemd/proxy-probe.service` передаёт
      `--stage2-mode api-key`, `--preflight-timeout 8.0`, `10800` с = 3 ч для
      живых статусов (под 4-часовой таймер для накопления `ok_count`), `172800` с
-     = 48 ч для `DEAD` и `--jobs 4` без `--chain-tcp-dead`). Статусы
+     = 48 ч для `DEAD` и `--jobs 2 --batch-size 4` без `--chain-tcp-dead`). Статусы
      `AGY-OK` / `AGY-BLOCK` отражают именно **внутреннюю геолокацию и репутацию
      egress IP у Google для Gemini**, тогда как проходимость канала от клиента
      до прокси сквозь ТСПУ проверяется отдельно payload-тестом Stage 1 и

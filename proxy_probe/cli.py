@@ -24,9 +24,9 @@ from loguru import logger
 
 from .cache import ResultCache, default_cache_path
 from .cli_args import _GROUP_TOKEN_RE, LIVENESS_BATCH_SIZE, _ExtendGroupIdsAction, build_arg_parser
-from .cli_pool import (
+from .cli_pool import _execute_probe_pool
+from .cli_report import (
     MIN_PROBED_FOR_OUTAGE_GUARD,
-    _execute_probe_pool,
     _finalize_and_report,
     _is_mass_network_outage,
     _sync_and_save_cache,

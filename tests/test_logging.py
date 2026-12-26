@@ -145,3 +145,23 @@ def test_make_progress_bar_non_tty_silent_and_checkpoints() -> None:
     assert "completed=6" in logged
     assert "completed=10" in logged
     assert "elapsed_s=31.0" in logged
+    assert "eta_s=20.7" in logged
+    assert "eta_s=0.0" in logged
+
+    resumed_buf = io.StringIO()
+    configure_logging(level=LogLevel.INFO, is_tty=False, stderr_stream=resumed_buf)
+    try:
+        res_ticks = iter([0.0, 10.0])
+        res_tracker = ProgressCheckpointTracker(
+            stage="stage3a",
+            total=100,
+            interval_s=5.0,
+            is_tty=False,
+            clock=lambda: next(res_ticks),
+            initial_completed=90,
+        )
+        assert res_tracker.maybe_log(95) is True
+    finally:
+        logger.remove()
+
+    assert "eta_s=10.0" in resumed_buf.getvalue()

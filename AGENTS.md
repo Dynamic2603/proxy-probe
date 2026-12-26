@@ -85,7 +85,11 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   локальные `.txt` (с защитой `preserve_non_empty=True` от затирания уже
   непустого файла пустым) и публикует непустые списки в Gist по интервалу
   `--gist-sync-interval` (по умолчанию `1800` с, `include_readme=False`), а
-  `prune_expired_dead()` вызывается в финале завершённого прогона. TTL задаётся
+  `prune_expired_dead()` вызывается в финале завершённого прогона; снимок
+  прерванного прогона `data/run_state.json` сохраняется на чекпоинтах и при
+  `Ctrl+C`/`SIGTERM` для продолжения с места остановки через `--resume`
+  (давность до `--resume-max-age` = `43200` с, с очисткой файла при полном
+  завершении). TTL задаётся
   через `--ttl-*` или `PROXY_PROBE_TTL_*` (`STATE_DEGRADED` со статусом `DEAD`
   наследует короткий `ttl_alive` при `ttl_alive > 0`,
   `deploy/systemd/proxy-probe.service` задаёт `MALLOC_ARENA_MAX=2`, `--stage2-mode api-key`,

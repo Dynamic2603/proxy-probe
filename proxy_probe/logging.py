@@ -250,6 +250,7 @@ class ProgressCheckpointTracker:
         interval_s: float = 30.0,
         is_tty: bool | None = None,
         clock: Callable[[], float] = time.monotonic,
+        initial_completed: int = 0,
     ) -> None:
         if total < 0:
             raise ValueError("total должен быть неотрицательным")
@@ -260,6 +261,7 @@ class ProgressCheckpointTracker:
         self.interval_s = interval_s
         self.is_tty = bool(sys.stderr and sys.stderr.isatty()) if is_tty is None else is_tty
         self._clock = clock
+        self._initial_completed = max(0, initial_completed)
         self._started_at = clock()
         self._last_logged_at = self._started_at
 
@@ -272,12 +274,21 @@ class ProgressCheckpointTracker:
         if not done and (now - self._last_logged_at) < self.interval_s:
             return False
         self._last_logged_at = now
-        elapsed_s = round(max(0.0, now - self._started_at), 1)
+        raw_elapsed = max(0.0, now - self._started_at)
+        elapsed_s = round(raw_elapsed, 1)
+        session_done = max(0, completed - self._initial_completed)
+        eta_s: float | None = None
+        if done:
+            eta_s = 0.0
+        elif session_done > 0 and raw_elapsed > 0.0:
+            remaining = max(0, self.total - completed)
+            eta_s = round(remaining * (raw_elapsed / session_done), 1)
         logger.bind(
             stage=self.stage,
             completed=completed,
             total=self.total,
             elapsed_s=elapsed_s,
+            eta_s=eta_s,
             **extra_fields,
         ).info("Прогресс этапа")
         return True

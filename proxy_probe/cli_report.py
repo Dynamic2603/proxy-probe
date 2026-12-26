@@ -24,6 +24,7 @@ from .reporter import (
     _file_has_profiles,
     write_scoped_split_import_files,
 )
+from .run_state import clear_run_state
 from .stats import compute_summary_stats
 from .ui import print_results_table, print_summary_panel
 
@@ -249,4 +250,6 @@ def _finalize_and_report(
         out_dir=ctx.out_dir,
         log_path=ctx.log_path,
     )
+    if not interrupted and ctx.run_state_path is not None:
+        clear_run_state(ctx.run_state_path)
 

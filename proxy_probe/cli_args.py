@@ -416,6 +416,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     ap.add_argument(
+        "--resume",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="возобновить прерванный прогон из run_state.json (--no-resume для чистого старта)",
+    )
+    ap.add_argument(
+        "--resume-max-age",
+        type=int,
+        default=43200,
+        help="максимальный возраст снимка паузы run_state.json (сек, по умолчанию 43200 = 12 ч; 0 = без срока)",
+    )
+    ap.add_argument(
         "--private-include-public",
         action=argparse.BooleanOptionalAction,
         default=None,

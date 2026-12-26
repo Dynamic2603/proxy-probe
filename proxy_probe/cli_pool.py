@@ -31,6 +31,7 @@ from .prober import (
     QuotaCircuitBreaker,
 )
 from .reporter import write_scoped_split_import_files
+from .run_state import save_run_state
 from .sources import WARP_GROUP_ID
 from .ui import format_cached_counters
 from .warp import (
@@ -67,11 +68,28 @@ def _execute_probe_pool(
     agy_semaphore = threading.Semaphore(concurrency)
     completed_count = 0
 
-    # Stage 0: Прямой L4 TCP-предфильтр
-    to_probe_stage1 = list(to_probe)
-    if getattr(ctx, "use_tcp_prefilter", True):
+    pool_for_export = all_servers if all_servers is not None else to_probe
+    stage3_done_keys: set[str] = set(getattr(ctx, "resume_stage3_done_keys", frozenset()))
+
+    def _save_active_state(stage_name: str) -> None:
+        if ctx.run_state_path is not None and ctx.resume_scope_hash:
+            with contextlib.suppress(OSError):
+                save_run_state(
+                    ctx.run_state_path,
+                    created_at=ctx.resume_created_at,
+                    scope_hash=ctx.resume_scope_hash,
+                    subs_hash=ctx.resume_subs_hash,
+                    stage=stage_name,
+                    stage3_done_keys=stage3_done_keys,
+                    servers=pool_for_export,
+                )
+
+    # Stage 0: Прямой L4 TCP-предфильтр только для ещё не проверенных узлов
+    stage0_candidates = [s for s in to_probe if not s.result]
+    to_probe_stage1 = list(stage0_candidates)
+    if getattr(ctx, "use_tcp_prefilter", True) and stage0_candidates:
         stage0_res = _run_tcp_stage(
-            to_probe,
+            stage0_candidates,
             timeout=getattr(ctx, "tcp_timeout", 1.5),
             max_workers=getattr(ctx, "tcp_concurrency", 100),
             stop_event=stop_event,
@@ -79,6 +97,7 @@ def _execute_probe_pool(
         )
         completed_count += stage0_res.count
         if stage0_res.interrupted:
+            _save_active_state("stage0")
             return PoolProbeSummary(completed=completed_count, interrupted=True)
         to_probe_stage1 = stage0_res.servers
 
@@ -97,8 +116,11 @@ def _execute_probe_pool(
     )
     completed_count += stage1_res.count
     interrupted = stage1_res.interrupted
-    alive_direct = stage1_res.servers
+    resumed_alive_direct = [s for s in to_probe if s.result == RESULT_ALIVE and not s.via_chain]
+    seen_alive_ids = {id(s) for s in stage1_res.servers}
+    alive_direct = list(stage1_res.servers) + [s for s in resumed_alive_direct if id(s) not in seen_alive_ids]
     if interrupted:
+        _save_active_state("stage1")
         unretried = (
             frozenset(s.cache_key for s in to_probe if _is_chain_retry_candidate(s))
             if chain_enabled
@@ -110,7 +132,7 @@ def _execute_probe_pool(
             stage3_skipped_keys=unretried,
         )
 
-    pool_for_export = all_servers if all_servers is not None else to_probe
+    _save_active_state("stage1")
     stage2_mode = getattr(ctx, "stage2_mode", Stage2Mode.AGY)
 
     # Сначала сбрасываем живые прокси Stage 1 на диск, чтобы --auto-warp мог опираться на них
@@ -246,6 +268,7 @@ def _execute_probe_pool(
         )
         interrupted = stage2_res.interrupted
         if interrupted:
+            _save_active_state("stage2")
             unretried = (
                 frozenset(s.cache_key for s in to_probe if _is_chain_retry_candidate(s))
                 if chain_enabled
@@ -256,6 +279,7 @@ def _execute_probe_pool(
                 interrupted=True,
                 stage3_skipped_keys=unretried,
             )
+        _save_active_state("stage2")
         with contextlib.suppress(OSError):
             write_scoped_split_import_files(
                 ctx.cache,
@@ -276,8 +300,12 @@ def _execute_probe_pool(
             )
 
     # Stage 3: Пакетная перепроверка сброшенных DPI серверов (и опционально TCP-dead) через мост цепочки
-    dpi_candidates = [s for s in to_probe if _is_chain_retry_candidate(s)]
-    tcp_dead_candidates = [s for s in to_probe if _is_tcp_dead_chain_candidate(s)] if chain_tcp else []
+    dpi_candidates = [s for s in to_probe if _is_chain_retry_candidate(s) and s.cache_key not in stage3_done_keys]
+    tcp_dead_candidates = (
+        [s for s in to_probe if _is_tcp_dead_chain_candidate(s) and s.cache_key not in stage3_done_keys]
+        if chain_tcp
+        else []
+    )
     stage3_skipped_keys: set[str] = set()
     if chain_enabled and (dpi_candidates or tcp_dead_candidates) and not stop_event.is_set():
         has_wireguard_candidate = any(
@@ -319,7 +347,9 @@ def _execute_probe_pool(
 
                         def _on_stage3_checkpoint(settled: list[Server]) -> None:
                             nonlocal last_gist_sync_at
-                            stage3_settled_keys.update(s.cache_key for s in settled)
+                            settled_keys = [s.cache_key for s in settled]
+                            stage3_settled_keys.update(settled_keys)
+                            stage3_done_keys.update(settled_keys)
                             if ctx.cache is not None and settled:
                                 _sync_and_save_cache(
                                     ctx,
@@ -340,6 +370,7 @@ def _execute_probe_pool(
                                     private_include_public=ctx.private_include_public,
                                     preserve_non_empty=True,
                                 )
+                            _save_active_state("stage3a")
                             if gist_interval_s > 0 and (ctx.gist_private_id or ctx.gist_public_id):
                                 now_m = time.monotonic()
                                 if (now_m - last_gist_sync_at) >= gist_interval_s:
@@ -392,10 +423,17 @@ def _execute_probe_pool(
         if chain_enabled and dpi_candidates:
             stage3_skipped_keys.update(s.cache_key for s in dpi_candidates if s.cache_key not in stage3_skipped_keys)
 
+    if interrupted:
+        _save_active_state("stage3a" if stage3_candidates_present(dpi_candidates, tcp_dead_candidates) else "stage2")
+
     return PoolProbeSummary(
         completed=completed_count,
         interrupted=interrupted,
         stage3_skipped_keys=frozenset(stage3_skipped_keys),
     )
+
+
+def stage3_candidates_present(dpi_candidates: list[Server], tcp_dead_candidates: list[Server]) -> bool:
+    return bool(dpi_candidates or tcp_dead_candidates)
 
 

@@ -82,6 +82,15 @@ from .prober import (
     QuotaCircuitBreaker,
     detect_best_agy_model,
 )
+from .run_state import (
+    clear_run_state,
+    compute_scope_hash,
+    compute_subs_fingerprint,
+    default_run_state_path,
+    load_run_state,
+    merge_resumed_servers,
+    server_needs_probe,
+)
 from .sources import (
     POOL_GROUP_ID,
     WARP_GROUP_ID,
@@ -98,6 +107,7 @@ from .throne import (
     set_throne_dir,
 )
 from .ui import (
+    prompt_resume_interactive,
     prompt_warp_options_interactive,
     select_main_action_interactive,
 )
@@ -288,23 +298,147 @@ def _run_probe_pipeline(args: argparse.Namespace, *, interactive_loop: bool = Fa
     if not has_any_source:
         raise SystemExit("Нет ни БД Throne, ни автономных подписок/конфигов (задайте --subs-file, --sub-url или conf/)")
 
-    selection = _collect_and_select_servers(
-        run_args,
-        groups,
-        preloaded_cache,
-        extra_group_servers=extra_group_servers,
-        interactive_loop=interactive_loop,
+    subs_path_for_hash = (
+        Path(subs_file_arg)
+        if subs_file_arg is not None
+        else (default_subs_path() if default_subs_path().is_file() else None)
     )
-    if selection is None:
-        logger.info("Ничего не выбрано")
-        if not interactive_loop:
-            pause_on_exit(run_args.no_pause)
-        return
+    subs_hash = compute_subs_fingerprint(subs_path_for_hash)
+    run_state_path = default_run_state_path(out_dir_preview)
+    resume_arg = getattr(run_args, "resume", None)
+    resume_max_age_s = max(0, int(getattr(run_args, "resume_max_age", 43200)))
+    has_refresh_override = bool(
+        getattr(run_args, "refresh_cache", False)
+        or getattr(run_args, "refresh_ok", False)
+        or getattr(run_args, "refresh_dead", False)
+        or getattr(run_args, "refresh_alive", False)
+        or getattr(run_args, "refresh_blocked", False)
+        or getattr(run_args, "subset", 0) > 0
+        or getattr(run_args, "no_cache", False)
+    )
+    if resume_arg is False or has_refresh_override:
+        clear_run_state(run_state_path)
+
+    selected_for_scope = (
+        {g.id for g in groups} if getattr(run_args, "all_groups", False) else {int(x) for x in run_args.group}
+    )
+    s2_mode_val = Stage2Mode(str(getattr(run_args, "stage2_mode", Stage2Mode.AGY.value)))
+    ch_en = bool(getattr(run_args, "chain", True))
+    ch_tcp = bool(getattr(run_args, "chain_tcp_dead", False))
+    scope_hash = compute_scope_hash(
+        selected_groups=selected_for_scope,
+        stage2_mode=s2_mode_val,
+        chain=ch_en,
+        chain_tcp_dead=ch_tcp,
+        use_tcp_prefilter=not getattr(run_args, "no_tcp_prefilter", False),
+        use_payload_check=not bool(getattr(run_args, "no_payload_check", False)),
+        use_geo_precheck=not getattr(run_args, "no_geo_precheck", False),
+        auto_warp=auto_warp_flag,
+        check_web=bool(getattr(run_args, "check_web", False)),
+    )
+    loaded_run_state = None
+    if not has_refresh_override and resume_arg is not False and selected_for_scope:
+        loaded_run_state = load_run_state(
+            run_state_path, max_age_s=resume_max_age_s, expected_scope_hash=scope_hash
+        )
+        if loaded_run_state is not None and resume_arg is None and interactive_loop:
+            rem_cnt = sum(
+                1
+                for srv in loaded_run_state.servers
+                if server_needs_probe(
+                    srv,
+                    stage2_mode=s2_mode_val,
+                    chain_enabled=ch_en,
+                    chain_tcp_dead=ch_tcp,
+                    stage3_done_keys=loaded_run_state.stage3_done_keys,
+                )
+            )
+            choice = prompt_resume_interactive(
+                stage=loaded_run_state.stage,
+                remaining_count=rem_cnt,
+                total_count=len(loaded_run_state.servers),
+                created_at=loaded_run_state.created_at,
+            )
+            if choice is None:
+                return
+            if not choice:
+                clear_run_state(run_state_path)
+                loaded_run_state = None
+        elif loaded_run_state is not None and resume_arg is None and not interactive_loop:
+            loaded_run_state = None
+
+    resume_stage3_done_keys: frozenset[str] = frozenset()
+    resume_created_at = ""
+    if loaded_run_state is not None and loaded_run_state.subs_hash == subs_hash:
+        resumed_servers = list(loaded_run_state.servers)
+        resumed_to_probe = [
+            srv
+            for srv in resumed_servers
+            if server_needs_probe(
+                srv,
+                stage2_mode=s2_mode_val,
+                chain_enabled=ch_en,
+                chain_tcp_dead=ch_tcp,
+                stage3_done_keys=loaded_run_state.stage3_done_keys,
+            )
+        ]
+        selection = ServerSelection(
+            servers=resumed_servers,
+            to_probe=resumed_to_probe,
+            cached_counts={},
+            cached_unique_hosts={},
+            warnings=list(conf_warnings),
+        )
+        resume_stage3_done_keys = loaded_run_state.stage3_done_keys
+        resume_created_at = loaded_run_state.created_at
+        logger.bind(
+            stage=loaded_run_state.stage, remaining=len(resumed_to_probe), total=len(resumed_servers)
+        ).info("Возобновление прерванного прогона из run_state.json")
+    else:
+        collected = _collect_and_select_servers(
+            run_args,
+            groups,
+            preloaded_cache,
+            extra_group_servers=extra_group_servers,
+            interactive_loop=interactive_loop,
+        )
+        if collected is None:
+            logger.info("Ничего не выбрано")
+            if not interactive_loop:
+                pause_on_exit(run_args.no_pause)
+            return
+        selection = collected
+        if loaded_run_state is not None:
+            merged = merge_resumed_servers(selection.servers, loaded_run_state.servers)
+            rebuilt_probe = [
+                srv
+                for srv in merged.servers
+                if srv in selection.to_probe
+                and server_needs_probe(
+                    srv,
+                    stage2_mode=s2_mode_val,
+                    chain_enabled=ch_en,
+                    chain_tcp_dead=ch_tcp,
+                    stage3_done_keys=loaded_run_state.stage3_done_keys,
+                )
+            ]
+            selection = ServerSelection(
+                servers=merged.servers,
+                to_probe=rebuilt_probe,
+                cached_counts=selection.cached_counts,
+                cached_unique_hosts=selection.cached_unique_hosts,
+                warnings=selection.warnings,
+            )
+            resume_stage3_done_keys = loaded_run_state.stage3_done_keys
+            resume_created_at = loaded_run_state.created_at
+            logger.bind(
+                restored=merged.restored_count, remaining=len(rebuilt_probe), total=len(merged.servers)
+            ).info("Подписки изменились: восстановлен прогресс совпавших узлов")
 
     ctx = _setup_environment(run_args, preloaded_cache=preloaded_cache)
-    ctx.chain = bool(getattr(run_args, "chain", True))
-    ctx.chain_proxy = getattr(run_args, "chain_proxy", None)
-    ctx.chain_tcp_dead = bool(getattr(run_args, "chain_tcp_dead", False))
+    ctx.chain, ctx.chain_proxy, ctx.chain_tcp_dead = ch_en, getattr(run_args, "chain_proxy", None), ch_tcp
+    ctx.resume_scope_hash, ctx.resume_subs_hash = scope_hash, subs_hash
+    ctx.resume_created_at, ctx.resume_stage3_done_keys = resume_created_at, resume_stage3_done_keys
 
     servers = selection.servers
     to_probe = selection.to_probe

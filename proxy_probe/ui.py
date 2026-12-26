@@ -288,6 +288,38 @@ def prompt_probe_options_interactive(
         return None
 
 
+def prompt_resume_interactive(
+    *,
+    stage: str,
+    remaining_count: int,
+    total_count: int,
+    created_at: str,
+) -> bool | None:
+    """Спрашивает в TUI, продолжить ли обнаруженный незавершённый прогон."""
+    if not sys.stdin or not sys.stdin.isatty():
+        return True
+
+    from InquirerPy import inquirer
+    from InquirerPy.base.control import Choice
+
+    try:
+        sel = inquirer.select(
+            message=(
+                f"Найден прерванный прогон от {created_at} "
+                f"(стадия {stage}, осталось {remaining_count} из {total_count}):"
+            ),
+            choices=[
+                Choice(value=True, name="Продолжить с места остановки (--resume)"),
+                Choice(value=False, name="Начать новый цикл заново (--no-resume)"),
+            ],
+            default=True,
+            cycle=True,
+        ).execute()
+        return bool(sel)
+    except (EOFError, KeyboardInterrupt):
+        return None
+
+
 def select_groups_interactive(
     groups: list[ThroneGroup],
     counts: dict[int, int],

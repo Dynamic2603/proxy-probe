@@ -211,7 +211,9 @@ Supported variables:
      Stage 3a saves incremental checkpoints every 250 nodes / 120 s, refreshes
      local split `.txt` exports while preserving non-empty files, and pushes
      non-empty lists to GitHub Gist every `--gist-sync-interval` seconds —
-     default `1800`, `0` to disable mid-run sync).
+     default `1800`, `0` to disable mid-run sync; interrupted runs persist
+     `data/run_state.json` for `--resume` within `--resume-max-age` `43200` s
+     without repeating completed Stage 0/1 work).
      Subscriptions are
      fetched over HTTP/HTTPS via `curl_cffi` (`User-Agent: Throne/1.4.6`).
    - **Local Network Outage Guard & Overlap Lock (`--lock-file`)**: if at least

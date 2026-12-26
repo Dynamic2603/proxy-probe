@@ -421,7 +421,7 @@ def run_liveness_batch(
             err_note = f"движок не запустился: {exc}"
 
         if started:
-            workers = max(1, len(batch_items), min(max_workers, len(batch_items)))
+            workers = max(1, min(max_workers, len(batch_items)))
             host_semaphores: dict[str, threading.Semaphore] = {}
             sni_semaphores: dict[str, threading.Semaphore] = {}
 

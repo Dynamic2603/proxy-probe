@@ -198,6 +198,9 @@ def _run_tcp_stage(
     finally:
         pbar_tcp.close()
 
+    if stop_event.is_set():
+        return _StageResult(servers=[], count=0, interrupted=True)
+
     dt_tcp = time.perf_counter() - t0_tcp
     dead_cnt = 0
     survivors: list[Server] = []
@@ -321,43 +324,57 @@ def _run_liveness_stage(
         wave_servers: list[Server],
         siblings_map: dict[tuple[str, int, str], list[Server]] | None = None,
     ) -> list[Server]:
-        nonlocal completed
+        nonlocal completed, interrupted
         surviving_siblings: list[Server] = []
         batches = _chunk_servers_by_engine(wave_servers, batch_size=batch_size)
         fut_map = {_submit_batch(b): b for b in batches}
-        for fut in concurrent.futures.as_completed(fut_map):
-            srv_batch = fut_map[fut]
+        pending = set(fut_map)
+        while pending:
             if stop_event.is_set():
+                interrupted = True
+                registry.kill_all()
                 break
-            try:
-                outcomes = fut.result()
-            except Exception as exc:
-                outcomes = [
-                    ProbeOutcome(result=RESULT_DEAD, note=f"ошибка: {exc}", via_chain=chain_port is not None)
-                    for _ in srv_batch
-                ]
-            for s, out in zip(srv_batch, outcomes, strict=True):
-                _apply_outcome(s, out)
-                if out.result == RESULT_DEAD or stage2_mode != Stage2Mode.AGY or s.result != RESULT_ALIVE:
-                    pending_checkpoint.append(s)
-                if siblings_map is not None:
-                    ep = _rep_group_key(s)
-                    if ep in siblings_map:
-                        if out.result == RESULT_DEAD:
-                            for sib in siblings_map[ep]:
-                                if chain_port is None:
-                                    sib.result = RESULT_DEAD
-                                    sib.latency_ms = s.latency_ms
-                                    sib.note = f"отсев по узлу ({s.note})"
-                                pending_checkpoint.append(sib)
-                                stage_counts[RESULT_DEAD] += 1
-                                completed += 1
-                                pbar.update(1)
-                        else:
-                            surviving_siblings.extend(siblings_map[ep])
-            pbar.set_postfix_str(format_live_counters(stage_counts), refresh=False)
-            tracker.maybe_log(completed, counters=dict(stage_counts))
-            _flush_checkpoint()
+            wait_res = concurrent.futures.wait(
+                pending,
+                timeout=0.5,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            if stop_event.is_set():
+                interrupted = True
+                registry.kill_all()
+                break
+            for fut in wait_res.done:
+                pending.discard(fut)
+                srv_batch = fut_map[fut]
+                try:
+                    outcomes = fut.result()
+                except Exception as exc:
+                    outcomes = [
+                        ProbeOutcome(result=RESULT_DEAD, note=f"ошибка: {exc}", via_chain=chain_port is not None)
+                        for _ in srv_batch
+                    ]
+                for s, out in zip(srv_batch, outcomes, strict=True):
+                    _apply_outcome(s, out)
+                    if out.result == RESULT_DEAD or stage2_mode != Stage2Mode.AGY or s.result != RESULT_ALIVE:
+                        pending_checkpoint.append(s)
+                    if siblings_map is not None:
+                        ep = _rep_group_key(s)
+                        if ep in siblings_map:
+                            if out.result == RESULT_DEAD:
+                                for sib in siblings_map[ep]:
+                                    if chain_port is None:
+                                        sib.result = RESULT_DEAD
+                                        sib.latency_ms = s.latency_ms
+                                        sib.note = f"отсев по узлу ({s.note})"
+                                    pending_checkpoint.append(sib)
+                                    stage_counts[RESULT_DEAD] += 1
+                                    completed += 1
+                                    pbar.update(1)
+                            else:
+                                surviving_siblings.extend(siblings_map[ep])
+                pbar.set_postfix_str(format_live_counters(stage_counts), refresh=False)
+                tracker.maybe_log(completed, counters=dict(stage_counts))
+                _flush_checkpoint()
         return surviving_siblings
 
     try:
@@ -387,7 +404,8 @@ def _run_liveness_stage(
         ex.shutdown(wait=False, cancel_futures=True)
     finally:
         pbar.close()
-        if interrupted:
+        if interrupted or stop_event.is_set():
+            interrupted = True
             stop_event.set()
             registry.kill_all()
             ex.shutdown(wait=False, cancel_futures=True)
@@ -481,32 +499,46 @@ def _run_agy_stage(
 
     try:
         fut_map = {_submit(s): s for s in representatives}
-        for fut in concurrent.futures.as_completed(fut_map):
-            s = fut_map[fut]
+        pending = set(fut_map)
+        while pending:
             if stop_event.is_set():
+                interrupted = True
+                registry.kill_all()
                 break
-            try:
-                outcome = fut.result()
-            except Exception as e:
-                s.result = RESULT_ALIVE
-                s.note = f"agy ошибка: {e}"
-            else:
-                s.apply_outcome(outcome)
-            stage_counts[s.result] += 1
-            completed += 1
-            pbar.update(1)
+            wait_res = concurrent.futures.wait(
+                pending,
+                timeout=0.5,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            if stop_event.is_set():
+                interrupted = True
+                registry.kill_all()
+                break
+            for fut in wait_res.done:
+                pending.discard(fut)
+                s = fut_map[fut]
+                try:
+                    outcome = fut.result()
+                except Exception as e:
+                    s.result = RESULT_ALIVE
+                    s.note = f"agy ошибка: {e}"
+                else:
+                    s.apply_outcome(outcome)
+                stage_counts[s.result] += 1
+                completed += 1
+                pbar.update(1)
 
-            ip_key = (s.ip_out or "").strip()
-            if ip_key and ip_key in ip_siblings_map:
-                for sib in ip_siblings_map[ip_key]:
-                    sib.result = s.result
-                    sib.note = s.note
-                    sib.web_status = s.web_status
-                    stage_counts[sib.result] += 1
-                    completed += 1
-                    pbar.update(1)
-            pbar.set_postfix_str(format_live_counters(stage_counts), refresh=False)
-            tracker.maybe_log(completed, counters=dict(stage_counts))
+                ip_key = (s.ip_out or "").strip()
+                if ip_key and ip_key in ip_siblings_map:
+                    for sib in ip_siblings_map[ip_key]:
+                        sib.result = s.result
+                        sib.note = s.note
+                        sib.web_status = s.web_status
+                        stage_counts[sib.result] += 1
+                        completed += 1
+                        pbar.update(1)
+                pbar.set_postfix_str(format_live_counters(stage_counts), refresh=False)
+                tracker.maybe_log(completed, counters=dict(stage_counts))
     except KeyboardInterrupt:
         interrupted = True
         logger.bind(stage=desc, completed=completed, total=total).warning("Проверка прервана пользователем")
@@ -515,7 +547,8 @@ def _run_agy_stage(
         ex.shutdown(wait=False, cancel_futures=True)
     finally:
         pbar.close()
-        if interrupted:
+        if interrupted or stop_event.is_set():
+            interrupted = True
             stop_event.set()
             registry.kill_all()
             ex.shutdown(wait=False, cancel_futures=True)

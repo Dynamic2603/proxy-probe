@@ -8,11 +8,16 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
+import signal
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 from dotenv import load_dotenv
 from loguru import logger
@@ -321,17 +326,21 @@ def _run_probe_pipeline(args: argparse.Namespace, *, interactive_loop: bool = Fa
     t0 = time.time()
 
     circuit_breaker = ctx.initial_circuit_breaker or QuotaCircuitBreaker()
-    summary = _execute_probe_pool(
-        to_probe=to_probe,
-        jobs=run_args.jobs,
-        timeouts=timeouts,
-        ctx=ctx,
-        print_timeout=print_timeout,
-        cached_counts=cached_counts,
-        circuit_breaker=circuit_breaker,
-        cached_unique_hosts=cached_unique_hosts,
-        all_servers=servers,
-    )
+    stop_event = threading.Event()
+    sig_state = _TerminationSignalState()
+    with _install_termination_handler(stop_event, sig_state):
+        summary = _execute_probe_pool(
+            to_probe=to_probe,
+            jobs=run_args.jobs,
+            timeouts=timeouts,
+            ctx=ctx,
+            print_timeout=print_timeout,
+            cached_counts=cached_counts,
+            circuit_breaker=circuit_breaker,
+            cached_unique_hosts=cached_unique_hosts,
+            all_servers=servers,
+            stop_event=stop_event,
+        )
 
     dt = time.time() - t0
 
@@ -350,7 +359,8 @@ def _run_probe_pipeline(args: argparse.Namespace, *, interactive_loop: bool = Fa
 
     if summary.interrupted:
         if not interactive_loop:
-            sys.exit(130)
+            exit_code = 143 if sig_state.signum == signal.SIGTERM else 130
+            sys.exit(exit_code)
         return
 
     if not interactive_loop:
@@ -379,6 +389,33 @@ def _has_direct_cli_mode(args: argparse.Namespace, raw_argv: list[str]) -> bool:
     ):
         return True
     return bool(raw_argv)
+
+
+@dataclasses.dataclass
+class _TerminationSignalState:
+    signum: int | None = None
+
+
+@contextlib.contextmanager
+def _install_termination_handler(
+    stop_event: threading.Event,
+    state: _TerminationSignalState,
+) -> Iterator[None]:
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def _handle(signum: int, _frame: Any) -> None:
+        if state.signum is None:
+            state.signum = signum
+        stop_event.set()
+
+    prev_handler = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, _handle)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev_handler)
 
 
 @contextlib.contextmanager
@@ -465,7 +502,7 @@ def cli_entrypoint() -> None:
     except KeyboardInterrupt:
         sys.exit(130)
     except SystemExit as exc:
-        if exc.code not in (0, 130, None):
+        if exc.code not in (0, 130, 143, None):
             if isinstance(exc.code, str):
                 logger.bind(error=exc.code).error("Критическая ошибка CLI")
             if "--no-pause" not in sys.argv:

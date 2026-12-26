@@ -68,6 +68,7 @@ def _execute_probe_pool(
     circuit_breaker: QuotaCircuitBreaker | None = None,
     cached_unique_hosts: dict[str, set[str]] | None = None,
     all_servers: list[Server] | None = None,
+    stop_event: threading.Event | None = None,
 ) -> PoolProbeSummary:
     cb = circuit_breaker or ctx.initial_circuit_breaker
     cache_line = format_cached_counters(cached_counts or {}, cached_unique_hosts=cached_unique_hosts)
@@ -78,7 +79,9 @@ def _execute_probe_pool(
         return PoolProbeSummary(completed=0, interrupted=False)
 
     registry = ProcessRegistry()
-    stop_event = threading.Event()
+    active_stop_event = stop_event if stop_event is not None else threading.Event()
+    stop_event = active_stop_event
+    chain_enabled = bool(getattr(ctx, "chain", True))
     concurrency = getattr(ctx, "agy_concurrency", 4)
     agy_semaphore = threading.Semaphore(concurrency)
     completed_count = 0
@@ -115,7 +118,16 @@ def _execute_probe_pool(
     interrupted = stage1_res.interrupted
     alive_direct = stage1_res.servers
     if interrupted:
-        return PoolProbeSummary(completed=completed_count, interrupted=True)
+        unretried = (
+            frozenset(s.cache_key for s in to_probe if _is_chain_retry_candidate(s))
+            if chain_enabled
+            else frozenset()
+        )
+        return PoolProbeSummary(
+            completed=completed_count,
+            interrupted=True,
+            stage3_skipped_keys=unretried,
+        )
 
     pool_for_export = all_servers if all_servers is not None else to_probe
     stage2_mode = getattr(ctx, "stage2_mode", Stage2Mode.AGY)
@@ -130,7 +142,6 @@ def _execute_probe_pool(
                 private_include_public=ctx.private_include_public,
             )
 
-    chain_enabled = bool(getattr(ctx, "chain", True))
     chain_tcp = bool(getattr(ctx, "chain_tcp_dead", False))
     checkpoint_map = getattr(ctx, "checkpointed_results", None)
     if ctx.cache is not None and not stop_event.is_set():
@@ -252,7 +263,16 @@ def _execute_probe_pool(
         )
         interrupted = stage2_res.interrupted
         if interrupted:
-            return PoolProbeSummary(completed=completed_count, interrupted=True)
+            unretried = (
+                frozenset(s.cache_key for s in to_probe if _is_chain_retry_candidate(s))
+                if chain_enabled
+                else frozenset()
+            )
+            return PoolProbeSummary(
+                completed=completed_count,
+                interrupted=True,
+                stage3_skipped_keys=unretried,
+            )
         with contextlib.suppress(OSError):
             write_scoped_split_import_files(
                 ctx.cache,
@@ -309,8 +329,10 @@ def _execute_probe_pool(
                         seen_keys = {s.cache_key for s in stage3_candidates}
                         stage3_candidates.extend(s for s in tcp_dead_candidates if s.cache_key not in seen_keys)
                     if not interrupted and stage3_candidates:
+                        stage3_settled_keys: set[str] = set()
 
                         def _on_stage3_checkpoint(settled: list[Server]) -> None:
+                            stage3_settled_keys.update(s.cache_key for s in settled)
                             if ctx.cache is not None and settled:
                                 _sync_and_save_cache(
                                     ctx,
@@ -332,9 +354,13 @@ def _execute_probe_pool(
                             use_rep_filter=use_rep_filter,
                             chain_port=bridge.port,
                             desc="Stage 3a: Chain URL",
-                            on_checkpoint=_on_stage3_checkpoint if ctx.cache is not None else None,
+                            on_checkpoint=_on_stage3_checkpoint,
                         )
                         interrupted = stage3a_res.interrupted
+                        if interrupted:
+                            stage3_skipped_keys.update(
+                                s.cache_key for s in dpi_candidates if s.cache_key not in stage3_settled_keys
+                            )
                         if stage2_mode == Stage2Mode.AGY and not interrupted and stage3a_res.servers:
                             stage3b_res = _run_agy_stage(
                                 stage3a_res.servers,
@@ -358,6 +384,11 @@ def _execute_probe_pool(
             logger.bind(stage="stage3", dpi_candidates=len(dpi_candidates)).warning(
                 "Stage 3 пропущен: нет живых входных прокси для моста"
             )
+
+    if not interrupted and stop_event.is_set():
+        interrupted = True
+        if chain_enabled and dpi_candidates:
+            stage3_skipped_keys.update(s.cache_key for s in dpi_candidates if s.cache_key not in stage3_skipped_keys)
 
     return PoolProbeSummary(
         completed=completed_count,
@@ -445,7 +476,7 @@ def _finalize_and_report(
 ) -> None:
     if interrupted:
         warnings = list(warnings)
-        warnings.append("Проверка была прервана пользователем (Ctrl+C). Часть серверов не проверена.")
+        warnings.append("Проверка была прервана (Ctrl+C / SIGTERM). Часть серверов не проверена.")
 
     if circuit_breaker and circuit_breaker.is_tripped:
         warnings = list(warnings)

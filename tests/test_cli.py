@@ -36,10 +36,10 @@ def test_execute_probe_pool_interrupted() -> None:
         for i in range(1, 6)
     ]
 
-    def mock_as_completed(_futures: Any) -> Any:
+    def mock_wait(_futures: Any, **_kwargs: Any) -> Any:
         raise KeyboardInterrupt
 
-    with patch("proxy_probe.cli_stages.concurrent.futures.as_completed", side_effect=mock_as_completed):
+    with patch("proxy_probe.cli_stages.concurrent.futures.wait", side_effect=mock_wait):
         summary = _execute_probe_pool(
             to_probe=servers,
             jobs=2,

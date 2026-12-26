@@ -180,8 +180,8 @@ from .ui import (
     format_live_counters,
     print_results_table,
     print_summary_panel,
-    select_groups_interactive,
 )
+from .ui_prompts import select_groups_interactive
 
 __all__ = [
     "AGY_PRINT_TIMEOUT_DEFAULT",

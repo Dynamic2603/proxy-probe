@@ -7,15 +7,24 @@ import dataclasses
 import datetime as _dt
 import hashlib
 import json
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    import argparse
     from collections.abc import Sequence
-    from pathlib import Path
+
+    from .cache import ResultCache
+    from .models import ThroneGroup
+
+from loguru import logger
 
 from .cache import utcnow
+from .cli_runtime import ServerSelection, _collect_and_select_servers
 from .engines import default_data_dir
 from .models import RESULT_ALIVE, RESULT_DEAD, Server, Stage2Mode, normalize_visibilities
+from .sources import default_subs_path
+from .ui_prompts import prompt_resume_interactive
 
 RUN_STATE_VERSION = 1
 DEFAULT_RUN_STATE_FILENAME = "run_state.json"
@@ -38,6 +47,16 @@ class RunState:
 class ResumedMergeResult:
     servers: list[Server]
     restored_count: int
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ResumeResolution:
+    selection: ServerSelection | None
+    scope_hash: str
+    subs_hash: str
+    created_at: str
+    stage3_done_keys: frozenset[str]
+    aborted: bool = False
 
 
 def default_run_state_path(out_dir: Path | None = None) -> Path:
@@ -308,10 +327,185 @@ def merge_resumed_servers(
     return ResumedMergeResult(servers=fresh_servers, restored_count=restored)
 
 
+def resolve_probe_selection(
+    run_args: argparse.Namespace,
+    groups: list[ThroneGroup],
+    preloaded_cache: ResultCache | None,
+    *,
+    out_dir_preview: Path,
+    extra_group_servers: dict[int, list[Server]],
+    conf_warnings: list[str],
+    interactive_loop: bool,
+) -> ResumeResolution:
+    """Подбирает список серверов с учётом сохранённого run_state.json и --resume."""
+    subs_file_arg = getattr(run_args, "subs_file", None)
+    subs_path_for_hash = (
+        Path(subs_file_arg)
+        if subs_file_arg is not None
+        else (default_subs_path() if default_subs_path().is_file() else None)
+    )
+    subs_hash = compute_subs_fingerprint(subs_path_for_hash)
+    run_state_path = default_run_state_path(out_dir_preview)
+    resume_arg = getattr(run_args, "resume", None)
+    resume_max_age_s = max(0, int(getattr(run_args, "resume_max_age", DEFAULT_RESUME_MAX_AGE_S)))
+    has_refresh_override = bool(
+        getattr(run_args, "refresh_cache", False)
+        or getattr(run_args, "refresh_ok", False)
+        or getattr(run_args, "refresh_dead", False)
+        or getattr(run_args, "refresh_alive", False)
+        or getattr(run_args, "refresh_blocked", False)
+        or getattr(run_args, "subset", 0) > 0
+        or getattr(run_args, "no_cache", False)
+    )
+    if resume_arg is False or has_refresh_override:
+        clear_run_state(run_state_path)
+
+    selected_for_scope = (
+        {g.id for g in groups} if getattr(run_args, "all_groups", False) else {int(x) for x in run_args.group}
+    )
+    s2_mode_val = Stage2Mode(str(getattr(run_args, "stage2_mode", Stage2Mode.AGY.value)))
+    ch_en = bool(getattr(run_args, "chain", True))
+    ch_tcp = bool(getattr(run_args, "chain_tcp_dead", False))
+    scope_hash = compute_scope_hash(
+        selected_groups=selected_for_scope,
+        stage2_mode=s2_mode_val,
+        chain=ch_en,
+        chain_tcp_dead=ch_tcp,
+        use_tcp_prefilter=not getattr(run_args, "no_tcp_prefilter", False),
+        use_payload_check=not bool(getattr(run_args, "no_payload_check", False)),
+        use_geo_precheck=not getattr(run_args, "no_geo_precheck", False),
+        auto_warp=bool(getattr(run_args, "auto_warp", False)),
+        check_web=bool(getattr(run_args, "check_web", False)),
+    )
+
+    loaded_run_state = None
+    if not has_refresh_override and resume_arg is not False and selected_for_scope:
+        loaded_run_state = load_run_state(
+            run_state_path, max_age_s=resume_max_age_s, expected_scope_hash=scope_hash
+        )
+        if loaded_run_state is not None and resume_arg is None and interactive_loop:
+            rem_cnt = sum(
+                1
+                for srv in loaded_run_state.servers
+                if server_needs_probe(
+                    srv,
+                    stage2_mode=s2_mode_val,
+                    chain_enabled=ch_en,
+                    chain_tcp_dead=ch_tcp,
+                    stage3_done_keys=loaded_run_state.stage3_done_keys,
+                )
+            )
+            choice = prompt_resume_interactive(
+                stage=loaded_run_state.stage,
+                remaining_count=rem_cnt,
+                total_count=len(loaded_run_state.servers),
+                created_at=loaded_run_state.created_at,
+            )
+            if choice is None:
+                return ResumeResolution(
+                    selection=None,
+                    scope_hash=scope_hash,
+                    subs_hash=subs_hash,
+                    created_at="",
+                    stage3_done_keys=frozenset(),
+                    aborted=True,
+                )
+            if not choice:
+                clear_run_state(run_state_path)
+                loaded_run_state = None
+        elif loaded_run_state is not None and resume_arg is None and not interactive_loop:
+            loaded_run_state = None
+
+    if loaded_run_state is not None and loaded_run_state.subs_hash == subs_hash:
+        resumed_servers = list(loaded_run_state.servers)
+        resumed_to_probe = [
+            srv
+            for srv in resumed_servers
+            if server_needs_probe(
+                srv,
+                stage2_mode=s2_mode_val,
+                chain_enabled=ch_en,
+                chain_tcp_dead=ch_tcp,
+                stage3_done_keys=loaded_run_state.stage3_done_keys,
+            )
+        ]
+        logger.bind(
+            stage=loaded_run_state.stage, remaining=len(resumed_to_probe), total=len(resumed_servers)
+        ).info("Возобновление прерванного прогона из run_state.json")
+        return ResumeResolution(
+            selection=ServerSelection(
+                servers=resumed_servers,
+                to_probe=resumed_to_probe,
+                cached_counts={},
+                cached_unique_hosts={},
+                warnings=list(conf_warnings),
+            ),
+            scope_hash=scope_hash,
+            subs_hash=subs_hash,
+            created_at=loaded_run_state.created_at,
+            stage3_done_keys=loaded_run_state.stage3_done_keys,
+        )
+
+    collected = _collect_and_select_servers(
+        run_args,
+        groups,
+        preloaded_cache,
+        extra_group_servers=extra_group_servers,
+        interactive_loop=interactive_loop,
+    )
+    if collected is None:
+        return ResumeResolution(
+            selection=None,
+            scope_hash=scope_hash,
+            subs_hash=subs_hash,
+            created_at="",
+            stage3_done_keys=frozenset(),
+        )
+
+    selection = collected
+    resume_stage3_done_keys: frozenset[str] = frozenset()
+    resume_created_at = ""
+    if loaded_run_state is not None:
+        merged = merge_resumed_servers(selection.servers, loaded_run_state.servers)
+        rebuilt_probe = [
+            srv
+            for srv in merged.servers
+            if srv in selection.to_probe
+            and server_needs_probe(
+                srv,
+                stage2_mode=s2_mode_val,
+                chain_enabled=ch_en,
+                chain_tcp_dead=ch_tcp,
+                stage3_done_keys=loaded_run_state.stage3_done_keys,
+            )
+        ]
+        selection = ServerSelection(
+            servers=merged.servers,
+            to_probe=rebuilt_probe,
+            cached_counts=selection.cached_counts,
+            cached_unique_hosts=selection.cached_unique_hosts,
+            warnings=selection.warnings,
+        )
+        resume_stage3_done_keys = loaded_run_state.stage3_done_keys
+        resume_created_at = loaded_run_state.created_at
+        logger.bind(
+            restored=merged.restored_count, remaining=len(rebuilt_probe), total=len(merged.servers)
+        ).info("Подписки изменились: восстановлен прогресс совпавших узлов")
+
+    return ResumeResolution(
+        selection=selection,
+        scope_hash=scope_hash,
+        subs_hash=subs_hash,
+        created_at=resume_created_at,
+        stage3_done_keys=resume_stage3_done_keys,
+    )
+
+
 __all__ = [
     "DEFAULT_RESUME_MAX_AGE_S",
     "DEFAULT_RUN_STATE_FILENAME",
     "RUN_STATE_VERSION",
+    "ResumeResolution",
     "ResumedMergeResult",
     "RunState",
     "clear_run_state",
@@ -320,6 +514,7 @@ __all__ = [
     "default_run_state_path",
     "load_run_state",
     "merge_resumed_servers",
+    "resolve_probe_selection",
     "save_run_state",
     "server_needs_probe",
 ]

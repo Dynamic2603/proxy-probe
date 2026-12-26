@@ -14,7 +14,7 @@ from .models import Server, ThroneGroup, normalize_visibilities
 from .parsers import SUBSCRIPTION_USER_AGENT, extract_host_port, extract_tag, parse_subscription
 from .security import is_insecure_server
 from .throne import read_profiles_for_group
-from .ui import select_groups_interactive
+from .ui_prompts import select_groups_interactive
 
 __all__ = [
     "FilteredServers",

@@ -59,7 +59,7 @@ from .throne import (
     read_all_db_servers,
     read_profiles_for_group,
 )
-from .ui import (
+from .ui_prompts import (
     prompt_probe_options_interactive,
 )
 from .warp import (

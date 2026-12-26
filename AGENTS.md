@@ -22,6 +22,11 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   - Модульные тесты: `uv run --directory projects/proxy-probe pytest -q`
   - Проверка на секреты (из корня Control Plane):
     `uv run --no-sync detect-secrets-hook <изменённые_файлы>`
+  - Отправка в `origin` (проектное исключение): после успешного адресного
+    коммита и зелёных проверок (`pre-commit run --all-files` и `pytest -q`)
+    допускается автономный неинтерактивный `git push origin main`
+    (`GCM_INTERACTIVE=never`, `GIT_TERMINAL_PROMPT=0`, с сохранением
+    локального ключа персоны).
 
 ## Архитектурные границы и инварианты (SSOT)
 

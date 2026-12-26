@@ -136,7 +136,7 @@ def test_load_conf_servers_and_gather_sources(tmp_path: Path) -> None:
 def test_tui_toggle_defaults_for_conf_group(monkeypatch) -> None:
     from InquirerPy import inquirer
 
-    from proxy_probe.ui import select_groups_interactive
+    from proxy_probe.ui_prompts import select_groups_interactive
 
     class _FakePrompt:
         def __init__(self, choices) -> None:

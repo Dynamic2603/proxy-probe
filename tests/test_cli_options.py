@@ -320,7 +320,7 @@ def test_collect_and_select_servers_refresh_alive_and_blocked() -> None:
 def test_collect_and_select_servers_interactive_persists_meta(tmp_path: Path, monkeypatch: Any) -> None:
     from proxy_probe.cache import ResultCache
     from proxy_probe.cli import _collect_and_select_servers
-    from proxy_probe.ui import ProbeRunOptions
+    from proxy_probe.ui_prompts import ProbeRunOptions
 
     cache = ResultCache(path=tmp_path / "results.json")
     cache.set_meta("last_groups", [2])

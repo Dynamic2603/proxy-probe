@@ -242,7 +242,7 @@ def test_select_groups_interactive_respects_default_selected(monkeypatch) -> Non
     from InquirerPy import inquirer
 
     from proxy_probe.models import ThroneGroup
-    from proxy_probe.ui import select_groups_interactive
+    from proxy_probe.ui_prompts import select_groups_interactive
 
     class _FakePrompt:
         def __init__(self, choices) -> None:
@@ -265,7 +265,7 @@ def test_select_groups_interactive_respects_default_selected(monkeypatch) -> Non
 def test_prompt_probe_options_interactive_custom_and_off(monkeypatch) -> None:
     from InquirerPy import inquirer
 
-    from proxy_probe.ui import prompt_probe_options_interactive
+    from proxy_probe.ui_prompts import prompt_probe_options_interactive
 
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
 

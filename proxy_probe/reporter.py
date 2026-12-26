@@ -125,12 +125,34 @@ def _collect_export_candidates(
     return candidates
 
 
+def _file_has_profiles(path: Path) -> bool:
+    """Проверяет, содержит ли файл экспорта хотя бы один непустой JSON-массив профилей."""
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, list) and parsed:
+            return True
+    return False
+
+
 def _write_single_import_file(
     exported_servers: list[Server],
     path: Path,
     *,
     include_score: bool = True,
     include_private_badge: bool = False,
+    preserve_non_empty: bool = False,
 ) -> ExportCounts:
     sb: list[dict[str, Any]] = []
     xr: list[dict[str, Any]] = []
@@ -153,6 +175,9 @@ def _write_single_import_file(
             xr.append(prepared)
         else:
             sb.append(prepared)
+
+    if not sb and not xr and preserve_non_empty and _file_has_profiles(path):
+        return ExportCounts(singbox=0, xray=0)
 
     if path.exists() and path.stat().st_size > 0:
         try:
@@ -199,6 +224,7 @@ def write_split_import_files(
     prioritize_private: bool = False,
     include_ok_score: bool = True,
     include_private_badge: bool = False,
+    preserve_non_empty: bool = False,
 ) -> SplitExportResult:
     """Экспортирует 4 раздельных файла подписок: прямые и цепочечные для AGY-OK и ALIVE."""
     ok_candidates = _collect_export_candidates(
@@ -231,24 +257,28 @@ def write_split_import_files(
             out_dir / OK_DIRECT_FILENAME,
             include_score=include_ok_score,
             include_private_badge=include_private_badge,
+            preserve_non_empty=preserve_non_empty,
         ),
         ok_chain=_write_single_import_file(
             [s for s in ok_deduped if s.via_chain],
             out_dir / OK_CHAIN_FILENAME,
             include_score=include_ok_score,
             include_private_badge=include_private_badge,
+            preserve_non_empty=preserve_non_empty,
         ),
         alive_direct=_write_single_import_file(
             [s for s in alive_deduped if not s.via_chain],
             out_dir / ALIVE_DIRECT_FILENAME,
             include_score=False,
             include_private_badge=include_private_badge,
+            preserve_non_empty=preserve_non_empty,
         ),
         alive_chain=_write_single_import_file(
             [s for s in alive_deduped if s.via_chain],
             out_dir / ALIVE_CHAIN_FILENAME,
             include_score=False,
             include_private_badge=include_private_badge,
+            preserve_non_empty=preserve_non_empty,
         ),
     )
 
@@ -259,6 +289,7 @@ def write_scoped_split_import_files(
     fallback_servers: list[Server] | None = None,
     *,
     private_include_public: bool = False,
+    preserve_non_empty: bool = False,
 ) -> ScopedSplitExportResult:
     """Экспортирует комплекты 4-файловых списков в private/ и public/."""
     return ScopedSplitExportResult(
@@ -270,6 +301,7 @@ def write_scoped_split_import_files(
             prioritize_private=private_include_public,
             include_ok_score=True,
             include_private_badge=True,
+            preserve_non_empty=preserve_non_empty,
         ),
         public=write_split_import_files(
             cache,
@@ -278,5 +310,6 @@ def write_scoped_split_import_files(
             visibility=Visibility.PUBLIC,
             include_ok_score=False,
             include_private_badge=False,
+            preserve_non_empty=preserve_non_empty,
         ),
     )

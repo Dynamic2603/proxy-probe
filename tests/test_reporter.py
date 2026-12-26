@@ -745,3 +745,31 @@ def test_write_scoped_split_import_files_private_include_public_prioritizes_priv
     assert not priv_alive[2]["tag"].startswith("[🔒]")
     assert [x["server"] for x in pub_ok] == ["10.0.0.2"]
     assert not pub_ok[0]["tag"].startswith("[")
+
+
+def test_write_split_import_files_preserve_non_empty(tmp_path: Path) -> None:
+    s_ok_chain = Server(
+        1,
+        "G",
+        "ok-c",
+        "sing-box",
+        "2.2.2.2",
+        443,
+        {"type": "vless", "server": "2.2.2.2", "server_port": 443, "uuid": "u2", "tls": {"enabled": True}},
+        "fresh",
+        index=1,
+        result=RESULT_OK,
+        via_chain=True,
+    )
+    write_split_import_files(None, tmp_path, fallback_servers=[s_ok_chain])
+    ok_chain_path = tmp_path / OK_CHAIN_FILENAME
+    ok_direct_path = tmp_path / OK_DIRECT_FILENAME
+    assert json.loads(ok_chain_path.read_text("utf-8"))[0]["server"] == "2.2.2.2"
+    assert ok_direct_path.read_text("utf-8").strip() == "[]"
+
+    write_split_import_files(None, tmp_path, fallback_servers=[], preserve_non_empty=True)
+    assert json.loads(ok_chain_path.read_text("utf-8"))[0]["server"] == "2.2.2.2"
+    assert ok_direct_path.read_text("utf-8").strip() == "[]"
+
+    write_split_import_files(None, tmp_path, fallback_servers=[], preserve_non_empty=False)
+    assert ok_chain_path.read_text("utf-8").strip() == "[]"

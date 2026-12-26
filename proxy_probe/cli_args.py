@@ -407,6 +407,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     ap.add_argument(
+        "--gist-sync-interval",
+        type=int,
+        default=1800,
+        help=(
+            "интервал промежуточной публикации непустых списков в GitHub Gist на Stage 3a "
+            "(сек, по умолчанию 1800 = 30 мин; 0 = только в финале)"
+        ),
+    )
+    ap.add_argument(
         "--private-include-public",
         action=argparse.BooleanOptionalAction,
         default=None,

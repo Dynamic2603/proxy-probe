@@ -835,3 +835,109 @@ def test_cli_no_gist_disables_gist_targets_from_env_and_args(tmp_path: Path, mon
             cached_counts={},
         )
     sync_mock.assert_not_called()
+
+
+def test_stage3_checkpoint_exports_txt_and_throttles_partial_gist(tmp_path: Path) -> None:
+    import json
+
+    from proxy_probe.cache import ResultCache
+    from proxy_probe.gist import GistSyncResult
+    from proxy_probe.models import Stage2Mode
+
+    cache_file = tmp_path / "results.json"
+    cache = ResultCache(path=cache_file)
+    s_hop = Server(
+        1,
+        "Sub",
+        "hop-ok",
+        "sing-box",
+        "1.1.1.1",
+        443,
+        {"type": "vless", "server": "1.1.1.1", "server_port": 443, "uuid": "u1", "tls": {"enabled": True}},
+        "fresh",
+        index=1,
+    )
+    s_dpi_alive = Server(
+        1,
+        "Sub",
+        "dpi-alive",
+        "sing-box",
+        "3.3.3.3",
+        443,
+        {"type": "vless", "server": "3.3.3.3", "server_port": 443, "uuid": "u3", "tls": {"enabled": True}},
+        "fresh",
+        index=2,
+    )
+
+    clock = {"t": 0.0}
+
+    def fake_live(
+        _bin: str, _xr: bool, objs: list[dict[str, Any]], _tm: Any, chain_port: int | None = None, **_kw: Any
+    ) -> list[ProbeOutcome]:
+        out: list[ProbeOutcome] = []
+        for obj in objs:
+            host = obj.get("server")
+            if chain_port is None and host == "1.1.1.1":
+                out.append(ProbeOutcome(result=RESULT_OK, country_code="DE", ip_out="1.1.1.1", latency_ms=45))
+            elif chain_port is None:
+                out.append(ProbeOutcome(result=RESULT_DEAD, note="preflight: timeout"))
+            else:
+                clock["t"] = 2000.0
+                out.append(
+                    ProbeOutcome(
+                        result=RESULT_ALIVE,
+                        country_code="NL",
+                        ip_out="3.3.3.3",
+                        latency_ms=95,
+                        via_chain=True,
+                    )
+                )
+        return out
+
+    mock_bridge = MagicMock()
+    mock_bridge.__enter__.return_value.port = 20970
+    gist_calls: list[dict[str, Any]] = []
+
+    def fake_sync(file_paths: Any, gist_id: str, **kw: Any) -> GistSyncResult:
+        gist_calls.append({
+            "gist_id": gist_id,
+            "files": [Path(p).name for p in file_paths],
+            "include_readme": kw.get("include_readme", True),
+            "remove_filenames": kw.get("remove_filenames", ()),
+        })
+        return GistSyncResult(success=True, gist_id=gist_id, scope=str(kw.get("scope", "")))
+
+    ctx = make_runtime_context(
+        cache=cache,
+        cache_path=cache_file,
+        out_dir=tmp_path,
+        stage2_mode=Stage2Mode.TOKENLESS,
+        chain=True,
+        use_rep_filter=False,
+        gist_private_id="priv_gist_mid",
+        gist_sync_interval_s=1800,
+        table_mode="none",
+    )
+    with (
+        patch("proxy_probe.cli_stages._liveness_batch_worker", side_effect=fake_live),
+        patch("proxy_probe.cli_pool.ChainBridge", return_value=mock_bridge),
+        patch("proxy_probe.cli_pool.sync_files_to_gist", side_effect=fake_sync),
+        patch("proxy_probe.cli_pool.time.monotonic", side_effect=lambda: clock["t"]),
+    ):
+        summary = _execute_probe_pool(
+            to_probe=[s_hop, s_dpi_alive],
+            jobs=1,
+            timeouts={"start": 1.0, "probe": 1.0, "geo": 1.0},
+            ctx=ctx,
+            print_timeout="5s",
+            all_servers=[s_hop, s_dpi_alive],
+        )
+
+    assert summary.interrupted is False
+    alive_chain_data = json.loads((tmp_path / "private" / "proxy-alive-chain.txt").read_text("utf-8"))
+    assert [x["server"] for x in alive_chain_data] == ["3.3.3.3"]
+    assert (tmp_path / "private" / "proxy-ok-chain.txt").read_text("utf-8").strip() == "[]"
+    assert len(gist_calls) == 1
+    assert gist_calls[0]["files"] == ["proxy-ok-direct.txt", "proxy-alive-direct.txt", "proxy-alive-chain.txt"]
+    assert gist_calls[0]["include_readme"] is False
+    assert gist_calls[0]["remove_filenames"] == ()

@@ -208,7 +208,10 @@ Supported variables:
      `results.json` after TTL expiry even after upstream subscriptions drop
      them. Expired final `STATE_DEAD` entries are automatically pruned
      (`prune_expired_dead()`) during final cache saves at run completion (while
-     Stage 3a saves incremental checkpoints every 250 nodes / 120 s).
+     Stage 3a saves incremental checkpoints every 250 nodes / 120 s, refreshes
+     local split `.txt` exports while preserving non-empty files, and pushes
+     non-empty lists to GitHub Gist every `--gist-sync-interval` seconds —
+     default `1800`, `0` to disable mid-run sync).
      Subscriptions are
      fetched over HTTP/HTTPS via `curl_cffi` (`User-Agent: Throne/1.4.6`).
    - **Local Network Outage Guard & Overlap Lock (`--lock-file`)**: if at least
@@ -222,9 +225,10 @@ Supported variables:
      `PROXY_PROBE_TTL_{OK,ALIVE,BLOCKED,DEAD}`; 0 = never expires; `STATE_DEGRADED`
      entries with `DEAD` use `ttl_alive` when `> 0` so transient bridge errors
      re-probe in the next cycle; `deploy/systemd/proxy-probe.service` uses
-     `--stage2-mode api-key`, `--preflight-timeout 8.0`, `10800` s = 3 h for
-     live statuses so 4 h timer runs accumulate `ok_count`, `172800` s = 48 h for
-     `DEAD`, and `--jobs 2 --batch-size 4` without `--chain-tcp-dead`). Note that `AGY-OK` /
+     `MALLOC_ARENA_MAX=2`, `--stage2-mode api-key`, `--preflight-timeout 8.0`,
+     `10800` s = 3 h for live statuses so 4 h timer runs accumulate `ok_count`,
+     `172800` s = 48 h for `DEAD`, and `--jobs 2 --batch-size 4` without
+     `--chain-tcp-dead`). Note that `AGY-OK` /
      `AGY-BLOCK`
      characterizes **Google's internal egress IP geolocation / reputation for
      Gemini**, whereas client-to-proxy passability through ISP DPI/TSPU is

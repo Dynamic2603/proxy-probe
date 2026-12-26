@@ -111,6 +111,7 @@ class RuntimeContext:
     warp_workers: int = 1
     warp_awg_file: Path | None = None
     gist_prune_legacy: bool = False
+    gist_sync_interval_s: int = 1800
     log_path: Path | None = None
     geo_cache: IpGeoCheckCache = dataclasses.field(default_factory=IpGeoCheckCache)
     checkpointed_results: dict[str, str] = dataclasses.field(default_factory=dict)
@@ -330,6 +331,7 @@ def _setup_environment(
         warp_workers=max(1, int(getattr(args, "warp_workers", 1))),
         warp_awg_file=warp_awg_file,
         gist_prune_legacy=bool(getattr(args, "gist_prune_legacy", False)),
+        gist_sync_interval_s=max(0, int(getattr(args, "gist_sync_interval", 1800))),
         log_path=log_path,
     )
 

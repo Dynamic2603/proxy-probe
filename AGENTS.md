@@ -81,11 +81,14 @@ Cloudflare WARP (AmneziaWG 3.1) и синхронизации списков в 
   `private`, PNG `api.qrserver.com` для `public`). При сбоях
   `preflight`/`payload` в `DEBUG`-лог записывается хвост `stderr` движка
   (`engine_tail`). `ok_count`/`score` начисляются строго за `AGY-OK`; `Stage 3a`
-  сбрасывает промежуточные чекпоинты каждые `250` узлов / `120` с, а
+  на чекпоинтах каждые `250` узлов / `120` с сбрасывает кэш, обновляет
+  локальные `.txt` (с защитой `preserve_non_empty=True` от затирания уже
+  непустого файла пустым) и публикует непустые списки в Gist по интервалу
+  `--gist-sync-interval` (по умолчанию `1800` с, `include_readme=False`), а
   `prune_expired_dead()` вызывается в финале завершённого прогона. TTL задаётся
   через `--ttl-*` или `PROXY_PROBE_TTL_*` (`STATE_DEGRADED` со статусом `DEAD`
   наследует короткий `ttl_alive` при `ttl_alive > 0`,
-  `deploy/systemd/proxy-probe.service` использует `--stage2-mode api-key`,
+  `deploy/systemd/proxy-probe.service` задаёт `MALLOC_ARENA_MAX=2`, `--stage2-mode api-key`,
   `--preflight-timeout 8.0`, `10800` с для живых статусов, `172800` с для `DEAD`,
   `--batch-size 4` и `--jobs 2` без `--chain-tcp-dead`).
 - Безопасность (`security.py`): небезопасные конфигурации (открытый трафик без

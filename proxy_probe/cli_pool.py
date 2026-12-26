@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import time
 
 from loguru import logger
 
@@ -41,6 +42,7 @@ from .prober import (
 from .reporter import (
     ExportCounts,
     ScopedSplitExportResult,
+    _file_has_profiles,
     write_scoped_split_import_files,
 )
 from .sources import (
@@ -140,6 +142,7 @@ def _execute_probe_pool(
                 ctx.out_dir,
                 fallback_servers=pool_for_export,
                 private_include_public=ctx.private_include_public,
+                preserve_non_empty=True,
             )
 
     chain_tcp = bool(getattr(ctx, "chain_tcp_dead", False))
@@ -234,6 +237,7 @@ def _execute_probe_pool(
                 ctx.out_dir,
                 fallback_servers=pool_for_export,
                 private_include_public=ctx.private_include_public,
+                preserve_non_empty=True,
             )
         if ctx.cache is not None and new_warp_to_cache:
             _sync_and_save_cache(
@@ -279,6 +283,7 @@ def _execute_probe_pool(
                 ctx.out_dir,
                 fallback_servers=pool_for_export,
                 private_include_public=ctx.private_include_public,
+                preserve_non_empty=True,
             )
         if ctx.cache is not None:
             _sync_and_save_cache(
@@ -330,8 +335,11 @@ def _execute_probe_pool(
                         stage3_candidates.extend(s for s in tcp_dead_candidates if s.cache_key not in seen_keys)
                     if not interrupted and stage3_candidates:
                         stage3_settled_keys: set[str] = set()
+                        last_gist_sync_at = time.monotonic()
+                        gist_interval_s = max(0, int(getattr(ctx, "gist_sync_interval_s", 1800)))
 
                         def _on_stage3_checkpoint(settled: list[Server]) -> None:
+                            nonlocal last_gist_sync_at
                             stage3_settled_keys.update(s.cache_key for s in settled)
                             if ctx.cache is not None and settled:
                                 _sync_and_save_cache(
@@ -343,6 +351,21 @@ def _execute_probe_pool(
                                     outage_servers=[s for s in to_probe if s.result],
                                     prune_dead=False,
                                 )
+                            if not settled:
+                                return
+                            with contextlib.suppress(OSError):
+                                write_scoped_split_import_files(
+                                    ctx.cache,
+                                    ctx.out_dir,
+                                    fallback_servers=pool_for_export,
+                                    private_include_public=ctx.private_include_public,
+                                    preserve_non_empty=True,
+                                )
+                            if gist_interval_s > 0 and (ctx.gist_private_id or ctx.gist_public_id):
+                                now_m = time.monotonic()
+                                if (now_m - last_gist_sync_at) >= gist_interval_s:
+                                    last_gist_sync_at = now_m
+                                    _publish_scoped_gists(ctx, partial=True)
 
                         stage3a_res = _run_liveness_stage(
                             stage3_candidates,
@@ -462,6 +485,59 @@ def _sync_and_save_cache(
     return outage_detected
 
 
+def _publish_scoped_gists(
+    ctx: RuntimeContext,
+    *,
+    partial: bool = False,
+) -> list[GistSyncResult]:
+    gist_results: list[GistSyncResult] = []
+    legacy_prune = (
+        ("proxy-ok.txt", "proxy-alive.txt")
+        if not partial and getattr(ctx, "gist_prune_legacy", False)
+        else ()
+    )
+    for vis, target_id in (
+        (Visibility.PRIVATE, ctx.gist_private_id),
+        (Visibility.PUBLIC, ctx.gist_public_id),
+    ):
+        if not target_id:
+            continue
+        scope_dir = ctx.out_dir / vis.value
+        all_files = [
+            scope_dir / OK_DIRECT_FILENAME,
+            scope_dir / OK_CHAIN_FILENAME,
+            scope_dir / ALIVE_DIRECT_FILENAME,
+            scope_dir / ALIVE_CHAIN_FILENAME,
+        ]
+        export_files = [p for p in all_files if _file_has_profiles(p)] if partial else all_files
+        if not export_files:
+            continue
+        gr = sync_files_to_gist(
+            export_files,
+            target_id,
+            remove_filenames=legacy_prune,
+            scope=vis.value,
+            include_readme=not partial,
+            private_include_public=ctx.private_include_public,
+        )
+        gist_results.append(gr)
+        if gr.success:
+            logger.bind(
+                scope=vis.value,
+                gist_id=mask_gist_id(target_id),
+                files=list(gr.masked_urls().values()),
+                partial=partial,
+            ).info("GitHub Gist обновлён (чекпоинт)" if partial else "GitHub Gist обновлён")
+        else:
+            logger.bind(
+                scope=vis.value,
+                gist_id=mask_gist_id(target_id),
+                error=gr.error_message,
+                partial=partial,
+            ).warning("Не удалось обновить GitHub Gist")
+    return gist_results
+
+
 def _finalize_and_report(
     ctx: RuntimeContext,
     servers: list[Server],
@@ -524,41 +600,7 @@ def _finalize_and_report(
         xray=scoped_export.private.alive_total.xray + scoped_export.public.alive_total.xray,
     )
 
-    gist_results: list[GistSyncResult] = []
-    legacy_prune = ("proxy-ok.txt", "proxy-alive.txt") if getattr(ctx, "gist_prune_legacy", False) else ()
-    for vis, target_id in (
-        (Visibility.PRIVATE, ctx.gist_private_id),
-        (Visibility.PUBLIC, ctx.gist_public_id),
-    ):
-        if not target_id:
-            continue
-        scope_dir = ctx.out_dir / vis.value
-        export_files = [
-            scope_dir / OK_DIRECT_FILENAME,
-            scope_dir / OK_CHAIN_FILENAME,
-            scope_dir / ALIVE_DIRECT_FILENAME,
-            scope_dir / ALIVE_CHAIN_FILENAME,
-        ]
-        gr = sync_files_to_gist(
-            export_files,
-            target_id,
-            remove_filenames=legacy_prune,
-            scope=vis.value,
-            private_include_public=ctx.private_include_public,
-        )
-        gist_results.append(gr)
-        if gr.success:
-            logger.bind(
-                scope=vis.value,
-                gist_id=mask_gist_id(target_id),
-                files=list(gr.masked_urls().values()),
-            ).info("GitHub Gist обновлён")
-        else:
-            logger.bind(
-                scope=vis.value,
-                gist_id=mask_gist_id(target_id),
-                error=gr.error_message,
-            ).warning("Не удалось обновить GitHub Gist")
+    gist_results = _publish_scoped_gists(ctx, partial=False)
 
     logger.bind(
         total=stats.total,
